@@ -36,7 +36,7 @@ async function waitFor(fn, ms, step) {
 
 // ── A 溯源引用（静态）──
 ok(/t\.sentences\.map\(\(s\) => "- " \+ s\.text \+ \(s\.src \? " ⟪"/.test(src), "A1 memory_read 行尾渲染 ⟪src⟫");
-ok(/hs\.map\(\(x\) => "  - " \+ x\.text \+ \(x\.src \? " ⟪"/.test(src), "A2 memory_search 行尾渲染 ⟪src⟫");
+ok(/const hitLineOf = \(x, lineCap\) =>/.test(src) && /x\.src \? " ⟪"/.test(src), "A2 memory_search 行尾渲染 ⟪src⟫（brief/detail 共用 hitLineOf，4.5.17）");
 ok(/hits\.push\(\{ text: r\.text, src: r\.src \|\| "" \}\)/.test(src), "A3 search 命中保留 src（原实现只 push 纯文本）");
 ok(/const stripSrcTag = \(x\) => String\(x == null \? "" : x\)\.replace\(\/\\s\*⟪\[\^⟫\]\*⟫\\s\*\$\/, ""\)\.trim\(\)/.test(src), "A4 split 的 sentence_texts 会剥掉 ⟪…⟫ 后缀");
 ok(/a\.sentence_texts\.map\(stripSrcTag\)/.test(src), "A5 split 用 stripSrcTag 归一后再逐字匹配");

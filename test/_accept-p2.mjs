@@ -182,6 +182,17 @@ function readMd(h) {
 function hasSection(text, name) {
   return new RegExp("^##\\s*" + name + "\\s*$", "m").test(String(text || ""));
 }
+/** [4.5.35 W2] 取某节正文（不含 `## 标题` 行，到下一个 `## ` 或文末）——
+ *  用于「cap 先行后该节是否还在 / 是否被裁到 cap」的断言（P-A 后不再整节删，只能看长度）。 */
+function sectionBody(text, name) {
+  const t = String(text || "");
+  const m = new RegExp("^##\\s*" + name + "\\s*$", "m").exec(t);
+  if (!m) return null;
+  const rest = t.slice(m.index + m[0].length);
+  const nxt = rest.search(/^##\s/m);
+  // 末尾 `> 预算压缩：…` 指针是 footer，不算最后一节正文（否则 未决问题 会被算大 60~90 字）
+  return (nxt >= 0 ? rest.slice(0, nxt) : rest).split("\n").filter((l) => !/^>\s/.test(l)).join("\n").replace(/\n{3,}/g, "\n\n").trim();
+}
 /** 取检查点正文（md 里 marker 之后、去掉插件头）长度（用于"输出 ≤3000"口径） */
 function intentBody(text) {
   const t = String(text || "");
@@ -325,12 +336,16 @@ function intentBody(text) {
   R.ok(md1.includes("<!-- intent: " + CID1), "B1 前置：超限输出仍落盘（走护栏裁剪，不是直接丢弃）", "bodyLen=" + body1.length);
   R.ok(body1.length > 0 && body1.length <= 3050, "B2 总输出 ≤3000 字（实测 " + body1.length + "，含标记容差）", "bodyLen=" + body1.length);
   R.ok(hasSection(body1, "本次目标") && hasSection(body1, "当前状态") && hasSection(body1, "下一步行动") && hasSection(body1, "关键结论"), "B3 前三节 + 关键结论不删（本次目标/当前状态/下一步行动/关键结论）", "");
-  R.ok(!hasSection(body1, "文件与代码") && !hasSection(body1, "错误与修复"), "B4 删序①：超限先删「文件与代码」（次删错误与修复）", "");
-R.ok(hasSection(body1, "未决问题"), "B4b 删序①：未决问题不再先被删（反转后保留）", "");
-R.ok((body1.match(/> 预算压缩：/g) || []).length === 1 && /session_search sid8=/.test(body1), "B4c 归一后末尾追加一条回溯指针（含 sid8）", (body1.match(/> 预算压缩：[^\n]*/) || [""])[0]);
-  R.ok(hasSection(body1, "任务与待办") && hasSection(body1, "未决问题"), "B5 只删文件/错误时其余节保留（任务/未决仍在）", "");
+  R.ok(hasSection(body1, "文件与代码") && hasSection(body1, "错误与修复") && sectionBody(body1, "文件与代码").length <= 300,
+    "B4 [4.5.35 P-A] cap 先行：文件与代码/错误与修复 不再整节删（本 case 260<cap300 原样保留）",
+    "文件正文=" + (sectionBody(body1, "文件与代码") || "").length);
+R.ok(hasSection(body1, "未决问题") && sectionBody(body1, "未决问题").length <= 200,
+    "B4b [4.5.35 P-A] 未决问题 1400→裁到 ≤200（节仍在，只裁尾）",
+    "未决正文=" + (sectionBody(body1, "未决问题") || "").length);
+R.ok((body1.match(/> 预算压缩：/g) || []).length === 1 && /session_search sid8=/.test(body1) && /已裁「/.test(body1), "B4c 归一后末尾追加一条裁剪指针（已裁 + sid8）", (body1.match(/> 预算压缩：[^\n]*/) || [""])[0]);
+  R.ok(hasSection(body1, "任务与待办") && hasSection(body1, "未决问题"), "B5 cap 先行后 8 节全在（任务/未决仍在，仅未决被裁尾）", "");
   R.ok(body1.includes(GUID_KEEP), "B6 保留节里的字面量逐字保留（关键结论 GUID）", GUID_KEEP);
-  R.ok(!body1.includes(GUID_DROP) && !hasPartialLiteral(body1, GUID_DROP), "B7 被删节里的字面量整段消失（无半截）", "");
+  R.ok(body1.includes(GUID_DROP) && !hasPartialLiteral(body1, GUID_DROP), "B7 未超 cap 的节里字面量逐字保留（文件与代码 260<300 未被裁，无半截）", "");
 }
 {
   // case2：未决+任务 都需删 ⇒ 删序 未决 → 任务
@@ -341,8 +356,11 @@ R.ok((body1.match(/> 预算压缩：/g) || []).length === 1 && /session_search s
   await spawnViaCompaction(sc2, CID2, HOST_SUMMARY);
   const body2 = intentBody(readMd(sc2.h));
   R.ok(body2.length > 0 && body2.length <= 3050, "B8 case2 总输出 ≤3000", "bodyLen=" + body2.length);
-  R.ok(!hasSection(body2, "文件与代码") && !hasSection(body2, "错误与修复") && !hasSection(body2, "任务与待办"), "B9 删序②：文件→错误→任务 依次删（至 ≤3000 为止）", "");
-  R.ok(hasSection(body2, "未决问题"), "B10 删序②：未决问题保留（新序最后才删）", "");
+  R.ok(hasSection(body2, "文件与代码") && hasSection(body2, "错误与修复") && hasSection(body2, "任务与待办")
+    && sectionBody(body2, "任务与待办").length <= 200,
+    "B9 [4.5.35 P-A] cap 先行：任务与待办/未决问题 1400→200 裁尾，8 节全在（不再依次整节删）",
+    "任务正文=" + (sectionBody(body2, "任务与待办") || "").length);
+  R.ok(hasSection(body2, "未决问题") && sectionBody(body2, "未决问题").length <= 200, "B10 [4.5.35 P-A] 未决问题裁到 ≤200（节保留）", "未决正文=" + (sectionBody(body2, "未决问题") || "").length);
 }
 {
   // case3：未决+任务+错误 都需删 ⇒ 删序 未决 → 任务 → 错误；文件保留
@@ -355,9 +373,12 @@ R.ok((body1.match(/> 预算压缩：/g) || []).length === 1 && /session_search s
   await spawnViaCompaction(sc3, CID3, HOST_SUMMARY);
   const body3 = intentBody(readMd(sc3.h));
   R.ok(body3.length > 0 && body3.length <= 3050, "B11 case3 总输出 ≤3000", "bodyLen=" + body3.length);
-  R.ok(!hasSection(body3, "文件与代码") && hasSection(body3, "错误与修复") && hasSection(body3, "任务与待办"), "B12 删序③：先删文件与代码（1200）；错误/任务仍在（至 ≤3000 即停）", "");
-  R.ok(hasSection(body3, "未决问题"), "B13 删序③：未决问题保留（删序最后一个，本 case 未动）", "");
-R.ok((body3.match(/> 预算压缩：/g) || []).length === 1, "B13b case3 也只在末尾一条指针", "");
+  R.ok(hasSection(body3, "文件与代码") && sectionBody(body3, "文件与代码").length <= 300
+    && hasSection(body3, "错误与修复") && sectionBody(body3, "错误与修复").length <= 300,
+    "B12 [4.5.35 P-A] cap 先行：文件与代码 1200→300、错误与修复 800→300（只裁尾，节仍在）",
+    "文件=" + (sectionBody(body3, "文件与代码") || "").length + " 错误=" + (sectionBody(body3, "错误与修复") || "").length);
+  R.ok(hasSection(body3, "未决问题"), "B13 [4.5.35 P-A] 未决问题保留（400>cap200 裁到 200）", "未决正文=" + (sectionBody(body3, "未决问题") || "").length);
+R.ok((body3.match(/> 预算压缩：/g) || []).length === 1, "B13b case3 也只在末尾一条指针（已裁）", (body3.match(/> 预算压缩：[^\n]*/) || [""])[0]);
   R.ok(hasSection(body3, "本次目标") && hasSection(body3, "关键结论"), "B14 删序不会动前三节+关键结论", "");
 }
 
@@ -366,13 +387,13 @@ R.ok((body3.match(/> 预算压缩：/g) || []).length === 1, "B13b case3 也只�
   useHome(mkHome("p2-inject"));
   const mod = await freshPlugin();
   const SUMB = mod.SUMMARY_SLOT_BUDGET;
-  R.ok(!!SUMB && Number(SUMB.checkpoint) === 3000, "J1 注入槽：SUMMARY_SLOT_BUDGET.checkpoint === 3000", SUMB ? JSON.stringify(SUMB) : "null");
+  R.ok(!!SUMB && Number(SUMB.checkpoint) === 3200, "J1 注入槽：SUMMARY_SLOT_BUDGET.checkpoint === 3200（4.5.37 第1档）", SUMB ? JSON.stringify(SUMB) : "null");
   const f = mod.__buildSummaryInjection || mod.buildSummaryInjection;
   if (typeof f !== "function") {
     R.skip("J2/J3 buildSummaryInjection 直测", "缺 buildSummaryInjection 导出");
   } else {
     const o1 = (() => { try { return f({ checkpoint: "检查点正文 " + "字".repeat(3500) }); } catch (e) { return { __threw: e }; } })();
-    R.ok(!o1.__threw && Number(o1.budget) === 5000, "J2 buildSummaryInjection 默认总预算 4500→5000", o1 && o1.budget);
+    R.ok(!o1.__threw && Number(o1.budget) === Number(SUMB.checkpoint) + Number(SUMB.userQuotes) + Number(SUMB.taskState), "J2 buildSummaryInjection 默认总预算 = 三槽和（不写死）", o1 && o1.budget);
     const THREE = "## 本次目标\n- 历史三节检查点：目标 L-1\n## 下一步行动\n- 继续 L-2\n## 关键结论\n- 结论 L-3 字面量 " + randomUUID();
     const o2 = (() => { try { return f({ checkpoint: THREE }); } catch (e) { return { __threw: e }; } })();
     const t2 = String((o2 && o2.text) || "");

@@ -600,6 +600,8 @@ window.__ModuleLoader__.load({
 			const tool = String((op && op.tool) || "");
 			const ok = !(op && op.ok === false);
 			const summary = String((op && op.summary) || "").trim();
+			// [4.5.21] 同质化退化熔断：连续中断超限 ⇒ 已停止自动重试（用户可见 Toast）
+			if (tool === "deg-stop") return "⚠️ " + (summary || "同质化输出中断：已停止自动重试");
 			if (!ok) return "❌ " + opsActionName(tool) + "失败" + (summary ? " · " + summary : "");
 			if (tool === "memory_search") return "🔍 已查询记忆" + (summary ? " · " + summary : "");
 			if (tool === "memory_read") return "📖 已读取" + (summary ? " " + summary : "");

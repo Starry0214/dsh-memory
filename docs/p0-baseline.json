@@ -1,0 +1,2178 @@
+{
+  "at": "2026-11-19T02:00:05.745Z",
+  "version": "4.5.31",
+  "recallReminder": 1379,
+  "memorySearch": 884,
+  "hintA": 1125,
+  "queries": 2933,
+  "turnsTotal": 3405,
+  "sessions": {
+    "session-1b736c53-7fc7-4be1-a22c-0fa4043c963e": {
+      "turn": 2171,
+      "lastActivityAt": 1795053599155
+    },
+    "25b3baad-7a13-4947-a498-7fb25d43e0a0": {
+      "turn": 0,
+      "lastActivityAt": 1794298220316
+    },
+    "85fe9b63-02f7-4cec-ae25-fb39dc6fb05f": {
+      "turn": 0,
+      "lastActivityAt": 1794375520771
+    },
+    "session-18698d6b-0f40-4b02-913c-6f020fce1ea0": {
+      "turn": 5,
+      "lastActivityAt": 1794814564663
+    },
+    "session-e8769280-40c1-4c41-a0d3-734c44b6f37d": {
+      "turn": 5,
+      "lastActivityAt": 1794533546494
+    },
+    "session-1c4b2838-3c92-4fa0-ac65-f0da3b87398e": {
+      "turn": 38,
+      "lastActivityAt": 1794994517874
+    },
+    "18dab420-ede1-4aea-9470-aaf33ae19156": {
+      "turn": 0,
+      "lastActivityAt": 1794405021801
+    },
+    "92329a45-a007-4cfa-ac90-35a580f39bb7": {
+      "turn": 0,
+      "lastActivityAt": 1794454458543
+    },
+    "f650b649-a1b4-4723-ba1a-e75b10c0f663": {
+      "turn": 0,
+      "lastActivityAt": 1794322178402
+    },
+    "session-02d20bfe-2206-4a57-855b-c1b1717e3cf4": {
+      "turn": 303,
+      "lastActivityAt": 1795002651506
+    },
+    "11de9b2f-731a-42ef-915e-208005fd89c9": {
+      "turn": 0,
+      "lastActivityAt": 1794322689854
+    },
+    "a186ac08-eac1-4416-98ac-3f2d0971aa40": {
+      "turn": 0,
+      "lastActivityAt": 1794458932141
+    },
+    "32637ae2-d547-47ba-a2f7-d3fa9d1bdc7f": {
+      "turn": 0,
+      "lastActivityAt": 1794280806378
+    },
+    "session-e6827f9b-8687-4bfa-b6d5-a0615d73537f": {
+      "turn": 106,
+      "lastActivityAt": 1794809630544
+    },
+    "session-a99b9b92-92bd-47ad-bf13-b54021cda878": {
+      "turn": 9,
+      "lastActivityAt": 1794540723539
+    },
+    "08932c17-c7b1-4088-bda0-1e60aa7f36cb": {
+      "turn": 0,
+      "lastActivityAt": 1794406601315
+    },
+    "session-0f2a6fff-23ee-4908-b2dc-6650ba64b65a": {
+      "turn": 5,
+      "lastActivityAt": 1794670593483
+    },
+    "ead7641f-eea6-4b09-bd59-2562bd1757b6": {
+      "turn": 0,
+      "lastActivityAt": 1794382670985
+    },
+    "session-4fba46dc-833a-4610-a63c-7302b0eb4b08": {
+      "turn": 194,
+      "lastActivityAt": 1794993554916
+    },
+    "session-945e99dd-509d-40f5-a1c8-99fec8a11732": {
+      "turn": 1,
+      "lastActivityAt": 1794467359862
+    },
+    "0a6d96d7-665d-45e1-be63-da75bdede023": {
+      "turn": 0,
+      "lastActivityAt": 1794965615636
+    },
+    "9bf289ba-4654-46ea-bea5-384336e8bdde": {
+      "turn": 0,
+      "lastActivityAt": 1794460887074
+    },
+    "session-7fbd82f9-ff9e-4601-befa-e96e4093a4d6": {
+      "turn": 37,
+      "lastActivityAt": 1794561545217
+    },
+    "session-5ea58441-12de-41ca-a53e-8d72d770a45a": {
+      "turn": 5,
+      "lastActivityAt": 1794388669834
+    },
+    "8f94aaee-77d8-46c8-8cf6-7414d01958a7": {
+      "turn": 0,
+      "lastActivityAt": 1794475909498
+    },
+    "session-ccc872ea-46cb-4fff-9337-ebe7fc707a12": {
+      "turn": 9,
+      "lastActivityAt": 1794310535063
+    },
+    "0bad9e3d-9d50-4576-a6a6-b58a63171025": {
+      "turn": 0,
+      "lastActivityAt": 1794273445998
+    },
+    "session-619177b1-1c52-4efb-b945-bb5c320b5a5b": {
+      "turn": 76,
+      "lastActivityAt": 1795027022557
+    },
+    "82afc7fb-5431-4f00-bf85-b2f1909552a5": {
+      "turn": 0,
+      "lastActivityAt": 1794468534836
+    },
+    "6761dab9-ab97-4e0c-bbe0-f95b3236c549": {
+      "turn": 0,
+      "lastActivityAt": 1794961617919
+    },
+    "session-a19090bb-ac19-4714-8863-f978bfa5dec5": {
+      "turn": 12,
+      "lastActivityAt": 1794297083028
+    },
+    "session-0ad374fc-45a0-442e-9790-a791f6ba135a": {
+      "turn": 35,
+      "lastActivityAt": 1794303229920
+    },
+    "session-4e924cbb-355b-4596-9b17-4227668079ff": {
+      "turn": 0,
+      "lastActivityAt": 1794463759833
+    },
+    "85e23d4e-4667-4380-85cc-88a86857a543": {
+      "turn": 0,
+      "lastActivityAt": 1794228778032
+    },
+    "session-079b9bf7-61b7-4219-97f6-98eccf19b2f2": {
+      "turn": 40,
+      "lastActivityAt": 1794399279072
+    },
+    "326e60eb-561a-49a9-9c9e-c1c864e08899": {
+      "turn": 0,
+      "lastActivityAt": 1794232360519
+    },
+    "e044d9c4-0847-4f00-9ea1-1655d89b56a3": {
+      "turn": 0,
+      "lastActivityAt": 1794232364345
+    },
+    "2c8b4f43-b932-485e-945e-a20e1bfbd151": {
+      "turn": 0,
+      "lastActivityAt": 1794232466807
+    },
+    "07ef30bf-944c-4a43-ae77-ba4b984c10c4": {
+      "turn": 0,
+      "lastActivityAt": 1794232492765
+    },
+    "b0fa149d-41b0-4a6e-aa2f-df5d15a0cdad": {
+      "turn": 0,
+      "lastActivityAt": 1794232828932
+    },
+    "0d98c6db-f926-4ac3-b0a8-d5a10cac7494": {
+      "turn": 0,
+      "lastActivityAt": 1794232855588
+    },
+    "8e9a7c6f-23f7-484e-8bea-d418c7c5c2a9": {
+      "turn": 0,
+      "lastActivityAt": 1794234261630
+    },
+    "dc1ddf6c-f31b-4d40-b345-c7e292bba674": {
+      "turn": 0,
+      "lastActivityAt": 1794233304131
+    },
+    "a9568987-76ff-4083-b775-dcf76d9f7bbb": {
+      "turn": 0,
+      "lastActivityAt": 1794235340371
+    },
+    "aa786c9c-77bc-42ca-ab87-8a627fa14248": {
+      "turn": 0,
+      "lastActivityAt": 1794236366342
+    },
+    "edf795cb-0455-43fc-864f-af18153f843d": {
+      "turn": 0,
+      "lastActivityAt": 1794235947760
+    },
+    "3f01dafb-9cf6-484c-bfde-0e27f8d46690": {
+      "turn": 0,
+      "lastActivityAt": 1794236041610
+    },
+    "baa472ee-a1b4-4015-bdce-923e11f4b82e": {
+      "turn": 0,
+      "lastActivityAt": 1794236060817
+    },
+    "c710c961-64bb-4877-afda-ee299e815115": {
+      "turn": 0,
+      "lastActivityAt": 1794237758436
+    },
+    "a4c5d190-b821-4d6f-a1c1-5619c399d7f9": {
+      "turn": 0,
+      "lastActivityAt": 1794238919157
+    },
+    "98503681-2045-42f4-87cf-d0cc08d7cbca": {
+      "turn": 0,
+      "lastActivityAt": 1794239914390
+    },
+    "7b562aed-3094-43f4-bcca-b99f8df7fdb8": {
+      "turn": 0,
+      "lastActivityAt": 1794239546621
+    },
+    "57caf152-c3ca-47ad-adf7-fb16613631f3": {
+      "turn": 0,
+      "lastActivityAt": 1794239618637
+    },
+    "00e87347-bd3c-4775-878c-92bc241938f3": {
+      "turn": 0,
+      "lastActivityAt": 1794239991623
+    },
+    "33281865-408f-4aaf-834b-6d34ebde8fa4": {
+      "turn": 0,
+      "lastActivityAt": 1794242182350
+    },
+    "3248acd8-2a8a-4047-b5d3-4c1f3375b5b9": {
+      "turn": 0,
+      "lastActivityAt": 1794243145466
+    },
+    "71d28cc9-1a99-4b77-81b4-8b0217d7e1e3": {
+      "turn": 0,
+      "lastActivityAt": 1794243231156
+    },
+    "e72f8cd7-b0e9-4315-b99e-05885b0865fe": {
+      "turn": 0,
+      "lastActivityAt": 1794243536908
+    },
+    "a3bbc7db-e488-4e31-8114-273ad6e443cd": {
+      "turn": 0,
+      "lastActivityAt": 1794246744858
+    },
+    "9c95acdd-e028-499c-9470-8cd139b2192f": {
+      "turn": 0,
+      "lastActivityAt": 1794246745533
+    },
+    "bacb8320-1942-4a38-af75-40346e568796": {
+      "turn": 0,
+      "lastActivityAt": 1794250344939
+    },
+    "8856e666-ccc5-48d9-854c-25118fc624af": {
+      "turn": 0,
+      "lastActivityAt": 1794250345710
+    },
+    "3e49ada7-8c5d-40ee-a403-8c8c0b71ae73": {
+      "turn": 0,
+      "lastActivityAt": 1794253944835
+    },
+    "6cbe9ae6-f8d8-42cc-adb2-aa0321d08def": {
+      "turn": 0,
+      "lastActivityAt": 1794253945525
+    },
+    "e8c3891f-88ed-464d-9862-060d88e2768f": {
+      "turn": 0,
+      "lastActivityAt": 1794253946195
+    },
+    "5d085823-db23-4269-a913-b4973c4977fc": {
+      "turn": 0,
+      "lastActivityAt": 1794257545009
+    },
+    "c6e25619-36df-45f6-acf6-3c59ed320911": {
+      "turn": 0,
+      "lastActivityAt": 1794257545722
+    },
+    "98d668f1-f02c-43ea-b19a-23bfc4659505": {
+      "turn": 0,
+      "lastActivityAt": 1794257546388
+    },
+    "2f82e484-96b5-45a6-8a6e-0925cd786087": {
+      "turn": 0,
+      "lastActivityAt": 1794257547070
+    },
+    "74f08325-42e4-4f99-8cab-c93481f5109e": {
+      "turn": 0,
+      "lastActivityAt": 1794261145991
+    },
+    "c7826ec1-8b8f-4a82-a790-ad5a9ae10f50": {
+      "turn": 0,
+      "lastActivityAt": 1794261146737
+    },
+    "5e73b772-a84f-45df-a279-8f75cb895dc5": {
+      "turn": 0,
+      "lastActivityAt": 1794261147395
+    },
+    "f21c63f3-d1de-41a2-aeef-9dd8d95a0332": {
+      "turn": 0,
+      "lastActivityAt": 1794261148064
+    },
+    "771f05ea-18ab-4cfe-a5ba-0e5041d4e566": {
+      "turn": 0,
+      "lastActivityAt": 1794264745739
+    },
+    "3948b4d6-d408-47c7-8d87-27da1599a4e2": {
+      "turn": 0,
+      "lastActivityAt": 1794264746381
+    },
+    "4e6aad86-fe20-4ccd-b4e3-deb119cc3e88": {
+      "turn": 0,
+      "lastActivityAt": 1794264747188
+    },
+    "7081302f-0943-4730-8a66-b09c8c88c3fd": {
+      "turn": 0,
+      "lastActivityAt": 1794264747810
+    },
+    "2cfa7693-911c-4800-a2e4-d20603c73b9f": {
+      "turn": 0,
+      "lastActivityAt": 1794268345712
+    },
+    "2130933d-eeb1-4284-8858-64fd738c9954": {
+      "turn": 0,
+      "lastActivityAt": 1794268346354
+    },
+    "b2a8dea0-93e9-49d4-a506-0174081d8e2a": {
+      "turn": 0,
+      "lastActivityAt": 1794268347001
+    },
+    "2b541776-493d-4b87-b4c8-15370a179677": {
+      "turn": 0,
+      "lastActivityAt": 1794268347607
+    },
+    "7b27d328-1eb1-4d9f-8bfb-01b62b11a34e": {
+      "turn": 0,
+      "lastActivityAt": 1794269554674
+    },
+    "37f3c753-1037-43a3-8e92-bc3b5874f4cf": {
+      "turn": 0,
+      "lastActivityAt": 1794269573589
+    },
+    "26d998b3-c0d5-4b75-8e9d-bd4a25ffeb6e": {
+      "turn": 0,
+      "lastActivityAt": 1794269603932
+    },
+    "32727f94-db09-450e-a71b-32982c1b0920": {
+      "turn": 0,
+      "lastActivityAt": 1794269606601
+    },
+    "bf0e7caf-844c-4ed2-b266-b72edfea2a4b": {
+      "turn": 0,
+      "lastActivityAt": 1794269619907
+    },
+    "66770ae8-a7de-4d3f-9500-210750bc96bc": {
+      "turn": 0,
+      "lastActivityAt": 1794269712595
+    },
+    "540b5bf8-4193-44ee-999b-4f2d9dc0dc53": {
+      "turn": 0,
+      "lastActivityAt": 1794269714794
+    },
+    "d8417b8e-1409-4e56-af42-2fb9aecd9615": {
+      "turn": 0,
+      "lastActivityAt": 1794269832690
+    },
+    "5ac74563-9d0c-4a50-a9bc-2bb810802fbd": {
+      "turn": 0,
+      "lastActivityAt": 1794270135136
+    },
+    "dd5b6458-8e44-4f4a-bfd3-b8dacd2792bd": {
+      "turn": 0,
+      "lastActivityAt": 1794314123107
+    },
+    "5c53106d-b2cb-48ad-8581-7bf25514d6f1": {
+      "turn": 0,
+      "lastActivityAt": 1794271947396
+    },
+    "1dd6b356-1e93-47e0-8095-5a99547c592c": {
+      "turn": 0,
+      "lastActivityAt": 1794272020216
+    },
+    "7e8bb7dc-43ba-425f-87a8-77ab5c7a4689": {
+      "turn": 0,
+      "lastActivityAt": 1794272329124
+    },
+    "3b28ecd7-3cd2-46f0-9f23-1d7ab7c1487b": {
+      "turn": 0,
+      "lastActivityAt": 1794273316977
+    },
+    "fe393ae1-c5c1-49ba-ab07-b09c1ff87cee": {
+      "turn": 0,
+      "lastActivityAt": 1794275546192
+    },
+    "ec2fda09-c80a-4801-9373-685f5809a318": {
+      "turn": 0,
+      "lastActivityAt": 1794275650974
+    },
+    "e476078d-a17d-4ac4-bf46-264ce1597779": {
+      "turn": 0,
+      "lastActivityAt": 1794275680069
+    },
+    "fcb8b4a3-f211-48db-9303-75c00d066c84": {
+      "turn": 0,
+      "lastActivityAt": 1794276770950
+    },
+    "a111109c-a01b-4b82-af56-a29d22da008c": {
+      "turn": 0,
+      "lastActivityAt": 1794277893409
+    },
+    "f1c89233-d12d-4685-864a-1b836e30dfb8": {
+      "turn": 0,
+      "lastActivityAt": 1794279367275
+    },
+    "9b17b2f4-f8e8-4a59-b08a-67394f8a0b33": {
+      "turn": 0,
+      "lastActivityAt": 1794279146105
+    },
+    "78730d76-3edb-4210-9194-e91a78c160e5": {
+      "turn": 0,
+      "lastActivityAt": 1794279249965
+    },
+    "1175b117-59b8-4960-86c9-5c0c4389dd69": {
+      "turn": 0,
+      "lastActivityAt": 1794279270267
+    },
+    "88960207-f4aa-4c9a-b275-0dfdc7ef2f48": {
+      "turn": 0,
+      "lastActivityAt": 1794282218688
+    },
+    "59fa380f-a6e8-4391-a5a2-d4cee70ca47f": {
+      "turn": 0,
+      "lastActivityAt": 1794286563742
+    },
+    "128612df-7f88-41b0-9f14-147bf2dfa09c": {
+      "turn": 0,
+      "lastActivityAt": 1794284811628
+    },
+    "29677020-b66b-49e1-98c6-4381cb9f0bf9": {
+      "turn": 0,
+      "lastActivityAt": 1794282622760
+    },
+    "21166767-88dc-4559-aeae-72fa339af4cf": {
+      "turn": 0,
+      "lastActivityAt": 1794286185385
+    },
+    "c17788e3-b092-4369-8b83-9e6cd468e332": {
+      "turn": 0,
+      "lastActivityAt": 1794282798132
+    },
+    "eb5a2ed5-88a3-4e72-9a8e-f766c6e59d33": {
+      "turn": 0,
+      "lastActivityAt": 1794284231647
+    },
+    "6bba83ac-6825-4a56-9c33-bf044a4145d7": {
+      "turn": 0,
+      "lastActivityAt": 1794280855111
+    },
+    "50b99ded-6024-4ad4-9b26-a797c4a59935": {
+      "turn": 0,
+      "lastActivityAt": 1794281090583
+    },
+    "c6f91724-76f7-47ad-ba27-d2d317cfa6a6": {
+      "turn": 0,
+      "lastActivityAt": 1794282978657
+    },
+    "838e3c2f-0e51-4cfb-aee7-d82e2773f7ad": {
+      "turn": 0,
+      "lastActivityAt": 1794282395443
+    },
+    "a6215692-a787-49b4-88c4-0e7d1e70cfe0": {
+      "turn": 0,
+      "lastActivityAt": 1794282281532
+    },
+    "ba9e2ebf-aa3c-4056-bae6-e17cdbd83712": {
+      "turn": 0,
+      "lastActivityAt": 1794284137150
+    },
+    "34f63c1d-8289-42fc-9c2b-57d06d9604c2": {
+      "turn": 0,
+      "lastActivityAt": 1794286085927
+    },
+    "06db174a-8eed-48c6-9628-9711355d14a5": {
+      "turn": 0,
+      "lastActivityAt": 1794284695787
+    },
+    "d0e49c6b-048a-4bd1-a231-fe111ed931d6": {
+      "turn": 0,
+      "lastActivityAt": 1794320102635
+    },
+    "db6c05f7-78ad-4a3f-96dc-4ae3b0551dd6": {
+      "turn": 0,
+      "lastActivityAt": 1794285845492
+    },
+    "bd910c85-1d7b-4948-9616-bfdccd3c4e06": {
+      "turn": 0,
+      "lastActivityAt": 1794293601383
+    },
+    "5b972d6f-979a-4e07-a6a8-d655b34976c1": {
+      "turn": 0,
+      "lastActivityAt": 1794287768791
+    },
+    "2fb4f943-f867-46db-9fed-c8f877bfc273": {
+      "turn": 0,
+      "lastActivityAt": 1794290236803
+    },
+    "bf61e2bf-441b-45ad-98cc-d74dd2b4b09e": {
+      "turn": 0,
+      "lastActivityAt": 1794291470768
+    },
+    "a772c214-f10f-4a8a-860b-23a7f2156d31": {
+      "turn": 0,
+      "lastActivityAt": 1794291527192
+    },
+    "47a78b9e-5a9c-47a4-a246-25dd6066c1d8": {
+      "turn": 0,
+      "lastActivityAt": 1794293241935
+    },
+    "543a2129-500c-4f42-864e-c12ceea1fd95": {
+      "turn": 0,
+      "lastActivityAt": 1794295075809
+    },
+    "621fdb56-69f4-4586-a482-18fb6ff3dfa1": {
+      "turn": 0,
+      "lastActivityAt": 1794294000551
+    },
+    "7c68e9c3-2fdd-425a-a644-436d5c98a661": {
+      "turn": 0,
+      "lastActivityAt": 1794295792643
+    },
+    "1f1b8863-41bd-41de-9d47-247ee809ec2e": {
+      "turn": 0,
+      "lastActivityAt": 1794296439829
+    },
+    "ad27b91a-f7cf-41dd-839f-8a05b107dadf": {
+      "turn": 0,
+      "lastActivityAt": 1794295293448
+    },
+    "a924d787-5e00-4035-8010-931eaefa89e5": {
+      "turn": 0,
+      "lastActivityAt": 1795002521654
+    },
+    "476c0fd3-ee94-4d57-a41c-a6dd5c25e121": {
+      "turn": 0,
+      "lastActivityAt": 1794298942597
+    },
+    "session-70a165b7-22c9-4456-8d7b-eb6acc38460b": {
+      "turn": 2,
+      "lastActivityAt": 1794298906100
+    },
+    "fead6fff-bab3-44f0-af6b-7650b018bcd3": {
+      "turn": 0,
+      "lastActivityAt": 1794298840499
+    },
+    "056d3af4-af4e-4e3a-b846-06e37e51a1ad": {
+      "turn": 0,
+      "lastActivityAt": 1794299280070
+    },
+    "session-ef2017a5-9da2-418b-8b45-ae8698fde172": {
+      "turn": 0,
+      "lastActivityAt": 1794301122207
+    },
+    "session-90c2c652-fb68-49e4-83c1-d9b1db038f57": {
+      "turn": 45,
+      "lastActivityAt": 1794501492373
+    },
+    "0928ca83-a7b7-4196-af61-6cbc39e95b9c": {
+      "turn": 0,
+      "lastActivityAt": 1794304347703
+    },
+    "c98be1fc-12ed-4e50-b7ff-bf7087d70c99": {
+      "turn": 0,
+      "lastActivityAt": 1794304058882
+    },
+    "8563090b-32ae-4890-b51b-c53a473c7c3e": {
+      "turn": 0,
+      "lastActivityAt": 1794310343988
+    },
+    "73c08654-c169-489f-92c0-7f0a6eb15781": {
+      "turn": 0,
+      "lastActivityAt": 1794304645290
+    },
+    "44a403e0-0b13-43d9-b3f7-7e6511c4659e": {
+      "turn": 0,
+      "lastActivityAt": 1794304869894
+    },
+    "2aa32223-ca21-4a2e-9980-cb53ddb58d54": {
+      "turn": 0,
+      "lastActivityAt": 1794312350067
+    },
+    "8096c329-d34f-45f1-b4d9-ff4d480e83cf": {
+      "turn": 0,
+      "lastActivityAt": 1794313579608
+    },
+    "66a0c0f9-b344-4171-9fa9-3c14f5f542f9": {
+      "turn": 0,
+      "lastActivityAt": 1794320169869
+    },
+    "7723458f-fdb0-400d-850e-6d1eafee40ca": {
+      "turn": 0,
+      "lastActivityAt": 1794322755491
+    },
+    "408912cc-3cae-41fc-958f-a5565500dbe3": {
+      "turn": 0,
+      "lastActivityAt": 1794355417051
+    },
+    "5c407ad9-1b9e-4abe-802b-06b39959af94": {
+      "turn": 0,
+      "lastActivityAt": 1794357110485
+    },
+    "07438432-b9c2-464f-91ea-31fa7661f9c4": {
+      "turn": 0,
+      "lastActivityAt": 1794359398253
+    },
+    "session-1774556d-8de6-4c92-a438-6e652edf9de1": {
+      "turn": 9,
+      "lastActivityAt": 1794972784985
+    },
+    "1c68815e-95a6-434b-8918-1833729cd991": {
+      "turn": 0,
+      "lastActivityAt": 1794362500485
+    },
+    "fd1403a0-d106-4942-8b89-f157dcba46c0": {
+      "turn": 0,
+      "lastActivityAt": 1794447777739
+    },
+    "session-d911f3e3-e055-4978-8f96-3a61eb7b923b": {
+      "turn": 1,
+      "lastActivityAt": 1794362787867
+    },
+    "5446a390-3054-47c4-a494-b12d0af82711": {
+      "turn": 0,
+      "lastActivityAt": 1794363922682
+    },
+    "bc5537db-40ff-4659-818f-51771c238872": {
+      "turn": 0,
+      "lastActivityAt": 1794364878902
+    },
+    "34693362-2da3-4929-9716-e3bcfd9fee09": {
+      "turn": 0,
+      "lastActivityAt": 1794367548453
+    },
+    "ff2d6661-60c9-45a6-a269-1700ac2d9a2d": {
+      "turn": 0,
+      "lastActivityAt": 1794367552411
+    },
+    "f11ac41a-69ac-4098-a993-9dceb585d670": {
+      "turn": 0,
+      "lastActivityAt": 1794367722801
+    },
+    "6a47f6fd-0798-49f9-81dc-43568eb1d465": {
+      "turn": 0,
+      "lastActivityAt": 1794372341085
+    },
+    "0069d5c1-5c84-4cb9-96fc-fc0266b6bddb": {
+      "turn": 0,
+      "lastActivityAt": 1794374708193
+    },
+    "380071ef-f061-4749-93f6-74910785d3cb": {
+      "turn": 0,
+      "lastActivityAt": 1794375119672
+    },
+    "9f35d4e0-4aec-489e-a32f-f82de513d527": {
+      "turn": 0,
+      "lastActivityAt": 1794378306026
+    },
+    "283ef4fe-b6bb-44d9-af54-d3a178e8209c": {
+      "turn": 0,
+      "lastActivityAt": 1794380795529
+    },
+    "73e530f0-2288-4cb9-a84d-99985963942f": {
+      "turn": 0,
+      "lastActivityAt": 1794382195470
+    },
+    "2fe60633-4057-494a-8192-c8ff9c8c1b6c": {
+      "turn": 0,
+      "lastActivityAt": 1794381905542
+    },
+    "d3fed711-d3cc-4cc5-b7f0-d9fda6ed352c": {
+      "turn": 0,
+      "lastActivityAt": 1794383283396
+    },
+    "c17eb452-2885-4e5a-a3da-5e4e676f8460": {
+      "turn": 0,
+      "lastActivityAt": 1794382595713
+    },
+    "session-c95ab3da-a416-4101-a33e-d7b7425728e7": {
+      "turn": 1,
+      "lastActivityAt": 1794383228579
+    },
+    "447c5740-99c8-45f0-97e3-3cda7f14f88e": {
+      "turn": 0,
+      "lastActivityAt": 1794389747704
+    },
+    "2c720543-1261-4df9-8827-cb5ed6d0f56a": {
+      "turn": 0,
+      "lastActivityAt": 1794384884734
+    },
+    "92dfc387-bd18-48d5-812e-8bf779072998": {
+      "turn": 0,
+      "lastActivityAt": 1794388032937
+    },
+    "session-2043f7e8-b9f8-45cc-a240-1c2b938d57d1": {
+      "turn": 2,
+      "lastActivityAt": 1794449194631
+    },
+    "15d5c357-63e8-42a9-b2cd-b2f8b39d2bde": {
+      "turn": 0,
+      "lastActivityAt": 1794388200923
+    },
+    "78d7b761-0dc3-4e78-9d7c-efb917089429": {
+      "turn": 0,
+      "lastActivityAt": 1794389132554
+    },
+    "4f2dbc42-8f23-4e1d-8b7d-1e302cf8b7ba": {
+      "turn": 0,
+      "lastActivityAt": 1794389882874
+    },
+    "246e3b14-54a4-4b9a-b77d-0896b2fd86b2": {
+      "turn": 0,
+      "lastActivityAt": 1794392722713
+    },
+    "session-7554ff13-9a60-4a81-9e6c-4176153b20c7": {
+      "turn": 1,
+      "lastActivityAt": 1794396304405
+    },
+    "7b4fc99a-8f3e-49b8-8dc7-34f9b820e332": {
+      "turn": 0,
+      "lastActivityAt": 1794395216804
+    },
+    "7585f7f2-f40f-462d-9b1a-6e911936f197": {
+      "turn": 0,
+      "lastActivityAt": 1794396331633
+    },
+    "0bbb8563-9df8-42b4-811b-1fdf8ceea819": {
+      "turn": 0,
+      "lastActivityAt": 1794399480563
+    },
+    "6752e394-47c8-4fd0-9ee3-b67c460172cd": {
+      "turn": 0,
+      "lastActivityAt": 1794404240854
+    },
+    "a487b537-f164-4ba5-ad71-e52066f88403": {
+      "turn": 0,
+      "lastActivityAt": 1794404150033
+    },
+    "39af2961-6b01-43f7-8458-3c94c1a62db5": {
+      "turn": 0,
+      "lastActivityAt": 1794407037561
+    },
+    "c0f868f6-0a7b-47c0-90b4-8984f14e5496": {
+      "turn": 0,
+      "lastActivityAt": 1794407377671
+    },
+    "7339680b-216e-4373-9d9d-b683585d4b1e": {
+      "turn": 0,
+      "lastActivityAt": 1794409691379
+    },
+    "2940eaca-bde1-4618-8729-0c6f47d2d633": {
+      "turn": 0,
+      "lastActivityAt": 1794410587446
+    },
+    "75ed4951-65a5-402f-9a1a-69579f4866a2": {
+      "turn": 0,
+      "lastActivityAt": 1794415860985
+    },
+    "b92fe371-f8c1-4426-a2ce-b448d142a189": {
+      "turn": 0,
+      "lastActivityAt": 1794445137050
+    },
+    "d114d7da-f36b-452f-a660-3ff7471f8774": {
+      "turn": 0,
+      "lastActivityAt": 1794449110420
+    },
+    "c744b14d-55df-4ad5-9dcc-f7d07e8677b9": {
+      "turn": 0,
+      "lastActivityAt": 1794448607509
+    },
+    "2041b070-5c27-46a7-baf7-b9841a54844f": {
+      "turn": 0,
+      "lastActivityAt": 1794450956274
+    },
+    "session-eb07d1b3-aefe-4019-96a8-a769997b16ad": {
+      "turn": 3,
+      "lastActivityAt": 1794465178347
+    },
+    "1733a9af-b43f-4058-9e8c-cdebed3af408": {
+      "turn": 0,
+      "lastActivityAt": 1794453609960
+    },
+    "cb4b1fcd-bde1-427c-b67b-71e8bc6603ca": {
+      "turn": 0,
+      "lastActivityAt": 1794456595787
+    },
+    "1724e3fe-2d53-4cfc-b2e3-ae51d8858b97": {
+      "turn": 0,
+      "lastActivityAt": 1794456598525
+    },
+    "7cfffc27-7905-4a8e-9433-cd46e8487f34": {
+      "turn": 0,
+      "lastActivityAt": 1794457156086
+    },
+    "d4256a23-1af2-4b1e-8bca-cc30cf08c43d": {
+      "turn": 0,
+      "lastActivityAt": 1794463082828
+    },
+    "da6fecce-734b-4bc5-9305-52f85e272936": {
+      "turn": 0,
+      "lastActivityAt": 1794463761874
+    },
+    "session-02d3a9ee-6a50-4db9-968d-352055b1039a": {
+      "turn": 7,
+      "lastActivityAt": 1794477831706
+    },
+    "98e45594-3f1a-4183-91f0-99181ade873b": {
+      "turn": 0,
+      "lastActivityAt": 1794465031704
+    },
+    "0796ac24-54e0-4b35-82c0-59dd58be2998": {
+      "turn": 0,
+      "lastActivityAt": 1794465225054
+    },
+    "8c44b2c4-ebe3-4fe8-92e1-ebb09afb4ddf": {
+      "turn": 0,
+      "lastActivityAt": 1794466548684
+    },
+    "4daa4178-3c96-4da2-b815-4bb1ef5bc556": {
+      "turn": 0,
+      "lastActivityAt": 1794468314389
+    },
+    "d56dd93d-fb98-4cc1-befb-6289e188c2f2": {
+      "turn": 0,
+      "lastActivityAt": 1794467368653
+    },
+    "f5bb7058-cc32-407a-b415-69d7e46995c5": {
+      "turn": 0,
+      "lastActivityAt": 1794467454277
+    },
+    "1be61f47-cff0-4273-9887-e115829a7e9c": {
+      "turn": 0,
+      "lastActivityAt": 1794469110582
+    },
+    "session-49bbfab1-d285-4618-a915-488cab165e23": {
+      "turn": 1,
+      "lastActivityAt": 1794473394795
+    },
+    "9a68db8e-019c-474b-bce8-570d44849e4d": {
+      "turn": 0,
+      "lastActivityAt": 1794473249004
+    },
+    "session-d6068e44-8381-4679-9524-60f775c60c1f": {
+      "turn": 7,
+      "lastActivityAt": 1794483416345
+    },
+    "807f5539-44b5-4ba4-9bba-3f24a40fa523": {
+      "turn": 0,
+      "lastActivityAt": 1794473934434
+    },
+    "43ed11f3-107b-492b-978b-a4dd185784bb": {
+      "turn": 0,
+      "lastActivityAt": 1794475417610
+    },
+    "b26dd799-c3dc-4865-8e61-033cc3abc5f6": {
+      "turn": 0,
+      "lastActivityAt": 1794476446420
+    },
+    "c826bc9c-acea-4c19-8d07-2798fc3d38c7": {
+      "turn": 0,
+      "lastActivityAt": 1794475794302
+    },
+    "session-0b873b91-290f-4e1a-baf2-b625a6892901": {
+      "turn": 3,
+      "lastActivityAt": 1794484285845
+    },
+    "session-d73c80dd-39af-46e3-a04d-ebedebe7cfc5": {
+      "turn": 8,
+      "lastActivityAt": 1794489342555
+    },
+    "42dc5c75-2287-42f1-a954-cc47fb53d5e8": {
+      "turn": 0,
+      "lastActivityAt": 1794668370963
+    },
+    "a6459eb2-3ab4-4099-a120-6445c17229ec": {
+      "turn": 0,
+      "lastActivityAt": 1794588233034
+    },
+    "d616b1d2-5570-40b1-bfc5-081e64bbeb3c": {
+      "turn": 0,
+      "lastActivityAt": 1794484039466
+    },
+    "session-eb339156-43a8-489a-b23f-8a8f31ca8cff": {
+      "turn": 3,
+      "lastActivityAt": 1794485198468
+    },
+    "572f430f-6349-47b0-b1e8-379a227c6097": {
+      "turn": 0,
+      "lastActivityAt": 1794492981342
+    },
+    "79dd270a-42a8-48a1-80e8-29495547f915": {
+      "turn": 0,
+      "lastActivityAt": 1794493048181
+    },
+    "4b4d6e8a-02ec-4cba-aa2d-4768f2e6ea70": {
+      "turn": 0,
+      "lastActivityAt": 1794486866508
+    },
+    "c08974d9-5a0e-43b1-b366-29ec767117e8": {
+      "turn": 0,
+      "lastActivityAt": 1794487446319
+    },
+    "850e7c36-2afb-4324-9595-0033299c66b8": {
+      "turn": 0,
+      "lastActivityAt": 1794486582230
+    },
+    "186fc239-3918-40ea-91fb-0356dfb68a4c": {
+      "turn": 0,
+      "lastActivityAt": 1794486581980
+    },
+    "9ab50ea0-63ab-423a-b579-cd68c698a278": {
+      "turn": 0,
+      "lastActivityAt": 1794488486299
+    },
+    "da34293b-9e19-4bab-9bc4-7b80e3b5a041": {
+      "turn": 0,
+      "lastActivityAt": 1794488511623
+    },
+    "663c396e-038a-4b4e-b048-010a6df20526": {
+      "turn": 0,
+      "lastActivityAt": 1794488555636
+    },
+    "db3d319c-fc1c-4530-85ae-4e9d2675c127": {
+      "turn": 0,
+      "lastActivityAt": 1794488682601
+    },
+    "e21f6c8c-dc0a-4aea-9bbb-0ec674e69c4d": {
+      "turn": 0,
+      "lastActivityAt": 1794488708015
+    },
+    "fe409b7e-4aa1-4528-b223-6701a9c5a6c5": {
+      "turn": 0,
+      "lastActivityAt": 1794488766960
+    },
+    "a29e4022-dcb4-4308-b2cb-6f687ba642f2": {
+      "turn": 0,
+      "lastActivityAt": 1794488792009
+    },
+    "9117fc91-1bdf-40f5-a495-e53bb7d812f8": {
+      "turn": 0,
+      "lastActivityAt": 1794489349119
+    },
+    "129467c2-e77f-4eab-8fab-3e08990755a7": {
+      "turn": 0,
+      "lastActivityAt": 1794491051140
+    },
+    "753ebd20-c252-4654-9169-a536316e8153": {
+      "turn": 0,
+      "lastActivityAt": 1794492090137
+    },
+    "dfd8b758-b71c-475a-8386-5a740bdf8d04": {
+      "turn": 0,
+      "lastActivityAt": 1794491213470
+    },
+    "e6670a48-d968-43db-8a2c-47641d05decc": {
+      "turn": 0,
+      "lastActivityAt": 1794491555458
+    },
+    "session-519d693d-6fc6-4f29-9f1b-a1197475a0a4": {
+      "turn": 1,
+      "lastActivityAt": 1794491856023
+    },
+    "session-537b4c87-331b-4cc4-a154-146e81b3a896": {
+      "turn": 75,
+      "lastActivityAt": 1795053599878
+    },
+    "c464767c-0447-4bc0-a815-fc4dc0773a11": {
+      "turn": 0,
+      "lastActivityAt": 1794494861322
+    },
+    "0789e5e3-4f19-462f-939a-c7af4e9820b6": {
+      "turn": 0,
+      "lastActivityAt": 1794498617433
+    },
+    "8c2a1d66-32b6-4a51-8e55-bf373d07fbf6": {
+      "turn": 0,
+      "lastActivityAt": 1794498497794
+    },
+    "08ab0039-d9b5-4efe-a527-d1bbc8a86ea1": {
+      "turn": 0,
+      "lastActivityAt": 1794498929866
+    },
+    "session-18c5abd8-55db-427e-8221-3399b8381916": {
+      "turn": 1,
+      "lastActivityAt": 1794498437024
+    },
+    "92470ada-ba9d-4ea7-b1a8-41b209adf2e2": {
+      "turn": 0,
+      "lastActivityAt": 1794498272895
+    },
+    "578dbcb4-0e3a-4c74-aed4-78d10c0fbab4": {
+      "turn": 0,
+      "lastActivityAt": 1794499499911
+    },
+    "a2b70d83-0859-4bce-b875-d9d0b2781a5a": {
+      "turn": 0,
+      "lastActivityAt": 1794499679393
+    },
+    "dbb20d6c-a6d3-450c-98dd-37d05d5364ef": {
+      "turn": 0,
+      "lastActivityAt": 1794499105349
+    },
+    "b4fc76ff-305e-4a7a-9704-25a700c9c91a": {
+      "turn": 0,
+      "lastActivityAt": 1794500116579
+    },
+    "e8756399-c1e1-4d58-8ef6-1ddf7d577aa2": {
+      "turn": 0,
+      "lastActivityAt": 1794499905327
+    },
+    "d0681028-26f2-439d-b261-6d833e46fc2a": {
+      "turn": 0,
+      "lastActivityAt": 1794499564087
+    },
+    "ab9814fa-879e-4c0f-a106-4544c80b875b": {
+      "turn": 0,
+      "lastActivityAt": 1794499913988
+    },
+    "bde41a2f-4b9e-4f15-b26e-d4af24b46a71": {
+      "turn": 0,
+      "lastActivityAt": 1794529121551
+    },
+    "a90b0331-a693-4a3a-a170-bb9dfd375891": {
+      "turn": 0,
+      "lastActivityAt": 1794529621427
+    },
+    "c69033ed-c73d-4a56-b5a2-ad6d1887b440": {
+      "turn": 0,
+      "lastActivityAt": 1794532390790
+    },
+    "session-abe006ef-2f3d-4f15-b43a-4d2b985cd047": {
+      "turn": 3,
+      "lastActivityAt": 1794532682051
+    },
+    "session-1a89c5bd-75a7-4d20-a814-ff7977e1a450": {
+      "turn": 2,
+      "lastActivityAt": 1794540706766
+    },
+    "9c44e1e7-6563-47a4-9a93-8c8af90a05ca": {
+      "turn": 0,
+      "lastActivityAt": 1794535844639
+    },
+    "9ed6266f-66b4-46af-affa-4f847786edef": {
+      "turn": 0,
+      "lastActivityAt": 1794535646018
+    },
+    "d6fc44cc-d541-4e07-916c-cdbf661362ad": {
+      "turn": 0,
+      "lastActivityAt": 1794536190405
+    },
+    "session-00fb528d-344b-48f6-bf80-4bce093154a5": {
+      "turn": 24,
+      "lastActivityAt": 1794585601452
+    },
+    "31b2d0de-181a-4fab-8be0-134f2170691b": {
+      "turn": 0,
+      "lastActivityAt": 1794535699455
+    },
+    "7ef9ee24-8b1b-4ca7-b8c2-2e2abf7544dc": {
+      "turn": 0,
+      "lastActivityAt": 1794536714203
+    },
+    "643588c1-83ec-4524-aadb-deda129b5ac3": {
+      "turn": 0,
+      "lastActivityAt": 1794538069029
+    },
+    "session-09f2ba4a-abe7-45f3-8674-a755a788636e": {
+      "turn": 1,
+      "lastActivityAt": 1794538651148
+    },
+    "cba18ca8-8233-4e8a-83a1-6eec75f64552": {
+      "turn": 0,
+      "lastActivityAt": 1794538651671
+    },
+    "07eb3edf-5a9f-46cd-b9e0-3f9da77e7bef": {
+      "turn": 0,
+      "lastActivityAt": 1794539548660
+    },
+    "62ce3623-1e89-4b47-a0d5-9f9d8231e728": {
+      "turn": 0,
+      "lastActivityAt": 1794539291842
+    },
+    "98fe8869-8230-4641-ab11-ec958b714e23": {
+      "turn": 0,
+      "lastActivityAt": 1794540722939
+    },
+    "37486af0-a98e-41c6-830b-facba071931c": {
+      "turn": 0,
+      "lastActivityAt": 1794540767796
+    },
+    "c4f0e1a8-ce7e-496c-aed5-52a9b812694d": {
+      "turn": 0,
+      "lastActivityAt": 1794542877133
+    },
+    "8ca0e0cd-a062-437a-a387-4a592a58e8b0": {
+      "turn": 0,
+      "lastActivityAt": 1794544145679
+    },
+    "fed689b7-78cb-40bd-9f7f-2a1d985bc6b4": {
+      "turn": 0,
+      "lastActivityAt": 1794630539859
+    },
+    "1aee7f2d-a09d-4c61-bedb-86eee10fa580": {
+      "turn": 0,
+      "lastActivityAt": 1794544091471
+    },
+    "9a30273e-713f-42b9-a7d3-0ed6ec7a2f5c": {
+      "turn": 0,
+      "lastActivityAt": 1794628352655
+    },
+    "83c38156-0eed-4a60-8984-96ca7da3797d": {
+      "turn": 0,
+      "lastActivityAt": 1794547243076
+    },
+    "dc050ebe-0fcd-4cee-b3dd-01132442c26c": {
+      "turn": 0,
+      "lastActivityAt": 1794587179909
+    },
+    "dd0cd846-86f4-4bc0-912d-92bd637835a9": {
+      "turn": 0,
+      "lastActivityAt": 1794668501154
+    },
+    "9c566a62-04b3-4e8b-841d-3ac469c91187": {
+      "turn": 0,
+      "lastActivityAt": 1794668719610
+    },
+    "cdde06a9-f998-4826-9055-a5b06e66e391": {
+      "turn": 0,
+      "lastActivityAt": 1794550114149
+    },
+    "6a0d379e-0694-4131-8867-bffbbe422026": {
+      "turn": 0,
+      "lastActivityAt": 1794550306096
+    },
+    "60fd54c2-afaf-4b58-93d1-2d2f57543cf3": {
+      "turn": 0,
+      "lastActivityAt": 1794551474055
+    },
+    "a23f974e-6e90-4882-89bc-ee0f09290c85": {
+      "turn": 0,
+      "lastActivityAt": 1794551603145
+    },
+    "session-36c15752-b685-49cc-84ed-517aaf436e7e": {
+      "turn": 24,
+      "lastActivityAt": 1794926421829
+    },
+    "9edf23f7-5b4a-4ccd-91f8-af46dc43a8db": {
+      "turn": 0,
+      "lastActivityAt": 1794553332238
+    },
+    "d6584028-68cc-45b3-9418-2199044f08ae": {
+      "turn": 0,
+      "lastActivityAt": 1794553659709
+    },
+    "session-2e5768bb-02ba-4271-927e-c68fb808de0a": {
+      "turn": 5,
+      "lastActivityAt": 1794576080627
+    },
+    "448e982d-4530-4b3f-a2a7-bda23c2f05e7": {
+      "turn": 0,
+      "lastActivityAt": 1794635284643
+    },
+    "1ef5fd3f-f134-477f-8761-5d6e3c28e64a": {
+      "turn": 0,
+      "lastActivityAt": 1794556424504
+    },
+    "d7888df6-3865-4ee4-bb7b-8f3b197c8b0f": {
+      "turn": 0,
+      "lastActivityAt": 1794556492912
+    },
+    "6f50855e-021c-4ec0-acf9-252861a877e5": {
+      "turn": 0,
+      "lastActivityAt": 1794633294603
+    },
+    "2679bf4e-cdfb-4162-b913-809f026021e6": {
+      "turn": 0,
+      "lastActivityAt": 1794669706212
+    },
+    "12758343-e014-47da-8e74-f1e971da0546": {
+      "turn": 0,
+      "lastActivityAt": 1794559076724
+    },
+    "d21d92cb-59c7-4ab9-b10b-b06f9d208f05": {
+      "turn": 0,
+      "lastActivityAt": 1794559052035
+    },
+    "47e97f13-2b27-47a2-bddf-8031516063e8": {
+      "turn": 0,
+      "lastActivityAt": 1794559344291
+    },
+    "28a6ce9e-8668-4e84-8457-24fc7aa119ff": {
+      "turn": 0,
+      "lastActivityAt": 1794559902502
+    },
+    "6a645f48-8b57-4972-ae04-dbc5e21befdb": {
+      "turn": 0,
+      "lastActivityAt": 1794558723925
+    },
+    "5916afaa-bea2-4e25-b8fa-cd0bd8a2e107": {
+      "turn": 0,
+      "lastActivityAt": 1794559657656
+    },
+    "8b613417-f93a-4426-bbff-ad6850feb1d7": {
+      "turn": 0,
+      "lastActivityAt": 1794560498714
+    },
+    "99c0c191-7eb9-4068-9e80-16016d1e2cb2": {
+      "turn": 0,
+      "lastActivityAt": 1794561385885
+    },
+    "session-0bfe3417-8487-409c-804f-373b7787aac9": {
+      "turn": 0,
+      "lastActivityAt": 1794670593484
+    },
+    "077f571b-3203-476e-9d71-7db4fb1ec2d2": {
+      "turn": 0,
+      "lastActivityAt": 1794567147360
+    },
+    "72b5927f-bffd-46bb-ae14-8ef9a8f9f083": {
+      "turn": 0,
+      "lastActivityAt": 1794569097505
+    },
+    "80161863-135e-4d2e-a2b8-a724f9572186": {
+      "turn": 0,
+      "lastActivityAt": 1794568296299
+    },
+    "d7be9e12-2e49-4399-9510-3bb76a2061f8": {
+      "turn": 0,
+      "lastActivityAt": 1794569136549
+    },
+    "9c9cbfe4-91fb-4ae3-8548-0fa530881827": {
+      "turn": 0,
+      "lastActivityAt": 1794568390869
+    },
+    "644ad856-9895-4924-ad5c-283c6e4d8817": {
+      "turn": 0,
+      "lastActivityAt": 1794567692560
+    },
+    "ec7c49a1-2856-4f82-adf0-534245792810": {
+      "turn": 0,
+      "lastActivityAt": 1794569111379
+    },
+    "9d57b5ec-eaff-4f7b-802f-b8c825df004b": {
+      "turn": 0,
+      "lastActivityAt": 1794568899143
+    },
+    "d8629310-738b-4ac7-a1b0-2e36e3932152": {
+      "turn": 0,
+      "lastActivityAt": 1794572829866
+    },
+    "8a147f3d-69a7-426a-99d4-0dc5a0a62fda": {
+      "turn": 0,
+      "lastActivityAt": 1794574324696
+    },
+    "a5de6f8d-5fbf-4c5a-b225-e25926a2d837": {
+      "turn": 0,
+      "lastActivityAt": 1794576096101
+    },
+    "63b0168a-9dc4-400f-9cb7-400e54fda856": {
+      "turn": 0,
+      "lastActivityAt": 1794577288309
+    },
+    "e600656c-dbf7-4928-a36c-28318b3839e5": {
+      "turn": 0,
+      "lastActivityAt": 1794580472485
+    },
+    "9e440cfc-cfcf-47d8-b305-4c7dc5052368": {
+      "turn": 0,
+      "lastActivityAt": 1794581301382
+    },
+    "34546999-19ef-4917-a003-f873e086a14b": {
+      "turn": 0,
+      "lastActivityAt": 1794582234112
+    },
+    "7c0a0019-0c3d-4baa-aebe-120e32663ab3": {
+      "turn": 0,
+      "lastActivityAt": 1794582560869
+    },
+    "d670ad65-a593-4b36-942b-3243598a8739": {
+      "turn": 0,
+      "lastActivityAt": 1794583600520
+    },
+    "77b829a0-9590-440a-a207-b7df861dd133": {
+      "turn": 0,
+      "lastActivityAt": 1794584002829
+    },
+    "b82f52ca-1917-47e1-9bbc-278e36c6097c": {
+      "turn": 0,
+      "lastActivityAt": 1794584791892
+    },
+    "11d5222a-7ce4-48c6-92e1-3eb4a39ed6ba": {
+      "turn": 0,
+      "lastActivityAt": 1794587919865
+    },
+    "fc028f14-38df-446d-9631-17e467be152a": {
+      "turn": 0,
+      "lastActivityAt": 1794589904004
+    },
+    "ca2b41f1-4152-4c7e-b1f7-c8c7e146be6d": {
+      "turn": 0,
+      "lastActivityAt": 1794619490658
+    },
+    "2b579308-46d3-451e-a95b-d06767f9e5cb": {
+      "turn": 0,
+      "lastActivityAt": 1794621963574
+    },
+    "cb5add5c-3244-485e-aa91-8ad9b927cf95": {
+      "turn": 0,
+      "lastActivityAt": 1794621644783
+    },
+    "cec7320a-605e-4eb2-bb90-d76c8cd8b4ad": {
+      "turn": 0,
+      "lastActivityAt": 1794625027363
+    },
+    "96fa150e-8c6d-4f6a-88ca-7a9721bb518a": {
+      "turn": 0,
+      "lastActivityAt": 1794625740669
+    },
+    "3ceb73c1-e413-44e8-9b98-0183013f08e5": {
+      "turn": 0,
+      "lastActivityAt": 1794625831102
+    },
+    "ef6ad559-4df6-42f6-80b6-6bb3d03c0cd4": {
+      "turn": 0,
+      "lastActivityAt": 1794625645941
+    },
+    "7fffb90b-813d-4327-858f-5ce55dc50d15": {
+      "turn": 0,
+      "lastActivityAt": 1794626086895
+    },
+    "f6f783bd-3308-4852-97a4-87aac273044c": {
+      "turn": 0,
+      "lastActivityAt": 1794626228669
+    },
+    "06b85f0c-3bba-4cc1-8c36-36e1fc23e7b1": {
+      "turn": 0,
+      "lastActivityAt": 1794626523182
+    },
+    "ac4968de-072e-4f6c-8ebd-79b2b1c201a0": {
+      "turn": 0,
+      "lastActivityAt": 1794626442956
+    },
+    "8fd8eea6-e3ed-4e28-b2f3-6068712af078": {
+      "turn": 0,
+      "lastActivityAt": 1794630364752
+    },
+    "8291c26b-621f-4e64-8c3c-151e8f296cac": {
+      "turn": 0,
+      "lastActivityAt": 1794631329444
+    },
+    "96c43a0a-9ffe-43ba-8646-f6fa59f794c8": {
+      "turn": 0,
+      "lastActivityAt": 1794633577887
+    },
+    "287ce883-a7d3-43e6-986f-a91210d65e40": {
+      "turn": 0,
+      "lastActivityAt": 1794634543104
+    },
+    "9e2e4300-8ca5-418c-94ce-6463ab94afe6": {
+      "turn": 0,
+      "lastActivityAt": 1794651064167
+    },
+    "session-36a2b632-f719-4f4a-8135-53a6ab4eaf71": {
+      "turn": 5,
+      "lastActivityAt": 1794659581506
+    },
+    "4af4b6c1-b80e-45d8-8010-6f8e76a4879f": {
+      "turn": 0,
+      "lastActivityAt": 1794659991755
+    },
+    "689fccb7-f09d-41ad-965e-e181293220c5": {
+      "turn": 0,
+      "lastActivityAt": 1794660867229
+    },
+    "4672c9ee-f284-4a00-b453-a1348a29d4f1": {
+      "turn": 0,
+      "lastActivityAt": 1794661257846
+    },
+    "dba365f8-3171-483c-86b8-8fe152be16a5": {
+      "turn": 0,
+      "lastActivityAt": 1794663216115
+    },
+    "0d1cd263-55d2-4a0c-b9dc-a24cccedccd6": {
+      "turn": 0,
+      "lastActivityAt": 1794668377570
+    },
+    "58be4159-6ec8-46bf-a639-0c8e5456666d": {
+      "turn": 0,
+      "lastActivityAt": 1794667318933
+    },
+    "9b476d1b-1c37-4cd3-be47-eecbf334aa68": {
+      "turn": 0,
+      "lastActivityAt": 1794667254617
+    },
+    "7bec8e0f-8250-481c-b879-17c8fa770ae1": {
+      "turn": 0,
+      "lastActivityAt": 1794668442383
+    },
+    "a5f04665-a022-4881-9737-a2b5e42cfd53": {
+      "turn": 0,
+      "lastActivityAt": 1794669025083
+    },
+    "7f28b68b-3479-417e-a4bc-e1e14930bf71": {
+      "turn": 0,
+      "lastActivityAt": 1794669379716
+    },
+    "b376d9f7-6b2c-439f-99d8-c860f5ec2b81": {
+      "turn": 0,
+      "lastActivityAt": 1794670259484
+    },
+    "14914a6d-9739-4716-901f-b884596ae263": {
+      "turn": 0,
+      "lastActivityAt": 1794670096743
+    },
+    "39db4b36-78fc-4814-9161-bca551968f24": {
+      "turn": 0,
+      "lastActivityAt": 1794678739194
+    },
+    "a2da90a8-096c-4e8d-99a9-bc7af54f7e87": {
+      "turn": 0,
+      "lastActivityAt": 1794679396425
+    },
+    "aae76380-8cc0-4338-820b-d767b8e18558": {
+      "turn": 0,
+      "lastActivityAt": 1794681562215
+    },
+    "78214c9e-049f-4217-98bb-71b182f9f94b": {
+      "turn": 0,
+      "lastActivityAt": 1794684671840
+    },
+    "0d701f20-eddf-48fa-b6db-298f2d6e94dc": {
+      "turn": 0,
+      "lastActivityAt": 1794711558494
+    },
+    "session-225c638c-4309-4bd7-a066-40a6239c7759": {
+      "turn": 8,
+      "lastActivityAt": 1794720471847
+    },
+    "41bb7d65-03b6-41bb-9783-cd188be4b628": {
+      "turn": 0,
+      "lastActivityAt": 1794715685364
+    },
+    "787dc17c-4335-4789-87be-05a8138f4055": {
+      "turn": 0,
+      "lastActivityAt": 1794716275839
+    },
+    "cc50dd9d-e5e2-4d7f-bd36-29b508ca7f7e": {
+      "turn": 0,
+      "lastActivityAt": 1794719526383
+    },
+    "676b935f-c4dd-44fc-8674-27cec77421b7": {
+      "turn": 0,
+      "lastActivityAt": 1794719568029
+    },
+    "b0afb997-e2b2-4e71-841a-1aa518ce59a9": {
+      "turn": 0,
+      "lastActivityAt": 1794719921434
+    },
+    "b5fe3c62-222a-4c11-81eb-d4423e0f7f86": {
+      "turn": 0,
+      "lastActivityAt": 1794721244208
+    },
+    "d20d5fcc-ef91-4b2f-9cb9-2cf5b6dec832": {
+      "turn": 0,
+      "lastActivityAt": 1794721001076
+    },
+    "a4b398ea-b975-4890-9342-e4edd11c74b2": {
+      "turn": 0,
+      "lastActivityAt": 1794721881292
+    },
+    "fac4c023-3fa0-4055-a5f9-bef7faa264c9": {
+      "turn": 0,
+      "lastActivityAt": 1794721684582
+    },
+    "4dcd2ec5-99e4-425b-acfe-31732246820e": {
+      "turn": 0,
+      "lastActivityAt": 1794726071885
+    },
+    "98b48712-6acc-4fdd-98a1-af35580f6ad4": {
+      "turn": 0,
+      "lastActivityAt": 1794727823053
+    },
+    "256430fd-a177-4c24-aa15-85f3e3a9d8d4": {
+      "turn": 0,
+      "lastActivityAt": 1794731482666
+    },
+    "session-b90b8fa0-3e88-4009-9873-e7b7afb48e0e": {
+      "turn": 38,
+      "lastActivityAt": 1794906195423
+    },
+    "c4e6d5c3-abca-419e-b217-a22180ae93e0": {
+      "turn": 0,
+      "lastActivityAt": 1794734270111
+    },
+    "12c40eaf-3841-4f8f-8d99-b0172e15236c": {
+      "turn": 0,
+      "lastActivityAt": 1794733614999
+    },
+    "5d32a9ce-953f-41da-b3aa-274a61263bec": {
+      "turn": 0,
+      "lastActivityAt": 1794734271749
+    },
+    "ab87a34d-4bcd-4c24-8d1d-52eb28324b11": {
+      "turn": 0,
+      "lastActivityAt": 1794734826314
+    },
+    "cd027d38-6e90-459d-86fd-b0eedb289e8e": {
+      "turn": 0,
+      "lastActivityAt": 1794734640445
+    },
+    "eebd356e-4fb0-4cc8-86fe-95d9d387157a": {
+      "turn": 0,
+      "lastActivityAt": 1794736237504
+    },
+    "b5a2341f-8aff-43b0-8c7b-9c0870ef3749": {
+      "turn": 0,
+      "lastActivityAt": 1794740678792
+    },
+    "b3ae1716-0bb2-4b56-8a3e-f95a3a8abcf0": {
+      "turn": 0,
+      "lastActivityAt": 1794740666020
+    },
+    "f278c1ff-1ed3-4949-b357-88619d446281": {
+      "turn": 0,
+      "lastActivityAt": 1794741730431
+    },
+    "e33d103a-daac-4f01-8795-3f4e6d20661e": {
+      "turn": 0,
+      "lastActivityAt": 1794741725777
+    },
+    "7a8e53dd-218f-4d1e-a1f0-7d623cbf6a82": {
+      "turn": 0,
+      "lastActivityAt": 1794741823886
+    },
+    "ba3bfd43-a9ec-45ee-8eac-bdc865d5a049": {
+      "turn": 0,
+      "lastActivityAt": 1794745345845
+    },
+    "380cce0e-3f66-46a8-afa4-aa342f3c0e49": {
+      "turn": 0,
+      "lastActivityAt": 1794756523985
+    },
+    "4fe75996-a968-4d64-a96e-afa3407a709a": {
+      "turn": 0,
+      "lastActivityAt": 1794756891878
+    },
+    "e7a99e5d-b5d4-4602-886b-dacb33f2fd50": {
+      "turn": 0,
+      "lastActivityAt": 1794759388578
+    },
+    "deb28b29-be69-4017-92a4-8224bd412a9d": {
+      "turn": 0,
+      "lastActivityAt": 1794760326595
+    },
+    "8b5f3c4e-02cc-4dff-98a1-a91e2883a139": {
+      "turn": 0,
+      "lastActivityAt": 1794795520632
+    },
+    "74f498b0-50b7-4c8e-912c-11dc993da54e": {
+      "turn": 0,
+      "lastActivityAt": 1794796482361
+    },
+    "e2df2dc2-98f2-487b-9660-38aff2941994": {
+      "turn": 0,
+      "lastActivityAt": 1794797819318
+    },
+    "5db004cd-4342-4f09-a50e-b8c144fb0bcd": {
+      "turn": 0,
+      "lastActivityAt": 1794798935436
+    },
+    "session-7f6c0990-2ea5-43cd-a19d-3530ad4311ac": {
+      "turn": 1,
+      "lastActivityAt": 1794800224426
+    },
+    "6d856f80-9e0c-4c9e-b538-bb8b934a65de": {
+      "turn": 0,
+      "lastActivityAt": 1794800249648
+    },
+    "da0de504-75a8-4574-9281-e856618735f7": {
+      "turn": 0,
+      "lastActivityAt": 1794801732800
+    },
+    "e9e03ee4-2a91-4fc5-af07-d2fce5d3a281": {
+      "turn": 0,
+      "lastActivityAt": 1794801131813
+    },
+    "b0901dc9-dd83-4d73-bffb-2648941f4221": {
+      "turn": 0,
+      "lastActivityAt": 1794801408662
+    },
+    "90495842-c8bf-4371-880c-b36cd7f2728e": {
+      "turn": 0,
+      "lastActivityAt": 1794801529057
+    },
+    "2caf7051-b095-4b0c-a6d7-510ce7e9f044": {
+      "turn": 0,
+      "lastActivityAt": 1794801426526
+    },
+    "b4f9cee8-de28-4928-8fe1-7c10b696d466": {
+      "turn": 0,
+      "lastActivityAt": 1794801969019
+    },
+    "04302fbb-131b-4a52-919b-fe9d4d5a3dfc": {
+      "turn": 0,
+      "lastActivityAt": 1794806159134
+    },
+    "3e168c75-a315-4d35-b6ea-8d6f9bd1d99e": {
+      "turn": 0,
+      "lastActivityAt": 1794806928757
+    },
+    "e46815f6-b890-45e1-beaa-6058baae2378": {
+      "turn": 0,
+      "lastActivityAt": 1794809411549
+    },
+    "afe66e0b-9fb7-41c6-b3db-003f31c7f307": {
+      "turn": 0,
+      "lastActivityAt": 1794809792486
+    },
+    "01e1a241-be7e-4e43-8bd0-e11774d611f4": {
+      "turn": 0,
+      "lastActivityAt": 1794810305251
+    },
+    "afdd0150-e7e8-4709-bb8d-f962565df68d": {
+      "turn": 0,
+      "lastActivityAt": 1794810731134
+    },
+    "010042c2-b96b-420d-bf7a-06491cf76322": {
+      "turn": 0,
+      "lastActivityAt": 1794811204717
+    },
+    "session-2ab66e71-2074-4a74-b980-a3227327bd2f": {
+      "turn": 12,
+      "lastActivityAt": 1795002835434
+    },
+    "d81fc93d-8f82-465e-80ee-4130a5267ec8": {
+      "turn": 0,
+      "lastActivityAt": 1794816295873
+    },
+    "8bf74b89-ba75-4558-b008-469ed6676c40": {
+      "turn": 0,
+      "lastActivityAt": 1794815612496
+    },
+    "e1692068-8f9f-4d58-8da6-1ed6d63ff42a": {
+      "turn": 0,
+      "lastActivityAt": 1794816053413
+    },
+    "c52fa97e-2b24-4b8e-b98d-1adbf2f11f75": {
+      "turn": 0,
+      "lastActivityAt": 1794818110525
+    },
+    "session-b7904845-3959-4220-9184-c1acf5810945": {
+      "turn": 2,
+      "lastActivityAt": 1794879461149
+    },
+    "c6cb793c-9296-4df3-98c2-37e6e05ed59c": {
+      "turn": 0,
+      "lastActivityAt": 1794822577071
+    },
+    "5d21f840-cbbb-4265-87dd-39aa8fb63f80": {
+      "turn": 0,
+      "lastActivityAt": 1794822053241
+    },
+    "260e5c83-8e3b-4917-8800-0d611ba542e7": {
+      "turn": 0,
+      "lastActivityAt": 1794822024709
+    },
+    "5f90851f-df51-4797-ba4a-0534db8df68e": {
+      "turn": 0,
+      "lastActivityAt": 1794823298264
+    },
+    "session-ee43a2f1-9a34-421a-8ec2-b667a7ae1d41": {
+      "turn": 1,
+      "lastActivityAt": 1794825490962
+    },
+    "a26aee08-174a-4b6f-a907-7afd698230a3": {
+      "turn": 0,
+      "lastActivityAt": 1794848915509
+    },
+    "session-a27920bb-a219-4b14-a31a-3abfd0be6ca3": {
+      "turn": 16,
+      "lastActivityAt": 1794906447300
+    },
+    "818080f2-fdd9-4d6c-ba8f-08a80d3b30fe": {
+      "turn": 0,
+      "lastActivityAt": 1794884754756
+    },
+    "b9460538-d15f-41e9-a933-16bc7a363865": {
+      "turn": 0,
+      "lastActivityAt": 1794884611685
+    },
+    "56e46a43-676f-4392-b365-ebc3c05cd557": {
+      "turn": 0,
+      "lastActivityAt": 1794886456169
+    },
+    "6c6fae11-0028-4579-9d7a-c8b52a34cfb3": {
+      "turn": 0,
+      "lastActivityAt": 1794885398000
+    },
+    "f530916e-be8d-4e34-89dd-3819f9109d72": {
+      "turn": 0,
+      "lastActivityAt": 1794886801048
+    },
+    "36db881a-5cd8-42be-9d4d-b0ea37247682": {
+      "turn": 0,
+      "lastActivityAt": 1794887965506
+    },
+    "8b243b48-21df-41e8-94ba-9575a3d5ab5b": {
+      "turn": 0,
+      "lastActivityAt": 1794888222465
+    },
+    "e049f4e2-527e-4727-9062-9dc73b5a920f": {
+      "turn": 0,
+      "lastActivityAt": 1794888801246
+    },
+    "fe76362b-801d-4256-becb-027670c24ce0": {
+      "turn": 0,
+      "lastActivityAt": 1794888838666
+    },
+    "af096615-fc8d-437b-ad29-931e7788aa98": {
+      "turn": 0,
+      "lastActivityAt": 1794890729017
+    },
+    "ac7ebc34-b605-4cb3-9661-9942db01c1bf": {
+      "turn": 0,
+      "lastActivityAt": 1794891421613
+    },
+    "6a4a6999-0f29-4522-bd13-4efd2c4d0da7": {
+      "turn": 0,
+      "lastActivityAt": 1794892014823
+    },
+    "session-65e884e3-3b28-4863-80a3-cb6105251d75": {
+      "turn": 10,
+      "lastActivityAt": 1794970456318
+    },
+    "session-9edbc460-cb93-4f8d-aa13-b5d587dd5623": {
+      "turn": 3,
+      "lastActivityAt": 1794902430310
+    },
+    "fe53be7f-f787-4484-8488-f9560ad2eec8": {
+      "turn": 0,
+      "lastActivityAt": 1794899750594
+    },
+    "5c0f4c15-38ee-4556-b3fa-f009fbb8c7f8": {
+      "turn": 0,
+      "lastActivityAt": 1794899679178
+    },
+    "70ac0bae-001e-40f2-9cb8-c865cac3d97a": {
+      "turn": 0,
+      "lastActivityAt": 1794904916930
+    },
+    "bce99dc6-b582-460b-8975-a3b7579d4852": {
+      "turn": 0,
+      "lastActivityAt": 1794904590242
+    },
+    "da5c31ec-3e0a-41f5-898d-e0344430ae13": {
+      "turn": 0,
+      "lastActivityAt": 1794901463861
+    },
+    "9969b1f0-6cb8-4114-9f91-988dbb2dfceb": {
+      "turn": 0,
+      "lastActivityAt": 1794902471333
+    },
+    "cdb29acb-18b2-44cf-b15f-a429b407758a": {
+      "turn": 0,
+      "lastActivityAt": 1794905770503
+    },
+    "9af12f77-5f32-4bac-8ac2-2e351cbfaa01": {
+      "turn": 0,
+      "lastActivityAt": 1794905893849
+    },
+    "2194b2ca-f2f2-4e8e-a724-50aa4dfdcdd8": {
+      "turn": 0,
+      "lastActivityAt": 1794906299056
+    },
+    "9340a9fd-a4be-452a-847e-1ef41dc472f9": {
+      "turn": 0,
+      "lastActivityAt": 1794907799794
+    },
+    "1a50ba85-88ef-4aa3-8b82-ba68f4208953": {
+      "turn": 0,
+      "lastActivityAt": 1794908843453
+    },
+    "f63978ad-8fee-43d4-bec7-c59c2541a481": {
+      "turn": 0,
+      "lastActivityAt": 1794908787038
+    },
+    "0a64bf5b-212f-46f3-8f76-93f408284e9c": {
+      "turn": 0,
+      "lastActivityAt": 1794908761670
+    },
+    "d281e0cc-a78c-4fdc-9588-0e6240538940": {
+      "turn": 0,
+      "lastActivityAt": 1794909819248
+    },
+    "cc064425-65c6-4386-8366-a0692140c683": {
+      "turn": 0,
+      "lastActivityAt": 1794912396298
+    },
+    "ccee3add-b187-40e5-a180-0600ce4a2419": {
+      "turn": 0,
+      "lastActivityAt": 1794926954247
+    },
+    "a1977462-91ea-448a-8fc4-132af3f7a735": {
+      "turn": 0,
+      "lastActivityAt": 1794926892348
+    },
+    "bf881463-79a6-4c2d-bce3-6b89fc274006": {
+      "turn": 0,
+      "lastActivityAt": 1794927167126
+    },
+    "69167fb1-4c5d-4ff7-a31b-a2b1cb9f39b2": {
+      "turn": 0,
+      "lastActivityAt": 1794927491545
+    },
+    "4c3f7fb7-1dbb-49db-8447-9a44c7501c88": {
+      "turn": 0,
+      "lastActivityAt": 1794929504883
+    },
+    "b3724c27-cbe0-4c7a-adc8-44588436c936": {
+      "turn": 0,
+      "lastActivityAt": 1795001959713
+    },
+    "7c53ca01-8a14-49d7-98ce-681abd6638a9": {
+      "turn": 0,
+      "lastActivityAt": 1794929866158
+    },
+    "1c142f06-d001-4c99-946e-4c3c54b5921c": {
+      "turn": 0,
+      "lastActivityAt": 1794930437086
+    },
+    "f56156c2-f1bd-457b-99ae-40372a6c2853": {
+      "turn": 0,
+      "lastActivityAt": 1794938995704
+    },
+    "eca8e8b9-e196-4ce7-a979-ae241a40a9a6": {
+      "turn": 0,
+      "lastActivityAt": 1794932496473
+    },
+    "d0ea5a57-9bdc-4a55-b10e-804b1cef5631": {
+      "turn": 0,
+      "lastActivityAt": 1794935150842
+    },
+    "ecbc9460-ac25-4ee8-a1d5-83078337fa22": {
+      "turn": 0,
+      "lastActivityAt": 1794937493637
+    },
+    "bf62ac01-d999-4842-9122-7a595630e9f3": {
+      "turn": 0,
+      "lastActivityAt": 1794937330766
+    },
+    "bffb7d64-e7fb-4915-bdae-dd419916aced": {
+      "turn": 0,
+      "lastActivityAt": 1794939432706
+    },
+    "2042b7e6-f14f-4dfd-84af-ab2e66223e3d": {
+      "turn": 0,
+      "lastActivityAt": 1794939994673
+    },
+    "91b28808-b7e1-4f0f-b9a4-38ef1bf1bc69": {
+      "turn": 0,
+      "lastActivityAt": 1794960597937
+    },
+    "de3ae391-d766-4b79-bf29-856defdf8d9a": {
+      "turn": 0,
+      "lastActivityAt": 1794963644414
+    },
+    "session-ccd29066-2b27-447e-a2b7-8dd11910f391": {
+      "turn": 29,
+      "lastActivityAt": 1795053198247
+    },
+    "180e2a04-be41-4d02-9970-9244341a95f7": {
+      "turn": 0,
+      "lastActivityAt": 1794966863868
+    },
+    "session-8f0fa265-f614-479d-b400-889c9ddb4f60": {
+      "turn": 0,
+      "lastActivityAt": 1794973015495
+    },
+    "c01716cd-1f8d-4f22-8f36-52a65f0f6190": {
+      "turn": 0,
+      "lastActivityAt": 1794972352690
+    },
+    "f04b9471-66e4-4137-8831-ae17b86f1fd1": {
+      "turn": 0,
+      "lastActivityAt": 1794972608290
+    },
+    "b7d39a7a-2cf3-4103-90f8-9d397541cc60": {
+      "turn": 0,
+      "lastActivityAt": 1794972747645
+    },
+    "193725e4-caac-4f95-8e9a-d89b57e2c2ef": {
+      "turn": 0,
+      "lastActivityAt": 1794973020341
+    },
+    "27a9fe38-5a48-4755-aace-1446936a322e": {
+      "turn": 0,
+      "lastActivityAt": 1794974983585
+    },
+    "9ea942df-10ba-4e88-b181-d94b162cca3e": {
+      "turn": 0,
+      "lastActivityAt": 1794976221416
+    },
+    "ed5c7e32-e251-429d-9496-9f0b45484b18": {
+      "turn": 0,
+      "lastActivityAt": 1794976629129
+    },
+    "266df0c8-4776-4abd-a7f4-12d17b586d75": {
+      "turn": 0,
+      "lastActivityAt": 1794982080688
+    },
+    "9265485e-1813-42bd-8ee7-50aa52db7b77": {
+      "turn": 0,
+      "lastActivityAt": 1794983953016
+    },
+    "1ee6206c-3476-48d4-91b2-551a201fbca5": {
+      "turn": 0,
+      "lastActivityAt": 1794985594695
+    },
+    "86a5d7dd-b991-42be-b5bf-5331dc1e8dc9": {
+      "turn": 0,
+      "lastActivityAt": 1794986208387
+    },
+    "57f7d0b1-fc4c-4d26-a980-94cda883298d": {
+      "turn": 0,
+      "lastActivityAt": 1794986439831
+    },
+    "ce3193af-5e47-42a6-87b7-54a43bcc9e70": {
+      "turn": 0,
+      "lastActivityAt": 1794986553055
+    },
+    "a852d40d-90ff-4b4f-9d1a-777479c535ea": {
+      "turn": 0,
+      "lastActivityAt": 1794986580770
+    },
+    "fd4ec1da-3f86-446b-bd1c-1a7e1dd157ad": {
+      "turn": 0,
+      "lastActivityAt": 1794986852485
+    },
+    "c395e703-bdd0-47ba-9d2c-059508b08b48": {
+      "turn": 0,
+      "lastActivityAt": 1794986945954
+    },
+    "d451c3b1-7fda-4974-810a-de9e46619160": {
+      "turn": 0,
+      "lastActivityAt": 1794988829590
+    },
+    "9a0c73f2-9558-4656-a87c-9db12c0a0b58": {
+      "turn": 0,
+      "lastActivityAt": 1794991264428
+    },
+    "f5cbb2da-931a-4394-a73c-dc7f6700954c": {
+      "turn": 0,
+      "lastActivityAt": 1794991781148
+    },
+    "22df53ab-c442-4913-b862-545757f2ec68": {
+      "turn": 0,
+      "lastActivityAt": 1794993986840
+    },
+    "ce1846e3-05c7-4954-94ac-ee26582fc976": {
+      "turn": 0,
+      "lastActivityAt": 1794994088163
+    },
+    "664b3fc5-3e38-4c24-ab62-25196b97ff50": {
+      "turn": 0,
+      "lastActivityAt": 1794994678241
+    },
+    "95923aec-8727-4754-8fb9-909a1cff3446": {
+      "turn": 0,
+      "lastActivityAt": 1794997672584
+    },
+    "2888a304-d2a7-4ee4-869b-f525c840881f": {
+      "turn": 0,
+      "lastActivityAt": 1794996141839
+    },
+    "fd8e3173-0107-4197-9925-63d93f09e920": {
+      "turn": 0,
+      "lastActivityAt": 1794997774981
+    },
+    "f76063cc-1dc0-4589-9e87-bf12c33239ce": {
+      "turn": 0,
+      "lastActivityAt": 1795000305248
+    },
+    "28f5a9ce-4b11-43af-87f8-879e410a5c97": {
+      "turn": 0,
+      "lastActivityAt": 1795000844613
+    },
+    "30da4116-dcf7-4714-9034-9ed80ee8a110": {
+      "turn": 0,
+      "lastActivityAt": 1795001591414
+    },
+    "2c6868b7-87c8-4d26-b2a3-b39b37715684": {
+      "turn": 0,
+      "lastActivityAt": 1795003740344
+    },
+    "f5c59275-81c7-449e-a713-9a440e632a04": {
+      "turn": 0,
+      "lastActivityAt": 1795006404687
+    },
+    "1718e048-5853-4bf2-9eee-7023b24c4cd2": {
+      "turn": 0,
+      "lastActivityAt": 1795027318449
+    },
+    "f0856661-5ca1-4aca-8128-9f8ef7f5aaef": {
+      "turn": 0,
+      "lastActivityAt": 1795052230580
+    }
+  },
+  "byDomain": {
+    "REST API/推送": 33,
+    "误判复核": 17,
+    "SSO/Token/EpointMsg": 125,
+    "周报/采集/网页提取": 14,
+    "测试环境/平台格式": 14,
+    "日志填写": 74,
+    "项目核心": 13,
+    "原型开发": 5,
+    "录屏/API": 11,
+    "DSH 启动命令": 2,
+    "系统工具": 2,
+    "规则/经验": 18,
+    "邮件/报销/日历": 9,
+    "RackNerd/Cloudreve": 2,
+    "打印/CA": 5,
+    "浏览器自动化": 4,
+    "frp/控制": 41,
+    "知识库管线": 8,
+    "综合": 14,
+    "评标日志/签章": 1,
+    "系统工具/调试": 53,
+    "省平台与开标大厅": 1,
+    "记忆插件 dsh-memory": 14,
+    "wait-float": 2,
+    "决策/时间轴": 37,
+    "项目文档生成": 2,
+    "原型交互/悬浮窗分册": 8,
+    "AI问答助手": 1,
+    "知识库建设分册": 2,
+    "财经测算/评标日志/收割统计/月度合规口径/评标定标排除 归档": 3,
+    "剪贴板": 1,
+    "刷课/课程学习/刷进度": 5,
+    "长沙数据分析系统数据库核查（表5 规范符合性、前缀推断、疑表）": 1,
+    "DSH 环境/升级": 1,
+    "长沙数据分析系统核查（表5/前缀/疑表）": 8,
+    "打卡助手 App": 1,
+    "核查表5/前缀": 4,
+    "数据分析系统数据库核查/anyfabric 智能理解": 6,
+    "anyfabric接口/判定": 4,
+    "发改委项目归档（财经测算/评标日志/收割统计/月度合规口径/评标定标排除）": 1,
+    "09-11 完工记录/口径": 1,
+    "编码/环境工具链": 1,
+    "政策法规库/湖南文号速查": 4,
+    "跨项目经验/沙箱边界": 1,
+    "数据分析系统/anyfabric": 5,
+    "长沙数据分析系统（核查/批量/anyfabric/完工记录/报告页）": 1,
+    "知识库建设": 4,
+    "交易长沙承包制/包工（规则/PMO自评/包工指导价/试点16合同/A2026040158）": 6,
+    "低频索引（7 项：专项调查/子代理模型/会话检索/规则经验/能力总览/隧道细节/长沙数据分析/脱敏自检）＋长沙数据分析系统（核查/批量/anyfabric/完工记录/报告页）": 11,
+    "周报/采集/提取": 14,
+    "机器管招投标系统（功能完善/性能提升）": 1,
+    "检测统计/客户表定稿": 18,
+    "决策/时间轴/云资源变更方案": 5,
+    "测试环境/格式": 56,
+    "政务云资源申请（分类B/单价/上线）": 3,
+    "发改委项目归档（财经测算/评标日志/收割统计/月度合规/评标定标/检测点提示语/范本普查/周报口径）": 5,
+    "邮件/报销/日历/月度对账": 4,
+    "原型交互/悬浮窗": 2,
+    "小米 15 Ultra · pandora-leica M9 逆向与 NPU 修复（`com.kobbin.leica`，已跑通 result=0）": 15,
+    "DSH 环境": 1,
+    "编码环境": 1,
+    "低频索引（专项调查/子代理模型/会话检索/能力总览/隧道细节/长沙数据分析分册/脱敏自检）": 5,
+    "交易长沙承包制（规则/PMO自评/包工指导价/试点16合同/A2026040158）": 3,
+    "跨项目经验/沙箱": 1,
+    "决策/时间轴/云资源变更": 9,
+    "机器管招投标系统": 8,
+    "远程运维隧道/三用法": 5,
+    "hnsggzy 中标": 1,
+    "汇报材料": 1,
+    "低频索引（专项调查/子代理模型/会话检索/隧道细节等）": 4,
+    "知识库": 2,
+    "汇报材料/原型交互/政务云资源": 3,
+    "dsh-memory": 32,
+    "跨项目经验/沙箱/编码环境/DSH/Android": 27,
+    "DSH 启动": 2,
+    "低频兜底（专项调查/子代理模型/会话检索/隧道细节）": 26,
+    "漂移定律与长焦自适应": 9,
+    "核心": 1,
+    "soloA 漂移复刻与自适应开关": 2,
+    "徕卡 2026-10-11~13 决策与工程纪律": 13,
+    "徕卡 2026-10-15 三线收官": 1,
+    "REST API": 6,
+    "低频兜底（专项/子代理模型/会话检索/隧道）": 5,
+    "低频（何时:按理均查低频）": 5,
+    "PowerShell/计划任务/编码坑": 38,
+    "核对量纲/工具输出上限": 1,
+    "相机/徕卡一瞬（整节下沉：取证/漂移/水印/悬浮窗 ADB/HDR·MPF·G1）": 2,
+    "相机/徕卡一瞬（整节下沉：取证/漂移/水印/HDR·MPF·G1）": 3,
+    "检测统计/客户表": 20,
+    "低频": 2,
+    "DSH 0.2.1-rc.3 三补丁/安全模式清档/400": 2,
+    "核对量纲": 2,
+    "相机/徕卡一瞬（取证/漂移/水印/HDR·MPF·G1）": 50,
+    "周事项": 6,
+    "库容量": 2,
+    "结论时效": 1,
+    "方案B 变焦胶囊": 7,
+    "远程运维隧道": 2,
+    "DSH 补丁生命周期": 2,
+    "MEMORY-index-相机徕卡一瞬.md（2026-10-01 由 index.md 整节下沉）": 2,
+    "会话摘要 2026-08-25": 1,
+    "MEMORY-dsh-memory-归档.md（插件版本史与回归闭环档案）": 2,
+    "2026-10-29": 2,
+    "MEMORY-徕卡一瞬 · 交付物与发布（纯索引文件）": 1,
+    "agent周事项 · 隧道/代理诊断与 filebox 取件（2026-09-23）": 2,
+    "子代理对话": 1,
+    "Memory spillover — 评标系统 bigdata 日志分析, checkPDFAsync 超时, Foxit 签章": 1,
+    "dsh-memory 主题化改造：决策与原型（2026-10-29，含二次对齐修订）": 1,
+    "长沙交易场地 · OA 部署申请单 BSGL20260824015 代填实录（原文逐字未改）": 2,
+    "MEMORY-global-跨项目经验（踩坑/约定）": 1,
+    ".HNSZF 标书文件格式与三种手动解包法（新点 J8.0）": 2,
+    "全局 · 分发与「机制生效」判定坑（2026-10-12 dream 提升，源 [ses 2026-10-11/12]）": 1,
+    "插件开发调整（工作区 `E:\\工具\\插件开发调整`）": 2,
+    "agent周事项-冷节汇编": 4,
+    "OA 访问与 OpenVPN 分流（2026-10-13 定稿）": 2,
+    "2026-09-03": 1,
+    "MEMORY-徕卡一瞬 · APK 逆向历史（启动期，2026-09-18~19）": 1,
+    "2026-10-02": 1,
+    "MEMORY-bid-system-api.md": 2,
+    "MEMORY-徕卡一瞬-1008水印开关50MP攻坚": 1,
+    "MEMORY-107服务器-docker日志自旋.md": 1,
+    "DSH Desktop 调试与源码配方（CDP / asar / ui-aqua A/B）": 1,
+    "DSH Agent Teams（0.2.2-rc.2 重构：agent-team bundle 与 subagent 体系）": 2,
+    "省本级行政监督平台": 1,
+    "长沙交易场地 · 资源下发正式归档（原文逐字未改）": 1,
+    "主题时效链": 2,
+    "中转 wkapi.pro（悟空 ai）计费结构 vs DeepSeek 官方（2026-10-26 实测定案）": 1,
+    "DSH 工具链踩坑（2026-10-26 回填）": 1,
+    "MEMORY-徕卡一瞬-1019自动切换连环修复（probe155→194 / 极性坑 16 个 / 工程环境）": 1,
+    "会话摘要 2026-08-21": 1,
+    "dsh-remote 远程镜像页 STALE 缓存 × DSH rev 强校验（2026-09-27 定位）": 2,
+    "月度报销日志合同对账": 1,
+    "agent周事项 · 无头浏览器远端重下 + 材料汇总终版验收（2026-09-23 夜）": 1,
+    "dsh-memory 插件早期技术细节（2026-08-30~09-03 从 projects/dsh-memory记忆插件.md 提取）": 1,
+    "2026-09-30": 1,
+    "MEMORY-徕卡一瞬-主档节明细（2026-09-20~22 未下沉部分）": 1,
+    "授课视频生成（PPTX 课件 → 40 分钟讲解视频）": 1,
+    "徕卡一瞬 · 2026-10-26 链路⑤ LUT8 位精确收口 + 照度反推打通（device `2.1.7-lut8g` 660006406）": 1,
+    "湖南省发改委-冷节汇编": 3,
+    "徕卡一瞬 · 2026-10-21~22 长焦 HDR 判据、卡死恢复与增益图迭代": 1,
+    "dsh-memory · 会话日志损坏与修复 / dsh 0.1.7 适配 / 400 根治（2026-09-27 自重超限主档整节下沉；原文要点一字未改）": 1,
+    "徕卡一瞬-变焦映射与cameraId实测": 1,
+    "长沙交易场地智能化系统升级改造 — 历史归档": 1,
+    "MEMORY-global-子代理模型约定": 1,
+    "徕卡一瞬 · 异常耗电静态排查（2026-09-29 离线，未连手机）": 1,
+    "MEMORY-徕卡一瞬 · 15 Pro（haotian）两处闪退根因定案（2026-10-11）": 1,
+    "徕卡一瞬 —— 4.3x 丢图根因定案（enableMFNR）与改名路线失败 [ses 2026-09-27 下午]": 1,
+    "DSH 0.2.1-rc.3 三补丁重放与安全模式清档事故（2026-10-24）": 1,
+    "徕卡一瞬 · 2026-10-26 源码归集专项（goal 4 轮）": 2,
+    "徕卡一瞬 · 2026-10-10 通宵段实验与 S2.5 判据（原文一字未删）": 1,
+    "Word 批量转 PDF 与「去修订痕迹」的工程纪律": 1,
+    "MEMORY-DSH工具面-es_find与命令回传20261027.md": 1,
+    "MEMORY-省平台与开标大厅.md": 1,
+    "2026-09-24": 1,
+    "MEMORY-107服务器-PHP升级与php2shell（2026-10-22）": 1,
+    "徕卡一瞬 · M9 逆向 10-4.3：4.3 倍变焦门控与 MCAM_GalleryHelper（2026-09-19 提取）": 1,
+    "徕卡一瞬-漂移定律与SAT终结": 1,
+    "MEMORY-交易长沙 · 项目承包制（包工）": 6,
+    "长沙交易场地智能化系统升级改造（大模型应用）项目": 3,
+    "腾讯文档（docs.qq.com）表格提取": 1,
+    "MEMORY-oa-logfill.md": 2
+  }
+}

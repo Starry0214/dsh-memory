@@ -49,10 +49,21 @@ const HOST_SUMMARY = "## Primary Request and Intent\nP4 验收宿主摘要占位
 // ⇒ 段体现在是**严格** ≤ 预算（不再需要「切片尾注容差」），断言按严格口径验证。
 // [审计 F6 修复 2026-11-04] 预算对齐实现现值（设计定稿 §3.4）：四段 body 合计 5800 + 装配头容差 300 = 6100。
 //   旧值 2000/700/300（合计 3320）会让本门 10 条断言全红（实现已改，测试没跟）。
-const R2_BUDGET = { checkpoint: 2400, project: 1150, profile: 350, note: 1900 };
-// 重灌块整条上限 = [4.5.15 §10.1] R2_TOTAL 6100→**6900**（四段 body 5800 + 装配头 300 = 6100，
-//   再加 learnings 段 ≤900 ⇒ 饱和时 7000 > 6900，learnings 作为第一刀被砍）。实现见 index.js `R2_TOTAL`。
-const R2_BLOCK_TOTAL = 6900;
+// [4.5.37 预算第1档][CRA 表5 T15] **不再手抄**：从源码解析单一真源（INTENT_INJECT_SLOT / R2_TOTAL_DEFAULT /
+//   POST_COMPACT_REHYDRATE_BUDGET 的三槽），档位升级时本门自动跟随，不会再"实现改了测试没跟"（这次就是被 4 处手抄钉红）。
+const SRC4 = fs.readFileSync(TARGET, "utf8");
+const _num = (re, dflt) => Number((SRC4.match(re) || [])[1] || dflt);
+const _slot4 = _num(/const INTENT_INJECT_SLOT = (\d+);/, 2400);
+const _seg4 = SRC4.match(/POST_COMPACT_REHYDRATE_BUDGET = Object\.freeze\(\{\s*checkpoint:\s*INTENT_INJECT_SLOT,\s*project:\s*(\d+),\s*profile:\s*(\d+),\s*note:\s*(\d+)/);
+const R2_BUDGET = {
+  checkpoint: _slot4,
+  project: _seg4 ? Number(_seg4[1]) : 1150,
+  profile: _seg4 ? Number(_seg4[2]) : 350,
+  note: _seg4 ? Number(_seg4[3]) : 1900,
+};
+// 重灌块整条上限 = R2_TOTAL_DEFAULT（4.5.37 起 7000）：四段体 + 回溯指针 120 + 装配头 225 + 8。
+//   实现见 index.js `R2_TOTAL_DEFAULT`（4.5.37 起为单一真源，原先两处内联 6900）。
+const R2_BLOCK_TOTAL = _num(/const R2_TOTAL_DEFAULT = (\d+);/, 6900);
 const R2_LEARNINGS_MAX = 900;   // [4.5.15] learnings 段上限（本门为 md 模式，learnings 不出现；值用于口径注释）
 const MERGED_TOTAL_MAX = 8000;
 
@@ -295,7 +306,7 @@ const R2 = {
       "H0b 钩子接线：getWriterPreset() 默认 = mem-writer（P4-A 默认 preset 名）", hooks.getWriterPreset ? hooks.getWriterPreset() : "null");
     const b = hooks.budgets || null;
     R.ok(!!b && Number(b.checkpoint) === R2_BUDGET.checkpoint && Number(b.project) === R2_BUDGET.project && Number(b.profile) === R2_BUDGET.profile,
-      "H1 钩子接线：budgets = {检查点 2000, 项目 700, 画像 300}", b ? JSON.stringify(b) : "null");
+      "H1 钩子接线：budgets = {检查点 " + R2_BUDGET.checkpoint + ", 项目 " + R2_BUDGET.project + ", 画像 " + R2_BUDGET.profile + "}", b ? JSON.stringify(b) : "null");
     const last = typeof hooks.getLastRehydrate === "function" ? hooks.getLastRehydrate() : null;
     R.ok(!!last && String(last.compactionId) === CID && Number(last.totalChars) > 0 && String(last.text || "").indexOf(REHYD_HEAD) >= 0,
       "H2 钩子指纹：getLastRehydrate 记录本次 compactionId/totalChars/text（含重灌头）", last ? JSON.stringify({ cid: last.compactionId, totalChars: last.totalChars, dropped: last.dropped }) : "null");
@@ -556,6 +567,12 @@ function liveParent(tag) {
   return agent;
 }
 const own = (obj, k) => Object.prototype.hasOwnProperty.call(obj || {}, k);
+// [4.5.34 · 2026-11-25] DSH 0.2.2-rc.2 起 startActivation 的 spec 变 **flat**（agentPreset/toolFilter/prompt/parent
+//   都在 spec 顶层，`spec.request` 不存在；见 index.js buildActivationSpec 与 SUBAGENT_SPEC_SHAPE）。
+//   本门原按 0.2.1 的 **nested** 形状断言 `spec.request.*` ⇒ 12 条假红（用 4.5.33 运行处对照：同数值 85/12）。
+//   改成形状无关读取：nested 用 spec.request，flat 用 spec 本身。
+const channelOf = (spec) => (spec && spec.request && typeof spec.request === "object") ? spec.request : (spec || {});
+const isFlatSpec = (spec) => !(spec && spec.request && typeof spec.request === "object");
 
 // P-A1/2/3：0.2.x startSubagentCompat 直调透传
 {
@@ -569,9 +586,9 @@ const own = (obj, k) => Object.prototype.hasOwnProperty.call(obj || {}, k);
     const got = cap.calls[cap.calls.length - 1] || {};
     R.ok(!threw && !!run && run.id === "p4-child-1" && String((run.result && "then") || "then") === "then", "P1 startSubagentCompat(0.2.x)：startActivation 返回映射回 {id,result}", threw ? threw.message : "id=" + (run && run.id));
     R.ok(!!got && got.provider === "spawn" && got.delivery === "caller", "P2 0.2.x spec：provider='spawn' / delivery='caller'", JSON.stringify({ provider: got && got.provider, delivery: got && got.delivery }));
-    R.ok(!!got && got.label === spec.label && !own(got.request, "label") && !own(got.request, "signal"), "P3 0.2.x spec：label/signal 归 spec 层，不重复塞进 request", "label=" + (got && got.label));
-    R.ok(!!got && got.request && String(got.request.agentPreset) === "mem-writer", "P4 ★ agentPreset 透传进 spec.request（0.2.x 唯一收窄工具面途径）", "request.agentPreset=" + (got && got.request && got.request.agentPreset));
-    R.ok(!!got && got.request && JSON.stringify(got.request.toolFilter) === JSON.stringify({ allow: ["memory_search"] }), "P5 toolFilter 仍原样透传（0.1.x 兼容保留）", JSON.stringify(got && got.request && got.request.toolFilter));
+    R.ok(!!got && got.label === spec.label && (isFlatSpec(got) || (!own(got.request, "label") && !own(got.request, "signal"))), "P3 0.2.x spec：label/signal 归 spec 层（flat 无 request 对象 / nested 不重复塞）", "label=" + (got && got.label) + " flat=" + isFlatSpec(got));
+    R.ok(String(channelOf(got).agentPreset) === "mem-writer", "P4 ★ agentPreset 透传进 startActivation spec（nested=request 内 / flat=顶层；0.2.x 唯一收窄工具面途径）", "agentPreset=" + String(channelOf(got).agentPreset) + " flat=" + isFlatSpec(got));
+    R.ok(JSON.stringify(channelOf(got).toolFilter) === JSON.stringify({ allow: ["memory_search"] }), "P5 toolFilter 仍原样透传（0.1.x 兼容保留）", JSON.stringify(channelOf(got).toolFilter));
     // 直调 0.1.x：start() 不认识 preset ⇒ 必须摘掉
     const cap01 = mkSub01({});
     let run01 = null, threw01 = null;
@@ -611,8 +628,8 @@ const own = (obj, k) => Object.prototype.hasOwnProperty.call(obj || {}, k);
     try { out = await hooksA.compactOnce(capA.sub, liveParent("a1"), "PROMPT-A", "p4-a1", null, "session-p4-a1"); } catch (e) { threw = e; }
     const spec = capA.calls[0] || {};
     R.ok(!threw && out === "ONCE-OK-1" && capA.calls.length === 1, "P9 compactOnce(默认配置)：成功返回子代理文本（1 次 spawn）", threw ? threw.message : "out=" + out + " calls=" + capA.calls.length);
-    R.ok(!!spec.request && String(spec.request.agentPreset) === "mem-writer", "P10 ★ compactOnce 默认配置透传 agentPreset=mem-writer", "agentPreset=" + (spec.request && spec.request.agentPreset));
-    R.ok(!!spec.request && JSON.stringify(spec.request.toolFilter) === JSON.stringify({ allow: ["memory_search"] }), "P11 compactOnce toolFilter 仍透传", JSON.stringify(spec.request && spec.request.toolFilter));
+    R.ok(String(channelOf(spec).agentPreset) === "mem-writer", "P10 ★ compactOnce 默认配置透传 agentPreset=mem-writer", "agentPreset=" + String(channelOf(spec).agentPreset) + " flat=" + isFlatSpec(spec));
+    R.ok(JSON.stringify(channelOf(spec).toolFilter) === JSON.stringify({ allow: ["memory_search"] }), "P11 compactOnce toolFilter 仍透传", JSON.stringify(channelOf(spec).toolFilter));
     R.ok(String(spec.label || "") === "dsh-memory-压缩-p4-a1@p4-a1", "P12 ★ compactOnce label 带目标 sid（dsh-memory-压缩-<tag>@<sid8>）", spec.label);
   } else R.skip("P9~P12 compactOnce 默认配置", "缺 __p4Hooks.compactOnce");
 
@@ -626,9 +643,9 @@ const own = (obj, k) => Object.prototype.hasOwnProperty.call(obj || {}, k);
     const s1 = capB.calls[0] || {}, s2 = capB.calls[1] || {};
     R.ok(!threw && out === "FALLBACK-OK", "P13 preset 挂载失败不阻断：compactOnce 仍返回子代理输出", threw ? threw.message : "out=" + out);
     R.ok(capB.calls.length === 2, "P14 回落策略：第一次带 preset 失败 ⇒ 第二次重起（共 2 次 spawn）", "calls=" + capB.calls.length);
-    R.ok(String(s1.request && s1.request.agentPreset) === "mem-writer", "P15 第一次 spawn 确实带了 preset", "agentPreset=" + (s1.request && s1.request.agentPreset));
-    R.ok(s2.request && !own(s2.request, "agentPreset"), "P16 ★ 回落第二次不带 agentPreset（回落原行为）", "hasKey=" + own(s2.request || {}, "agentPreset"));
-    R.ok(!!s2.request && JSON.stringify(s2.request.toolFilter) === JSON.stringify({ allow: ["memory_search"] }), "P17 回落第二次 toolFilter 仍在", JSON.stringify(s2.request && s2.request.toolFilter));
+    R.ok(String(channelOf(s1).agentPreset) === "mem-writer", "P15 第一次 spawn 确实带了 preset", "agentPreset=" + String(channelOf(s1).agentPreset) + " flat=" + isFlatSpec(s1));
+    R.ok(!own(channelOf(s2), "agentPreset"), "P16 ★ 回落第二次不带 agentPreset（回落原行为）", "hasKey=" + own(channelOf(s2), "agentPreset"));
+    R.ok(JSON.stringify(channelOf(s2).toolFilter) === JSON.stringify({ allow: ["memory_search"] }), "P17 回落第二次 toolFilter 仍在", JSON.stringify(channelOf(s2).toolFilter));
     await sleep(700);   // monitor 防抖 500ms 落盘
     const mon = readMonitor(scB.h);
     R.ok(jsonContains(mon, "preset-fallback"), "P18 可诊断：监控账本记录 preset-fallback（失败可见，不静默）", jsonContains(mon, "preset-fallback") ? "found" : "not-found");
@@ -643,7 +660,7 @@ const own = (obj, k) => Object.prototype.hasOwnProperty.call(obj || {}, k);
     try { out = await hooksC.compactOnce(capC.sub, liveParent("a3"), "PROMPT-C", "p4-a3", null, "session-p4-a3"); } catch (e) { threw = e; }
     const spec = capC.calls[0] || {};
     R.ok(!threw && out === "EMPTY-OK" && capC.calls.length === 1, "P19 preset 未配置('')：compactOnce 正常成功（回落原行为）", threw ? threw.message : "out=" + out);
-    R.ok(spec.request && !own(spec.request, "agentPreset"), "P20 ★ preset 为空 ⇒ 不传 agentPreset（不硬塞默认值）", "hasKey=" + own(spec.request || {}, "agentPreset"));
+    R.ok(!own(channelOf(spec), "agentPreset"), "P20 ★ preset 为空 ⇒ 不传 agentPreset（不硬塞默认值）", "hasKey=" + own(channelOf(spec), "agentPreset"));
     R.ok(typeof hooksC.getWriterPreset === "function" && hooksC.getWriterPreset() === "", "P21 getWriterPreset() 反映空配置", typeof hooksC.getWriterPreset === "function" ? JSON.stringify(hooksC.getWriterPreset()) : "n/a");
   } else R.skip("P19~P21 preset 未配置", "缺 __p4Hooks.compactOnce");
 
@@ -656,7 +673,7 @@ const own = (obj, k) => Object.prototype.hasOwnProperty.call(obj || {}, k);
     try { out = await hooksD.compactOnce(capD.sub, liveParent("a4"), "PROMPT-D", "p4-a4", null, "session-p4-a4"); } catch (e) { threw = e; }
     const spec = capD.calls[0] || {};
     R.ok(!threw && out === "CUSTOM-OK", "P22 自定义 preset：compactOnce 正常", threw ? threw.message : "out=" + out);
-    R.ok(String(spec.request && spec.request.agentPreset) === "p4-custom-writer", "P23 ★ 配置 writerPreset 生效（request.agentPreset 跟随配置）", "agentPreset=" + (spec.request && spec.request.agentPreset));
+    R.ok(String(channelOf(spec).agentPreset) === "p4-custom-writer", "P23 ★ 配置 writerPreset 生效（agentPreset 跟随配置）", "agentPreset=" + String(channelOf(spec).agentPreset));
     R.ok(typeof hooksD.getWriterPreset === "function" && hooksD.getWriterPreset() === "p4-custom-writer", "P24 getWriterPreset() 反映自定义配置", typeof hooksD.getWriterPreset === "function" ? hooksD.getWriterPreset() : "n/a");
   } else R.skip("P22~P24 自定义 preset", "缺 __p4Hooks.compactOnce");
 }
@@ -675,9 +692,11 @@ const own = (obj, k) => Object.prototype.hasOwnProperty.call(obj || {}, k);
     R.ok(!!ret && ret.ok === false && ret.retry === true, "P26 失败可恢复：返回 {ok:false, retry:true}（进重试队列，不是静默丢弃）", ret ? JSON.stringify(ret) : "null");
     const q = typeof p0.getIntentRetry === "function" ? p0.getIntentRetry() : [];
     R.ok(Array.isArray(q) && q.some((e) => String(e.id) === CID), "P27 重试队列：失败 compactionId 已入 .integrate.json intentRetry", "queue=" + (Array.isArray(q) ? q.length : "n/a"));
-    R.ok(cap.calls.length >= 2, "P28 失败路径仍遵守 preset 两次尝试（带 preset → 回落不带）", "calls=" + cap.calls.length);
-    R.ok(String((cap.calls[0] && cap.calls[0].request && cap.calls[0].request.agentPreset) || "") === "mem-writer",
-      "P29 失败路径第一次仍带 preset（配置生效，不是预先不传）", "agentPreset=" + (cap.calls[0] && cap.calls[0].request && cap.calls[0].request.agentPreset));
+    // [4.5.34 口径修正] A-G9：**只有 preset 相关错误**才回落重起；alwaysFail 抛的是通用错误（"spawn failed by fake"，
+    //   不含 preset 关键词）⇒ 只起 1 次是**正确行为**。原断言"两次尝试"与本实现契约相反。
+    R.ok(cap.calls.length === 1, "P28 非 preset 原因失败 ⇒ 只起 1 次（A-G9：不盲目二次 spawn）", "calls=" + cap.calls.length);
+    R.ok(String(channelOf(cap.calls[0]).agentPreset || "") === "mem-writer",
+      "P29 失败路径第一次仍带 preset（配置生效，不是预先不传）", "agentPreset=" + String(channelOf(cap.calls[0]).agentPreset));
   } else R.skip("P25~P29 spawn 全失败不阻断", "缺 __p0Hooks.spawnIntentCheckpoint");
 }
 
@@ -693,8 +712,9 @@ const own = (obj, k) => Object.prototype.hasOwnProperty.call(obj || {}, k);
   const intentSpecs = cap.calls.filter((s) => String((s && s.label) || "").indexOf("dsh-memory-压缩-intent") === 0);
   R.ok(intentSpecs.length >= 1, "P30 端到端：压缩事件真的 spawn 检查点 writer（label=dsh-memory-压缩-intent-*）", "intentSpawns=" + intentSpecs.length);
   const sp = intentSpecs[0] || {};
-  R.ok(String(sp.request && sp.request.agentPreset) === "mem-writer" && !!sp.request && !!sp.request.toolFilter,
-    "P31 端到端：writer 的 startActivation.request 同时带 agentPreset 与 toolFilter", JSON.stringify({ agentPreset: sp.request && sp.request.agentPreset, toolFilter: sp.request && sp.request.toolFilter }));
+  const spCh = channelOf(sp);
+  R.ok(String(spCh.agentPreset) === "mem-writer" && !!spCh.toolFilter,
+    "P31 端到端：writer 的 startActivation spec 同时带 agentPreset 与 toolFilter", JSON.stringify({ agentPreset: spCh.agentPreset, toolFilter: spCh.toolFilter, flat: isFlatSpec(sp) }));
   const md = readSessionsMd(sc.h);
   R.ok(md.indexOf("<!-- intent: " + CID) >= 0, "P32 端到端：检查点照常落盘（preset 改造未阻断写入链路）", "mdLen=" + md.length + " hasMarker=" + (md.indexOf("<!-- intent: " + CID) >= 0));
   R.ok(all.indexOf("【压缩后记忆重灌") >= 0, "P33 端到端：同一次压缩事件下 R2 重灌注入照常（A 与 R2 共存，不互斥）", "hasRehydrate=" + (all.indexOf("【压缩后记忆重灌") >= 0));

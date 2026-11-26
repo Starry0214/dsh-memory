@@ -306,6 +306,7 @@ import fs from "node:fs";
 import { createHash } from "node:crypto";
 // v1.8.0：node:zlib 原生 zstd 解压（Node 22.17+/23.3+）——漏网归档改为「提取会话 compaction 摘要」，子代理不读原始大日志
 import zlib from "node:zlib";
+import v8 from "node:v8";
 // v2.8.4（P26）：会话原文检索工具要**复用** `~/.dsh/tools/session-search/session-search.mjs` 这一份实现
 //   （不复制逻辑）⇒ 以子进程方式调用它。
 // v3.1.0（索引自动刷新）：自动路径**必须**用异步 `execFile` —— `execFileSync` 会同步冻结整个宿主
@@ -632,7 +633,7 @@ const PS_BACKUP = BACKUP_ROOT.replace(/\//g, "\\");
 //   为什么是 3.0 而不是 2.9：本批改的是**语义与契约**（错误可见性、水位/候选口径、账本保护、单元写失败可归因），
 //   不是叠加特性；且事后证明最关键的修复（`archivePendingEntry`）**覆盖面比设计时以为的更宽**。
 //   历史：v2.8.4（T1）时版本号曾停在 2.5.6，导致"重启后无法据版本判断加载了哪份字节" ⇒ 三处版本落点必须同步。
-const PLUGIN_VERSION = "4.5.15";
+const PLUGIN_VERSION = "4.5.37";
 // v2.8.4（T1·**构建指纹**）：版本号是人写的常量，**不能**回答用户重启后最关心的那个问题——"这次重启到底加载了哪份字节？"
 //   事故背景（2026-09-18）：同步了新构建、重启后横幅仍打 `就绪 v2.5.6`，用户据此无法确认加载是否成功。
 //   ⇒ 加载时自读本文件，把 **字节数 + sha256 前 8 位** 打进就绪行；与磁盘副本一比即知新旧（只读自身，零副作用）。
@@ -1686,7 +1687,118 @@ function makeNoticeMessage(text, summary) {
   };
 }
 
+// ═══════════ [4.5.21] 同质化退化熔断后的自动重试（≤3 次，超限停止并提醒用户）═══════════
+// 用户口径（2026-11-12 逐字）：「对于对话的中断我们进行中断并提醒重试，最多3次后完全停下并提醒用户」；
+//   追问澄清：「我说的是我们的**同质化输出**的中断」。
+// 现状（改前）：退化检测 → agent.cancel 熔断后直接停轮，用户看到「已停止」但没有继续（真机 21:49:45 实证）。
+// 本状态机：熔断后 followup 一条「继续」消息唤醒下一轮；连续 3 次仍退化 ⇒ 停止自动重试 + 会话内 notice + Toast。
+//   复位：turn/end reason.kind=completed（正常完成一轮）或用户真实消息 ⇒ 连续计数清零。
+//   不重试：用户主动停止（cancel kind=user）不进本状态机（本状态机只在退化 cancel 时触发）。
+const DEG_RETRY_MAX = 3;
+const DEG_RETRY_DELAY_MS = 1200;         // 熔断 settle 后再唤醒，避免同轮取消竞态
+const DEG_RETRY_CAP = 500;               // per-sid 状态 LRU 上限（防长驻增长）
+const DEG_DUP_WINDOW_MS = 10000;         // [4.5.27] 同一次退化的双路径去重窗口（stream 计过 ⇒ message 不再计）
+const DEG_RETRY = new Map();             // sid -> { streak, stoppedAt, lastAt, lastStreamAt }
+// [4.5.27] 统一短 sid：宿主 sid 形如 `session-<uuid>`，旧代码 `slice(0,8)` 只会得到 "session-"（13:13~13:33 那串
+//   事件因此全部无法定位会话）⇒ 先剥前缀再取 8 位（与 recallSid8 同口径）。
+function degSid8(sid) {
+  try { return String(sid || "").replace(/^session-/, "").slice(0, 8); } catch (e) { return ""; }
+}
+function degRetryState(sid) {
+  if (!sid) return null;
+  let st = DEG_RETRY.get(sid);
+  if (!st) {
+    st = { streak: 0, stoppedAt: 0, lastAt: 0, lastStreamAt: 0 };
+    DEG_RETRY.set(sid, st);
+    if (DEG_RETRY.size > DEG_RETRY_CAP) { const k0 = DEG_RETRY.keys().next().value; DEG_RETRY.delete(k0); }
+  }
+  return st;
+}
+function degRetryReset(sid, why) {
+  try {
+    const st = sid ? DEG_RETRY.get(sid) : null;
+    if (!st) return;
+    if (st.streak || st.stoppedAt) {
+      st.streak = 0; st.stoppedAt = 0; st.lastStreamAt = 0;
+      try { monitorEvent("spiral", "deg-retry-reset " + degSid8(sid) + " why=" + (why || "?")); } catch (e0) {}
+    }
+  } catch (e) {}
+}
+function degRetryNoticeText(streak) {
+  return "<system-reminder>\n【dsh-memory 提示·同质化中断重试】上一轮输出因同质化重复被熔断中断（第 " + streak + "/" + DEG_RETRY_MAX + " 次）。"
+    + "请从中断处继续：直接给结论或调用工具，**不要重复同一句**；若确实无法推进，向用户说明卡点。\n</system-reminder>";
+}
+function degRetryUserText() {
+  return "（dsh-memory 自动重试）上一轮因同质化重复被中断，请从中断处继续，不要重复同一句；直接给结论或调用工具。";
+}
+// 退化熔断后调用（stream-hit / 消息级 CANCEL 两处共用）
+// [4.5.27] 两处**同一次退化会各调一次**（真机 2026-11-14 14:56:50.765 `deg-retry n=1` / .767 `deg-retry n=2`，
+//   同一毫秒）⇒ 一次退化吃掉 2 个名额、3 次预算实际只剩 ~1.5 次。现在加 src 参数 + 去重窗口：
+//   stream 路径先记 lastStreamAt，message 路径在窗口内见到就跳过计数（留 deg-retry-dup 痕，便于事后对账）。
+function degOnCancel(sid, agent, info, src) {
+  try {
+    const st = degRetryState(sid);
+    if (!st) return;
+    const _src = String(src || "message");
+    const _now = Date.now();
+    if (_src === "message" && st.lastStreamAt && (_now - st.lastStreamAt) < DEG_DUP_WINDOW_MS) {
+      try { monitorEvent("spiral", "deg-retry-dup " + degSid8(sid) + " since-stream=" + (_now - st.lastStreamAt) + "ms"); } catch (eDup) {}
+      return;   // 同一次退化已被 stream 路径计过
+    }
+    if (_src === "stream") st.lastStreamAt = _now;
+    // [4.5.22] S3：不再持有 agent ⇒ 现查可能取不到（子代理已释放/极旧宿主无 agents 服务）。
+    //   取不到就不 cancel/不重试，但必须留痕（审计 A M-G8），否则会被误读成「检测没生效」。
+    if (!agent) { try { monitorEvent("spiral", "deg-agent-miss " + degSid8(sid)); } catch (e0) {} return; }
+    st.lastAt = _now;
+    st.streak += 1;
+    const streak = st.streak;
+    // 每次熔断都排一条 pre-step 提醒（若模型在下一轮前被用户唤醒，也能看到）
+    try { enqueueRegressionReminder(sid, "E:text-loop", degRetryNoticeText(streak)); } catch (e0) {}
+    if (streak > DEG_RETRY_MAX) {
+      st.stoppedAt = Date.now();
+      try { monitorEvent("spiral", "deg-retry-stop " + degSid8(sid) + " streak=" + streak + " kind=" + String((info && info.kind) || "?")); } catch (e1) {}
+      try { pushDegToast("同质化输出连续中断 " + DEG_RETRY_MAX + " 次，已停止自动重试"); } catch (e2) {}
+      // 会话内可见 notice（无需唤醒驱动）：等 cancel settle 后、且落表安全时才 append（400guard）
+      setTimeout(() => {
+        try {
+          if (!canSurfaceAppend(agent)) return;
+          if (!(agent.session && typeof agent.session.append === "function")) return;
+          agent.session.append("user/message",
+            makeNoticeMessage("（dsh-memory）同质化输出已连续中断 " + DEG_RETRY_MAX + " 次，已停止自动重试。请检查任务或换个说法再继续。",
+              "同质化中断：已停止自动重试（" + DEG_RETRY_MAX + " 次）"),
+            { surfaceOp: "append" });
+        } catch (e3) {}
+      }, 1500);
+      return;
+    }
+    try { monitorEvent("spiral", "deg-retry " + degSid8(sid) + " n=" + streak + " src=" + _src); } catch (e4) {}
+    const ag = agent;
+    setTimeout(() => {
+      try {
+        const st2 = DEG_RETRY.get(sid);
+        if (!st2 || st2.stoppedAt) return;
+        if (typeof ag.followup !== "function") { try { monitorEvent("spiral", "deg-retry-no-followup " + degSid8(sid) + " n=" + streak); } catch (e5) {} return; }
+        // [4.5.27] followup 抛错过去只进 cwarn（控制台）⇒ monitor 里既无 wake 也无 no-followup，
+        //   事后无法区分「没重试」与「重试失败」（真机 2026-11-14 14:56 那次就是这个形态）。现在必须留痕。
+        try {
+          ag.followup(makeMessage(degRetryUserText()));
+        } catch (eF) {
+          try { monitorEvent("spiral", "deg-retry-wake-fail " + degSid8(sid) + " n=" + streak + " err=" + String((eF && eF.message) || eF).slice(0, 60)); } catch (eF2) {}
+          try { cwarn("[dsh-memory] 退化自动重试唤醒失败（不影响会话）:", (eF && eF.message) || String(eF)); } catch (eF3) {}
+          return;
+        }
+        try { monitorEvent("spiral", "deg-retry-wake " + degSid8(sid) + " n=" + streak); } catch (e6) {}
+      } catch (e7) { try { cwarn("[dsh-memory] 退化自动重试唤醒失败（不影响会话）:", (e7 && e7.message) || String(e7)); } catch (e8) {} }
+    }, DEG_RETRY_DELAY_MS);
+  } catch (e) { /* 状态机失败绝不影响主流程 */ }
+}
+export {
+  DEG_RETRY as __degRetryState, degRetryState as __degRetryGet, degRetryReset as __degRetryReset,
+  DEG_RETRY_MAX as __degRetryMax, degOnCancel as __degOnCancel, degSid8 as __degSid8, DEG_DUP_WINDOW_MS as __degDupWindowMs,
+};
+
 // ═══════════ [400guard 20260927] **400 事故根治**：surface 落表安全闸 ═══════════
+
 //   同一处 `session.append("user/message", …, { surfaceOp: "append" })` 有**两种**致命形态，本闸同时挡：
 //
 //   形态①「步骤中途落表 ⇒ 请求 400」：
@@ -2007,6 +2119,10 @@ function probeUnknownLogNames(dir) {
 // 关键词表从 index.md 自动提取（零维护）：解析 "名称 → 文件.md（描述）" 行 → 名称+描述词 = 匹配关键词。
 let MEMORY_HINT_TABLE = null;            // 懒加载：[{keywords:[...], file:"MEMORY-*.md", domain:"领域名"}]
 let MEMORY_HINT_TABLE_MTIME = 0;         // 缓存 index.md 的 mtime，变化才重建
+// [4.5.24 P0-e] db 模式专用：A 类提醒关键词表改由主题库建（60s TTL——主题库被 dream/note 随时改动，mtimeMs 判据不适用）
+let MEMORY_HINT_TABLE_DB = null;
+let MEMORY_HINT_TABLE_DB_AT = 0;
+const HINT_TABLE_DB_TTL_MS = 60000;
 const MEMORY_HINT_THROTTLE = new Map();  // sessionId -> 用户输入序号（每条 +1，v1.12.10 起）
 const MEMORY_HINT_LAST_SEQ = new Map();  // v1.12.10: sessionId -> 上次 A 类提醒时的输入序号（冷却闸：距上次 <2 条跳过）
 const MEMORY_HINT_SEEN = new Map();      // v1.12.10: sessionId -> Set<file> 已提醒过的记忆文件（领域去重闸）
@@ -2114,13 +2230,38 @@ function noteRemindText(tag) {
 // 判定「插件子代理」用 spawn 点注册的 sid（subagents.start 返回 run.id=childSessionId，宿主 dsh-subagent lifecycle 实证），
 // 不依赖 label 字符串匹配（label 在 tools/result 的 exec.agent 上取不到）。普通子代理（非插件）B/C/D 提醒放开。
 const PLUGIN_SUBAGENT_SIDS = new Set();    // 插件 spawn 子代理 sid（长驻上限 LRU，同 SPIRAL_BUCKETS 手法）
-const MAX_PLUGIN_SIDS = 200;
+// [4.5.18 A-G11] 200 → 1000：rc.2 下队友/普通子代理都可写笔记（C 项），一旦插件子代理 sid 被 LRU 淘汰
+//   就会被误判成「普通子代理」⇒ 可写笔记 + 拿 B/C/D 提醒。放大上限把误判概率压到可忽略。
+const MAX_PLUGIN_SIDS = 1000;
+// [4.5.18] C 项 kill-switch（常量、非配置项）：true = 普通子代理/队友可写会话笔记；false = 回「子代理全拒」旧行为。
+//   回滚方式：改这一个常量重发即可（不新增配置面；避免「回退 4.5.17 = A 项未修、dream 全停」的前滚困境）。
+const NOTE_FROM_SUBAGENTS = true;
+// [4.5.18] 门用钩子容器（模块级；apply 内挂同一份 buildActivationSpec）
+const SUBAGENT_TEST_HOOKS = { buildSpec: null };
+export { SUBAGENT_TEST_HOOKS as __subagentHooks };
+// [4.5.22] 内存观测钩子（门/排查用；apply 内挂实现）
+const MEM_TEST_HOOKS = { agentRegistryStats: null };
+export { MEM_TEST_HOOKS as __memHooks };
 function markPluginSubagent(sid) {
   if (!sid) return;
   if (PLUGIN_SUBAGENT_SIDS.size >= MAX_PLUGIN_SIDS) { const k0 = PLUGIN_SUBAGENT_SIDS.keys().next().value; PLUGIN_SUBAGENT_SIDS.delete(k0); }
   PLUGIN_SUBAGENT_SIDS.add(sid);
 }
 function isPluginSubagent(sid) { return sid ? PLUGIN_SUBAGENT_SIDS.has(sid) : false; }
+SUBAGENT_TEST_HOOKS.isPluginSubagent = (sid) => isPluginSubagent(sid);
+// [4.5.18] 子代理 spec 构造（纯函数，模块级便于单测）：0.2.2 flat / 0.2.1 nested 两形状。
+//   flat = 0.2.2-rc.2：startActivation 顶层读 parent/prompt/maxDepth/agentPreset/outputSchema；
+//   nested = 0.2.1：读 spec.request.*（多余顶层字段被旧宿主忽略）。
+function buildActivationSpec(req, shape) {
+  const body = Object.assign({}, req || {});
+  const label = body.label; delete body.label;
+  const signal = body.signal; delete body.signal;
+  const head = Object.assign({ provider: "spawn" }, label === undefined ? {} : { label: label });
+  const tail = Object.assign(signal === undefined ? {} : { signal: signal }, { delivery: "caller" });
+  if (shape === "flat") return Object.assign(head, body, tail);
+  return Object.assign(head, { request: body }, tail);
+}
+SUBAGENT_TEST_HOOKS.buildSpec = (req, shape) => buildActivationSpec(req, shape);
 // ═══════════ v3.4.8（2026-10-26）命令结果回传队列 ═══════════
 // 背景：宿主 dsh-commands 契约里 `command/run|done` 是 log-only、"never model surface" ⇒ 人工执行
 //   /memory-search、/session-search 的结果只渲染在 UI 上，模型完全看不到（2026-10-26 实测 seq 9512/9513：
@@ -2182,8 +2323,224 @@ let RETRIEVAL_SELF = null;               // v2.2.6: 检索层启动自检状态�
 //   语法：`- 主题（关键词1/关键词2 何时:触发场景）→ 文件.md`；无 `何时:` 时行为与旧版**逐字一致**。
 const TRIGGER_MARK_RE = /何时[:：]/;
 
+// [4.5.24 P0-e.2] A 类提醒的三个质量闸（模块级纯函数：便于门直接断言；db 分支在裸沙箱里不会执行，
+//   因为进入分支的条件是 `typeof TOPICDB !== "undefined"`，所以抽源码 eval 的门不受影响）。
+//   背景：P0-e 换源后真机 6h，A 类命中率 8.4%→29.6% 但跟进率仅 ~12% ⇒ 提醒响得勤却指错地方。
+//   ① isSystemishTopicName：排除系统/结构/日期/工作区主题名（日期名、笔记·、会话摘要、精确字面量索引…都是会话残留）
+//   ② isJunkHintTrigger：导入 index.md 时带进来的文件名/描述句/回收站路径（全库 7.5%）
+//   ③ isWeakHintTrigger：中文 <3 字（项目/端口/字符 只有 1 个 bigram，无法加严）、纯英文/数字 <4 字符（route/LLM/Key/USB/hello）
+function isSystemishTopicName(n) {
+  const s = String(n == null ? "" : n).trim();
+  if (!s) return true;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return true;                                  // 日期名（会话主题）
+  if (/^(笔记·|会话摘要|会话检查点|精确字面量索引|漏网会话补档|会话主题|日记忆)/.test(s)) return true;
+  if (/工作区/.test(s)) return true;                                               // 工作区主题
+  return false;
+}
+function isJunkHintTrigger(s) {
+  const t = String(s == null ? "" : s).trim();
+  if (t.length < 2) return true;
+  if (/\.md$/i.test(t)) return true;                       // 以 .md 结尾（文件名尾巴）
+  if (/index\.md/i.test(t)) return true;                   // 「由 index.md 整节下沉」类描述句
+  if (/\.trash|trash-\d|merged\//i.test(t)) return true;   // 回收站 / 合并中间产物
+  if (/[\\]/.test(t)) return true;                         // 反斜杠路径
+  if (t.length > 20) return true;                          // 句子而非关键词
+  return false;
+}
+function isWeakHintTrigger(s) {
+  const t = String(s == null ? "" : s).trim();
+  const han = (t.match(/[\u4e00-\u9fff]/g) || []).length;
+  if (han >= 3) return false;        // 中文 ≥3 字：保留（≥2 个 bigram，可判）
+  if (han >= 1) return true;         // 1~2 个汉字：泛词，丢
+  const lat = (t.match(/[A-Za-z0-9]/g) || []).length;
+  return lat < 4;                    // 纯英文/数字：<4 字符丢
+}
+
+// ═══════════ [4.5.28 Part A] 英文 trigger 准入（治「新增坏词」，零人工维护）═══════════
+// 证据（离线回放 tools/eval-a-class-replay.mjs，571 条真实用户消息）：A 类 48 次命中里 90% 由纯英文 token 触发，
+//   其中 vendor×5 / index×2 / connect / value / pattern / enable / width / version 全是通用词误命中（占 29%）；
+//   而 genericTriggersOf 的泛化阈值是「覆盖 >5 个主题」，这些词只覆盖 1~4 个主题 ⇒ 拦不住。
+// 判据（仅作用于纯 ASCII trigger；含中文的走 isWeakHintTrigger）：
+//   **先 veto 再放行**——这是审计 B 抓到的关键修正：词表若当"第四条放行判据"（OR）就完全失效（GUID/POST/Range
+//   含大写照样过）。现在词表是 AND NOT：命中词表 ⇒ 一律拒，不再看后面三条。
+//   veto 三条：①通用词表（含通用技术缩写 GUID/POST/JSON…）②含空白（短语不是关键词）③6 位以上纯 hex（会话 id/hash 片段）
+//   放行三条（满足其一）：①含大写（专有名词/缩写）②含构造符 _ - . / \ ③去符号后长度 ≥8
+// 已知 scope gap（审计 A 指出，本版不治）：**混合中英 trigger（如 `C-Desktop-agent周事项`）不经过本判据**——它们由
+//   isWeakHintTrigger 按中文 ≥3 字放行；共 301 个，留待后续版本按中文部分单独治理。
+const EN_COMMON_HINT_WORDS = new Set([
+  // 通用英文高频词
+  "vendor", "value", "pattern", "enable", "disable", "width", "height", "connect", "index", "version",
+  "plugin", "plugins", "read", "write", "system", "action", "notice", "shell", "native", "post", "range",
+  "apply", "docs", "data", "type", "name", "time", "date", "result", "start", "stop", "error", "config",
+  "request", "response", "server", "client", "image", "video", "audio", "format", "buffer", "thread",
+  "process", "memory", "output", "input", "file", "files", "path", "user", "users", "mode", "size",
+  "count", "level", "state", "list", "test", "debug", "build", "check", "setup", "hook", "patch",
+  "diff", "merge", "commit", "branch", "repo", "clone", "deploy", "release", "update", "upgrade",
+  "total", "print", "string", "number", "object", "array", "function", "method", "class", "module",
+  // 通用技术缩写（含大写 ⇒ 天然过"①含大写"，必须靠 veto 拦）
+  "guid", "json", "http", "https", "api", "url", "uri", "html", "css", "sql", "xml", "yaml",
+  "cpu", "ram", "gpu", "mb", "kb", "gb", "id", "ids", "uuid", "sha", "md5", "base64", "utf8",
+  "get", "put", "delete", "head", "options", "trace", "info", "warn", "fatal", "debug",
+]);
+function hintNorm(s) {
+  try {
+    const api = (typeof TOPICDB !== "undefined" && TOPICDB && TOPICDB.api) || null;
+    if (api && typeof api.normalizeName === "function") return api.normalizeName(s);
+  } catch (e) { /* 回退 */ }
+  return String(s == null ? "" : s).trim().toLowerCase().replace(/[\s_\-.\u00b7\/,:：]/g, "");
+}
+function isEnglishTriggerAdmissible(s) {
+  const t = String(s == null ? "" : s).trim();
+  if (!t) return false;
+  // 非纯 ASCII（含中文/日文等）**不由本闸管** ⇒ 返回 true（交给 isWeakHintTrigger 的中文 ≥3 字规则）。
+  //   注意：这里必须返回 true 而不是 false——本谓词在过滤链里是"放行判据"（AND），返回 false 会把所有中文 trigger 一起砍掉。
+  if (!/^[\x20-\x7e]+$/.test(t)) return true;
+  if (/\s/.test(t)) return false;                        // veto②：含空白（短语，如 "dumpsys battery"）
+  if (/^[0-9a-f]{6,}$/i.test(t)) return false;           // veto③：纯 hex 片段（会话 id/hash，如 1b736c53）
+  const norm = hintNorm(t);
+  if (EN_COMMON_HINT_WORDS.has(norm) || EN_COMMON_HINT_WORDS.has(t.toLowerCase())) return false;   // veto①：通用词表（AND NOT）
+  if (/[A-Z]/.test(t)) return true;                      // 放行①：含大写（专有名词/缩写，如 NexBot/EpointMsg）
+  if (/[_\-.\\\/]/.test(t)) return true;                 // 放行②：含构造符（es_find/dsh-memory/php-fpm.conf）
+  return t.replace(/[^A-Za-z0-9]/g, "").length >= 8;     // 放行③：去符号长度 ≥8
+}
+/** per-trigger 统计键：topicId + 归一化 trigger（审计 B 指出必须归一化，否则 GUID/guid 会分裂成两条永不达标） */
+function hintTriggerKey(topicId, trigger) { return String(topicId || "") + "\u0000" + hintNorm(trigger); }
+
+// ═══════════ [4.5.28 Part B] per-trigger 影子统计（默认只记录，不退役）═══════════
+// 审计 A 阻断项①：**不能复用全局 `hintOpen`**（W/BC/D/E 都会覆盖它，A 的 followed 会系统性偏低 ⇒ 误退役好 trigger）
+//   ⇒ 这里用 per-sid 的 pending（同 SPIRAL_BUCKETS 的修法）。审计 A 阻断项②：信号集必须含 memory_read/session_search
+//   （db 模式的升级阶梯就是 memory_read），且**不算 skill**（技能加载不是"查记忆"，算进去会虚高）。
+// 审计 B 建议项④：退役**不写 mem.db 的 triggers.retired**（那会被 activeTriggersOf 全局消费、连带削弱 memory_search），
+//   改成本地 `hintBlocked` 名单 + until 到期自动恢复（天然 revive）。
+const HINT_TRIGGER_PENDING = new Map();        // sid -> {key, at}
+const HINT_TRIGGER_PENDING_TTL_MS = 10 * 60 * 1000;   // pending 有效期：超过算"用户离开/长任务"，不计 miss
+const HINT_RETIRE_MIN_HIT = 10;                // 样本门槛（审计 B：8 太低，先按 10；实际阈值等 shadow 两周数据校准）
+const HINT_RETIRE_MAX_FOLLOW_RATE = 0.15;
+const HINT_BLOCK_DAYS = 30;                    // 屏蔽期：到期自动恢复（审计 B 建议项⑤）
+const HINT_FOLLOW_TOOLS = new Set(["memory_search", "memory_read", "session_search", "memory_topics"]);
+
+function hintTriggerRecordHit(sid, hit, cfg) {
+  try {
+    const h = (hit && Array.isArray(hit.parts) && hit.parts.length) ? String(hit.parts[0] || "") : "";
+    const tid = String((hit && hit.file) || "").replace(/^topic:/, "");
+    if (!h || !tid) return;
+    // 只统计"纯英文 trigger"（审计 B 要求：中文不参与退役）。注意不能用 isEnglishTriggerAdmissible——
+    //   它对非 ASCII 返回 true（放行语义），这里要的是"是否纯 ASCII"。
+    if (!/^[\x20-\x7e]+$/.test(h)) return;
+    if (!isEnglishTriggerAdmissible(h)) return;
+    const key = hintTriggerKey(tid, h);
+    const d = readMonitorData();
+    const ts = (d.triggerStats = d.triggerStats || {});
+    const cur = ts[key] || { hit: 0, followed: 0, miss: 0, lastAt: 0 };
+    cur.hit += 1; cur.lastAt = Date.now();
+    ts[key] = cur;
+    const ks = Object.keys(ts);
+    if (ks.length > 500) {   // LRU 上限
+      ks.sort((a, b) => (ts[a].lastAt || 0) - (ts[b].lastAt || 0));
+      for (const k of ks.slice(0, ks.length - 500)) delete ts[k];
+    }
+    scheduleMonitorSave();
+    HINT_TRIGGER_PENDING.set(String(sid), { key: key, at: Date.now() });
+    while (HINT_TRIGGER_PENDING.size > 200) { const k0 = HINT_TRIGGER_PENDING.keys().next().value; HINT_TRIGGER_PENDING.delete(k0); }
+    const rate = cur.hit > 0 ? cur.followed / cur.hit : 1;
+    if (cur.hit >= HINT_RETIRE_MIN_HIT && rate < HINT_RETIRE_MAX_FOLLOW_RATE) {
+      const auto = !!(cfg && cfg.triggerAutoRetire);
+      try { monitorEvent("spiral", "hint-trigger-candidate " + tid + " " + h + " hit=" + cur.hit + " followed=" + cur.followed + (auto ? " AUTO" : " shadow")); } catch (eM) { /* 忽略 */ }
+      if (auto) {
+        const hb = (d.hintBlocked = d.hintBlocked || {});
+        if (!hb[key]) {
+          hb[key] = { until: Date.now() + HINT_BLOCK_DAYS * 86400000, reason: "low-follow:" + cur.followed + "/" + cur.hit, at: Date.now() };
+          scheduleMonitorSave();
+        }
+      }
+    }
+  } catch (e) { /* 影子统计失败绝不影响提醒主链路 */ }
+}
+function hintTriggerRecordFollow(sid) {
+  try {
+    const k = String(sid);
+    const p = HINT_TRIGGER_PENDING.get(k);
+    if (!p) return;
+    HINT_TRIGGER_PENDING.delete(k);
+    if (Date.now() - p.at > HINT_TRIGGER_PENDING_TTL_MS) return;
+    const d = readMonitorData();
+    const ts = (d.triggerStats = d.triggerStats || {});
+    const cur = ts[p.key];
+    if (cur) { cur.followed += 1; ts[p.key] = cur; scheduleMonitorSave(); }
+  } catch (e) { /* 忽略 */ }
+}
+function hintTriggerRecordMiss(sid) {
+  try {
+    const k = String(sid);
+    const p = HINT_TRIGGER_PENDING.get(k);
+    if (!p) return;
+    HINT_TRIGGER_PENDING.delete(k);
+    if (Date.now() - p.at > HINT_TRIGGER_PENDING_TTL_MS) return;   // 过期不算 miss
+    const d = readMonitorData();
+    const ts = (d.triggerStats = d.triggerStats || {});
+    const cur = ts[p.key];
+    if (cur) { cur.miss += 1; ts[p.key] = cur; scheduleMonitorSave(); }
+  } catch (e) { /* 忽略 */ }
+}
+
 // 从 index.md 自动提取"领域→记忆文件→关键词"匹配表
+// [4.5.24 P0-e] db 模式改为优先从**主题库**建表（name + effectiveTriggers），md 模式/库空回退 index.md：
+//   为什么：旧表恒解析 index.md（实测仅 22 行 / 55 个关键词实例，对应老 md 文件），而 db 模式下 memory_search
+//   是按主题库检索 ⇒ A 类提示的词在 db 模式查不到（2026-11-13 实测 `memory_search "测试环境/格式"` → 0 条相关），
+//   模型照做一次没结果 ⇒ 学会忽略提醒。用 topics() 已算好的 `effectiveTriggers`（activeTriggers 去掉泛化 trigger，
+//   见 memtopic/src/memory-store.mjs:431-435）⇒ 天然规避「格式/低频/相机」这类单 bigram 泛词误命中。
+//   60s TTL 缓存（HINT_TABLE_DB_TTL_MS）；行结构与原表一致，调用方（matchMemoryHints / memLines）零改动。
 function buildMemoryHintTable() {
+  // 注意：`typeof TOPICDB !== "undefined"` 是必需的——部分门（_gate-trigger-channel / _test-index-compact）
+  //   会把本函数**源码抽出来在裸沙箱里 eval**（无模块作用域），直接引用 TOPICDB 会 ReferenceError。
+  if (typeof TOPICDB !== "undefined" && TOPICDB && TOPICDB.enabled) {
+    const now = Date.now();
+    if (MEMORY_HINT_TABLE_DB && (now - MEMORY_HINT_TABLE_DB_AT) < HINT_TABLE_DB_TTL_MS) return MEMORY_HINT_TABLE_DB;
+    try {
+      const st = (TOPICDB && TOPICDB.store) || null;
+      const rows = [];
+      // [4.5.28 Part B] 影子退役名单：`hintBlocked[key] = {until, reason}`，**只影响 A 类建表**，
+      //   不写 mem.db 的 triggers.retired（审计 A/B 指出后者被 activeTriggersOf 全局消费 ⇒ 会连带削弱 memory_search）。
+      //   过期自动恢复（until 到点即不再跳过）⇒ 天然 revive，不需要额外逻辑。
+      let _blocked = null;
+      try {
+        const dm = readMonitorData() || {};
+        const hb = (dm && dm.hintBlocked) || {};
+        const _nowB = Date.now();
+        const s = new Set();
+        for (const k of Object.keys(hb)) { const v = hb[k]; if (v && Number(v.until) > _nowB) s.add(k); }
+        _blocked = s;
+      } catch (eB) { _blocked = null; }
+      // [4.5.24 P0-e.1/.2] 三个质量闸都提到模块级（isSystemishTopicName / isJunkHintTrigger / isWeakHintTrigger），
+      //   便于门直接断言；本分支在裸沙箱里不会执行（进入条件是 `typeof TOPICDB !== "undefined"`），抽源码 eval 的门不受影响。
+      //   实测过滤后：active 130 →（+系统名闸/弱 trigger 闸）65 个主题 / 149 个 trigger（原 470 / 2175）——广度仍远大于旧 index.md 的 22 行。
+      if (st && typeof st.topics === "function") {
+        for (const t of (st.topics() || [])) {
+          if (!t || t.state !== "active") continue;                    // ① 只取 active（噪声主题 308 个全是 dormant）
+          if (isSystemishTopicName(t.name)) continue;                  // ② 排除系统/日期/工作区主题名
+          const trigs = (Array.isArray(t.effectiveTriggers) ? t.effectiveTriggers : [])
+            .map((s) => String(s == null ? "" : s).trim())
+            // ③ 垃圾 + 弱 trigger 闸；④ [4.5.28 Part A] 英文准入四判据（veto 优先，**放行**才保留）；⑤ 影子退役名单
+            .filter((s) => s.length >= 2 && !isJunkHintTrigger(s) && !isWeakHintTrigger(s) && isEnglishTriggerAdmissible(s))
+            .filter((s) => !(_blocked && _blocked.has(hintTriggerKey(t.id, s))));
+          if (!trigs.length) continue;
+          const kws = [];
+          for (const part of trigs) {
+            const k = splitKw(part);
+            if (k.hanGrams.length || k.lats.length) kws.push({ part: part, hanGrams: k.hanGrams, lats: k.lats });
+          }
+          if (!kws.length) continue;
+          rows.push({ kws: kws, file: "topic:" + String(t.id), name: String(t.name || ""), trigger: "" });
+        }
+      }
+      if (rows.length > 0) {
+        MEMORY_HINT_TABLE_DB = rows;
+        MEMORY_HINT_TABLE_DB_AT = now;
+        try { clog("[dsh-memory] A 类提醒关键词表已换源主题库（" + rows.length + " 个主题 / effectiveTriggers）"); } catch (eL) { /* 忽略 */ }
+        return rows;
+      }
+    } catch (eDb) { /* 主题库不可用 ⇒ 回退 index.md（md 模式行为逐字不变） */ }
+  }
   try {
     const p = portable(MEMORY_ROOT + "/index.md");
     const st = fs.statSync(p);
@@ -2246,6 +2603,31 @@ function buildMemoryHintTable() {
   }
 }
 
+// [4.5.24 P0-d] 剥离「用户粘贴的表格 / 长日志块」，只让真意图参与 A 类领域匹配。
+//   事故（2026-11-13 36c15752）：用户把「最近查询」仪表盘表格（1105 字 / 20 行带 \t）粘进消息再提问，
+//   表格里「218.4.136.119 8808 测试环境」被 bigram 命中 ⇒ A 类提示「测试环境/格式」，与真问题（Agent 查询积极性）
+//   完全无关；真问句单独跑 = 0 命中（100% 由粘贴表造成）。本仓 381 个真人回合 A 类命中 32 次，抽样 8 条中 5 条是粘贴文本。
+//   规则：①表格行（≥2 个 \t 或表头/竖线特征）整行丢弃；②清洗后仍 >800 字符 ⇒ 只留「含疑问标记的行 + 末尾 600 字符」
+//   （保住「贴一段报错问怎么修」的正常用法：疑问行与尾部都留着）。
+//   纪律：纯函数、绝不抛——匹配是锦上添花，异常一律回退原文，绝不阻断提醒链路。
+function stripPastedNoise(text) {
+  try {
+    if (!text) return "";
+    const keep = [];
+    for (const ln of String(text).split(/\r?\n/)) {
+      const tabs = (ln.match(/\t/g) || []).length;
+      if (tabs >= 2 || /查询词.*距今|^\s*\|/.test(ln)) continue;   // 表格行 / 表头 / Markdown 表
+      keep.push(ln);
+    }
+    let out = keep.join("\n").trim();
+    if (out.length > 800) {
+      const asks = keep.filter((l) => /[？?]|怎么|为什么|如何|能不能|是否|要不要|有没有|吗/.test(l));
+      out = (asks.join("\n") + "\n" + out.slice(-600)).slice(-1200);
+    }
+    return out;
+  } catch (e) { return String(text || ""); }
+}
+
 // 从用户消息文本提取纯文本（ContentBlock[] → string）
 // v1.12.19.3: 只取用户真实输入——剔除 <system-reminder> 注入块（维护提醒/本插件提示文本含关键词，
 // 混入匹配源会自我强化：提示里的「日志填写」等词被当成用户输入再次命中，BitDock 会话实测循环注入）。
@@ -2267,7 +2649,7 @@ function hintTextOf(messages) {
       parts.push(t);
     }
   }
-  return parts.join("\n").slice(0, 2000);
+  return stripPastedNoise(parts.join("\n")).slice(0, 2000);
 }
 
 // v1.12.11：关键词预处理（对标 MiMo-Code skill/search.ts tokenize）——
@@ -2456,6 +2838,14 @@ function recordMemoryOp(toolName, exec, result) {
     while (MEMORY_OPS.length > MEMORY_OPS_MAX) MEMORY_OPS.shift();
   } catch (eOp) { /* 吞：提示失败绝不影响工具链路 */ }
 }
+/** [4.5.21] 退化重试停止的用户 Toast：复用 ops 环（client 端识别 tool="deg-stop" 显示专用文案） */
+function pushDegToast(text) {
+  try {
+    MEMORY_OPS_SEQ += 1;
+    MEMORY_OPS.push({ seq: MEMORY_OPS_SEQ, ts: Date.now(), tool: "deg-stop", ok: false, summary: String(text || "").slice(0, 80) });
+    while (MEMORY_OPS.length > MEMORY_OPS_MAX) MEMORY_OPS.shift();
+  } catch (e) { /* 吞：Toast 失败绝不影响主流程 */ }
+}
 /** GET /dsh-memory/ops.json?since=<ms>：返回 since 之后的操作（无 since ⇒ 最近 ≤50 条） */
 function memoryOpsPayload(url) {
   let since = 0;
@@ -2488,6 +2878,12 @@ function defaultMonitorData() {
     followed: 0, ignored: 0, capped: 0,          // 提醒后是否被跟随（有效/忽略）；capped=v1.12.16 窗口超限截断（长任务），不计跟进率分母
     events: [],                       // 全量事件 {t, type, detail}（全量保留）
     hintOpen: null,
+    // [4.5.28 Part B] A 类 per-trigger 行为统计（影子）：key=topicId+"\u0000"+归一化 trigger → {hit, followed, miss, lastAt}
+    //   与 hintOpen 的「全局单槽」彻底解耦（审计 A 阻断项①：W/BC/D/E 都会覆盖 hintOpen，A 的 followed 会系统性偏低）。
+    triggerStats: {},
+    // [4.5.28 Part B] 影子退役名单（只影响 A 类建表，不写 mem.db）：key 同上 → {until, reason, at}
+    //   until 到点自动恢复（天然 revive，审计 B 建议项⑤）。
+    hintBlocked: {},
     maintain: { integRuns: 0, archRuns: 0, inT: 0, cacheT: 0, outT: 0 },  // v1.12.18.1: 维护 token 累计
     turnProfiles: [],                   // v1.12.16: 任务周期画像 [{t,durMin,calls,negN,errN,spiralN}]（滚动200条，调优基线）
     spiralEvents: [],                   // v1.12.16: 打转触发样本 [{t,tool,repRate,negRate,sample}]（v2.0.2 起可注入D类提醒；v2.4.30 加 kind:"D"/"E" 分流，样本仍全量保留供调优）
@@ -2610,6 +3006,9 @@ function enqueueRegressionReminder(sid, sig, text) {
     let q = REGRESSION_QUEUE.get(sid);
     if (!q) { q = []; REGRESSION_QUEUE.set(sid, q); }
     q.push({ sig, text, enqueueAt: Date.now() });
+    // [4.5.22] 队列上限（审计 A M6/M-G7）：per-sid 20 / 全局 500，超限丢最旧，防会话不消费时累积
+    while (q.length > 20) q.shift();
+    if (REGRESSION_QUEUE.size > 500) { const k0 = REGRESSION_QUEUE.keys().next().value; REGRESSION_QUEUE.delete(k0); }
     return true;
   } catch (e) { return false; /* 入队失败（下次触发重试） */ }
 }
@@ -3037,7 +3436,13 @@ export { sizeStateOf, warnCharsOf, clearCharsOf };
 //   纪律：截断只在**行边界**发生（检查点是有结构的三节块，切半行 = 切坏字面量/半句）。
 //   纯函数（无闭包依赖），门测试直接 import 调用；生产调用点见 agent/created 的「最近压缩点」段。
 //   [P2-4] 检查点槽 2500 → 3000（8 节结构需要更大注入面）；总预算 = 三槽和 = 5000（原 4500）。
-const SUMMARY_SLOT_BUDGET = Object.freeze({ checkpoint: 3000, userQuotes: 1500, taskState: 500 });
+//   [4.5.37 预算第1档][CRA 检查点预算提升 §表4 E4/E6] **③=④=⑥ 必须 ≥ ②（硬约束，不是建议）**：
+//     P2.5 检查点主题**恒 1 句**（覆盖写），而库渠道 dbCheckpointSlice 是**整句让位**（:11187 `continue`）
+//     ⇒ 只要 stored > 槽值，R1 拿到的**不是"被截断"而是"整份消失"**，退化成「0 命中」通知
+//     （提示语还会误报成"项目隔离"，把排查方向带偏）。历史 3000 之所以安全，是因为 stored≈1400 从未逼近。
+//     ⇒ 三处统一取 INTENT_INJECT_SLOT，改一处即三处同步（护栏 G2 断言锁死）。
+const INTENT_INJECT_SLOT = 3200;
+const SUMMARY_SLOT_BUDGET = Object.freeze({ checkpoint: INTENT_INJECT_SLOT, userQuotes: 1500, taskState: 500 });
 function p0FitLines(text, capChars) {
   // 按行装填到 capChars（只装完整行）；首行自身就超 cap ⇒ 硬切（唯一保留的兜底，避免死循环）
   const s = String(text == null ? "" : text);
@@ -3342,15 +3747,23 @@ export {
 const INTENT_SECTIONS_8 = Object.freeze([
   Object.freeze({ name: "本次目标", cap: 200, core: true }),
   Object.freeze({ name: "当前状态", cap: 400, core: true }),
-  Object.freeze({ name: "下一步行动", cap: 200, core: true }),
-  Object.freeze({ name: "关键结论", cap: 400, core: true }),
+  // [4.5.37 预算第1档] 只提这两节：CRA 表4/§12 实测「关键结论」被裁 11/14 次（原写 p50=815 > cap400）、
+  //   「下一步行动」p50=441 > cap200（且注入头 :17812 明写「以本段为准，尤其下一步行动」⇒ 它最不该被裁）。
+  //   820/441 都不含在下面「被裁次数」统计的尾部，故只提这两节即可拿下裁量 −67%。
+  Object.freeze({ name: "下一步行动", cap: 450, core: true }),
+  Object.freeze({ name: "关键结论", cap: 900, core: true }),
   Object.freeze({ name: "文件与代码", cap: 300, core: false }),
   Object.freeze({ name: "错误与修复", cap: 300, core: false }),
   Object.freeze({ name: "任务与待办", cap: 200, core: false }),
   Object.freeze({ name: "未决问题", cap: 200, core: false }),
 ]);
 const INTENT_LEGACY_SECTIONS = Object.freeze(["本次目标", "下一步行动", "关键结论"]);
-const INTENT_TOTAL_BUDGET = 3000;
+// [4.5.37 预算第1档] 3000 → 3150。算术（CRA 表4 E1/E2，**两组等式缺一都会出事故**）：
+//   E1 `Σcap + 82 ≤ ②`：2950 + 82 = 3032 ≤ 3150 ✅（否则裁完仍超总预算 ⇒ 删节循环复活 = v4.5.34 整节蒸发老 bug）
+//   E2 `② − (Σcap+82) ≥ 2 + P`：3150 − 3032 = 118 ≥ 2+88 = 90 ✅（P = 裁剪指针上限 88；
+//      余量不足则 8 节全填满时 pointer="" ⇒ G8 留痕失效，连"丢了什么"都不留）。
+//   ⚠ 这两个数是**联立解**，不要单方面「凑个整」（档 A 原拟 3900 就是被 E2 判死：余 18 < 32）。
+const INTENT_TOTAL_BUDGET = 3150;
 // [v4.5.4 2026-11-08] 删序反转（CRA 454-checkpoint-quality §4.1）：按「信息重新获得的成本」从易到难删 ——
 //   文件/代码（git/工作树可重查）→ 错误/修复（日志/commit/测试可重查）→ 任务/待办（todo_write 部分兜底）→ 未决问题（无任何兜底，最后删）。
 //   旧序把「未决问题」排第一，真机实测 03:37/03:38 两次 normalize 都先整节删它 ⇒ 最新检查点没有该节（CRA P1）。
@@ -3368,17 +3781,33 @@ function p2SplitSections(text) {
   out.push(cur);
   return out;
 }
-/** 节内按预算裁剪：只删**尾部整行**（空行不占预算；绝不切半行），返回新 lines */
+/** 节内按预算裁剪：只删**尾部整行**（空行不占预算；绝不切半行），返回新 lines。
+ *  [4.5.36] 空壳修复：**第一条非空行（锚点）永不删**。真机证据（4.5.35 上线后 4 条 normalize，
+ *    `empty-body` 4/4 命中、且全是核心节）：模型常把一节写成**一整行**（下一步行动 270 字 / cap 200、
+ *    本次目标 280 / 200、当前状态 626 / 400）⇒ 只按行删就会把整节正文删成空壳，
+ *    「下一步行动」直接消失（活证据：本会话检查点 T-0736 该节正文为空）。
+ *   ⇒ 删到只剩锚点行仍超 cap 时，破例做**字符级硬切**并标 `…[裁剪]`：宁可半句，不留空壳。
+ *   非超长单行场景行为不变（仍逐行删、绝不切半行）。 */
 function p2TrimSectionLines(lines, capChars) {
   const keep = Array.isArray(lines) ? lines.slice() : [];
   const cap = Math.max(0, Math.floor(Number(capChars) || 0));
   if (!cap) return keep;
   const bodyLen = () => keep.join("\n").replace(/\n{3,}/g, "\n\n").trim().length;
+  const anchor = keep.findIndex((l) => String(l || "").trim());
   while (bodyLen() > cap && keep.length) {
     let i = keep.length - 1;
     while (i >= 0 && !String(keep[i] || "").trim()) i--;   // 从尾部第一条非空行删起
-    if (i < 0) break;
+    if (i < 0 || i === anchor) break;                       // 只剩锚点行 ⇒ 不再删行（防整节空壳）
     keep.splice(i, 1);
+  }
+  if (bodyLen() > cap) {                                    // 单行超长：字符级硬切锚点行
+    const MARK = "…[裁剪]";
+    const idx = keep.findIndex((l) => String(l || "").trim());
+    if (idx >= 0) {
+      const line = String(keep[idx]);
+      const room = cap - MARK.length;
+      keep[idx] = room > 0 ? (line.slice(0, room) + MARK) : line.slice(0, cap);
+    }
   }
   return keep;
 }
@@ -3395,7 +3824,8 @@ function normalizeCheckpoint(text, opts) {
   const defByName = new Map();
   for (const d of defs) { const name = typeof d === "string" ? d : d.name; if (name) defByName.set(name, typeof d === "string" ? { name, cap: 0, core: false } : d); }
   const raw = String(text == null ? "" : text).trim();
-  if (!raw) return { text: "", sections: [], dropped: [], residual: false, chars: 0, totalBudget: totalBudget };
+  if (!raw) return { text: "", sections: [], dropped: [], residual: false, chars: 0, totalBudget: totalBudget,
+    pointer: "", droppedChars: 0, trimmedSections: [], trimmedChars: 0, emptiedSections: [] };
   const parts = p2SplitSections(raw);
   const preamble = [];
   const kept = [];   // {name, def, lines}
@@ -3417,7 +3847,32 @@ function normalizeCheckpoint(text, opts) {
     }
     return segs.join("\n\n").trim();
   };
-  // ① 全局超限：先按删序**整节丢弃**（未决→任务→错误→文件；核心四节永不整节删）
+  // ② [4.5.35 W2 / CRA P-A] 分节预算**先**裁（模型不需数数字，插件机器测量）：按 cap **裁尾部整行**（绝不切半行）。
+  //   为什么移到 ① 之前：Σcap 2200 + 8 个 "## " 标题 68 + 节间 "\n\n"×7 = 14 ⇒ 填满上界 **2282 < 总预算 3000**
+  //   ⇒ 裁完之后 ① 的 `out.length <= totalBudget` 首次即真、循环体永不执行（生产路径被上游格式门
+  //   `^##\s*本次目标`（17152）保证前言为空，故不可能靠前言撑爆）。
+  //   改前「超限 ⇒ 整节删」的代价是**整节内容消失**；改后同一输入只会被裁到 cap（每节开头保留）。
+  //   CRA 判据：text 相同 ⟺ 改前 dropped 为空（raw ≤3000）；与「有没有节超 cap」无关。
+  //   [G8] 裁剪必须留痕——否则等于用「看不见的截断」替换「看得见的删除」（dropped 恒空 ⇒ 不加指针）。
+  //   [G9] 被裁到正文为空的节单独记名（legacy 单行超长节实测会被裁成空壳）。
+  const trimmedSections = [];   // [{name, chars, before, after}]
+  const emptiedSections = [];   // [name]
+  const bodyLenOf = (lines) => lines.join("\n").replace(/\n{3,}/g, "\n\n").trim().length;
+  for (const k of kept) {
+    const cap = Number(k.def && k.def.cap) || 0;
+    if (!(cap > 0)) continue;                       // cap=0（legacy 字符串节）⇒ 不裁，交给 ① 兜底
+    const before = bodyLenOf(k.lines);
+    if (before <= cap) continue;
+    const next = p2TrimSectionLines(k.lines, cap);
+    const after = bodyLenOf(next);
+    if (after !== before) {
+      trimmedSections.push({ name: k.name, chars: before - after, before: before, after: after });
+      if (after === 0) emptiedSections.push(k.name);
+    }
+    k.lines = next;
+  }
+  // ① 全局超限兜底：按删序**整节丢弃**（文件→错误→任务→未决；核心四节永不整节删）。
+  //   P-A 之后生产路径不可达（2282 < 3000），保留作「前言 / cap=0 的 legacy 节 / 未来预算收紧」的兜底。
   let out = render();
   const dropped = [];
   let droppedChars = 0;
@@ -3432,24 +3887,31 @@ function normalizeCheckpoint(text, opts) {
     droppedChars += _secLen;
     out = render();
   }
-  // ② 分节预算（模型不需数数字，插件机器测量）：删节后再按 cap **裁尾部整行**（绝不切半行）
-  for (const k of kept) {
-    const cap = Number(k.def && k.def.cap) || 0;
-    if (cap > 0) k.lines = p2TrimSectionLines(k.lines, cap);
-  }
-  out = render();
   // ③ [v4.5.4 2026-11-08] 预算压缩回溯指针：**最后**追加（CRA §4.2：边删边加会在 2980+40 这类边界把 out 推回超限、反而多删一节）。
-  //   只在真删过节时加（一条汇总，不是每节一条）；作为所有节之后的 footer，不进节 body ⇒ 不会被 p2TrimSectionLines 当尾部行删掉。
+  //   [4.5.35 W2 / G8] 触发条件从「真删过节」扩展为「删过节 **或** 裁过字数」——两种丢失都要留痕，措辞区分：
+  //     · 删节 ⇒ 「已删「X」」（原有措辞逐字保留，兼容既有断言）
+  //     · 裁尾 ⇒ 「已裁「文件与代码 -1500字」」（新增）
+  //   作为所有节之后的 footer，不进节 body ⇒ 不会被 p2TrimSectionLines 当尾部行裁掉。
   //   chars 必须含指针；若 out+指针 > totalBudget 则逐级缩短指针，**绝不为指针再删一节**。
   let pointer = "";
-  if (dropped.length) {
+  const trimmedChars = trimmedSections.reduce((s, x) => s + x.chars, 0);
+  if (dropped.length || trimmedChars > 0) {
     const sid8 = String(o.sid8 || o.compactionId || "").trim();
-    const names = dropped.join("/");
+    // [4.5.35 W2 / G8 预算] 标签必须紧凑：注入端 checkpoint 槽只有 2400（POST_COMPACT_REHYDRATE_BUDGET），
+    //   而 cap 填满上界 2282 ⇒ 指针可用余量约 118 字。所以只列**裁剪最多的 ≤3 节**，其余折成「等N节」。
+    const _sorted = trimmedSections.slice().sort((a, b) => b.chars - a.chars);
+    const _shown = _sorted.slice(0, 3).map((x) => x.name + " -" + x.chars + "字").join("/");
+    const _moreN = _sorted.length > 3 ? ("等" + _sorted.length + "节") : "";
+    const trimmedLabel = _moreN ? (_shown + _moreN) : _shown;
+    // label 保留原有「已删「…」」逐字措辞（普通删节路径字节不变），裁剪另起一段
+    const label = dropped.length
+      ? ("已删「" + dropped.join("/") + "」" + (trimmedChars > 0 ? "、已裁「" + trimmedLabel + "」" : ""))
+      : ("已裁「" + trimmedLabel + "」");
     const sidTail = sid8 ? ("，原文用 session_search sid8=" + sid8 + " 回溯") : "，原文用 session_search 回溯";
     const variants = [
-      "> 预算压缩：已删「" + names + "」" + sidTail,
-      "> 预算压缩：已删「" + names + "」，session_search sid8=" + (sid8 || "-") + " 回溯",
-      "> 已删「" + names + "」（session_search sid8=" + (sid8 || "-") + " 回溯）",
+      "> 预算压缩：" + label + sidTail,
+      "> 预算压缩：" + label + "，session_search sid8=" + (sid8 || "-") + " 回溯",
+      "> " + label + "（session_search sid8=" + (sid8 || "-") + " 回溯）",
       "> session_search sid8=" + (sid8 || "-"),
     ];
     for (const v of variants) {
@@ -3460,13 +3922,20 @@ function normalizeCheckpoint(text, opts) {
   }
   out = out.trim();
   if (out.length > totalBudget) residual = true;   // 核心节自身超纲：保留残量（不删核心节/不切半行）
-  return { text: out, sections: kept.map((k) => k.name), dropped: dropped, residual: residual, chars: out.length, totalBudget: totalBudget, pointer: pointer, droppedChars: droppedChars };
+  return {
+    text: out, sections: kept.map((k) => k.name), dropped: dropped, residual: residual,
+    chars: out.length, totalBudget: totalBudget, pointer: pointer, droppedChars: droppedChars,
+    // [4.5.35 W2 / G8+G9] 只增字段（旧读方零影响）
+    trimmedSections: trimmedSections, trimmedChars: trimmedChars, emptiedSections: emptiedSections,
+  };
 }
 export {
   normalizeCheckpoint, normalizeCheckpoint as __normalizeCheckpoint,
   sectionAwareSlice as __sectionAwareSlice,   // [v4.5.4] 注入端 priority 自测钩子（纯函数，只读）
   INTENT_SECTIONS_8 as __intentSections8, INTENT_LEGACY_SECTIONS as __intentLegacySections,
   INTENT_TOTAL_BUDGET as __intentTotalBudget, INTENT_DELETE_ORDER as __intentDeleteOrder,
+  INTENT_INJECT_SLOT as __intentInjectSlot,   // [4.5.37] ③=④=⑥ 的统一槽值（必须 ≥ ②）
+  R2_TOTAL_DEFAULT as __r2TotalDefault,       // [4.5.37] R2 总收口默认值（单一真源）
   // [memory-ops-toast] 自测钩子（只读/纯内存；生产行为不变）
   topicDbHierarchy as __topicDbHierarchy, topicDbLevelMap as __topicDbLevelMap,   // [4.5.6] 口径自测钩子
   topicDbPanelBlock as __topicDbPanelBlock,
@@ -3483,6 +3952,35 @@ export {
 //   抗漂移：账本记 firstSeen，报告"新增条数 / 滞龄 >21 天条数"，避免每轮复述同一批。
 //   ⚠ 模块级函数：只许引用模块级符号（MEMORY_ROOT / portable / fs）——v2.6.7 的 utf8Bytes 教训。
 const DEPOSIT_WATCH_FILE = MEMORY_ROOT + "/.deposit-watch.json";
+
+// [4.5.16] 字面量提取器提升到模块级（**单源**）：md 版与 DB 版共用同一判据，防两处漂移。
+//   md 版 scanUndeposited 只删掉这 26 行局部定义、引用不变 ⇒ 行为逐字等价（B8~B13 门仍过）。
+const LIT_RES = [
+  /`([^`\n]{6,120})`/g,
+  /[A-Za-z]:\\[^\s`"'（）()|,，。；;、]{4,120}/g,
+  /〔[^〕\n]{1,20}〕\d{1,4}号/g,
+  /https?:\/\/[^\s`"'（）()|]{6,120}/g,
+  /\b[\w.-]{2,40}\.(ps1|py|mjs|cjs|exe|json|xlsx|docx|md)\b/g,
+];
+// ── 「值得沉淀」判据（v2.6.8 收紧）──
+// 初版只按长度收，实测真库首屏大半是代码碎片（`$out=& cmd`、`if (floatProc !== null) return true`、
+//   `注释下方出现`）——报告变噪音等于功能没用。判据：必须像"可复用的精确字面量"，且排除代码/通配形态。
+const LIT_CMD_START = /^(npm|npx|pip|pip3|uv|git|node|python|pwsh|powershell|winget|choco|scoop|curl|ssh|scp|certutil|netsh|reg)\s/;
+const LIT_PS_CMD = /^(Set|Get|New|Remove|Copy|Move|Start|Stop|Enable|Disable|Add|Clear|Test|Invoke|Out|Select|Where|Sort|Group|Measure|ConvertTo|ConvertFrom)-[A-Za-z]+/;
+function isWorthyLiteral(lit) {
+  if (!lit || lit.length < 6 || lit.length > 120) return false;
+  const isUrl = /^https?:\/\//.test(lit);
+  if (!isUrl && /[*?#<>{}|]/.test(lit)) return false;                       // 通配符/占位/管道/花括号 = 形态不是字面量
+  const isPath = /^[A-Za-z]:[\\/]/.test(lit) || /^%[A-Za-z]+%/.test(lit) || /^\\\\/.test(lit);
+  const hasExt = /\.(ps1|py|mjs|cjs|exe|json|xlsx|docx|md|yaml|yml|txt|zip|pdf|wps|ofd|log|bak)\b/i.test(lit);
+  const hasDocNo = /〔[^〕]+〕/.test(lit);
+  const hasScope = /@[A-Za-z0-9_-]+\/[A-Za-z0-9._-]+/.test(lit);
+  const hasNum = /\d{4,}/.test(lit);
+  if (!(isPath || isUrl || hasExt || hasDocNo || hasScope || hasNum)) return false;
+  // 带空格的必须"像命令/像路径/像文号"，否则多半是散文或代码
+  if (/\s/.test(lit) && !isPath && !isUrl && !LIT_CMD_START.test(lit) && !LIT_PS_CMD.test(lit) && !hasDocNo) return false;
+  return true;
+}
 
 function scanUndeposited(opts) {
   const days = (opts && opts.days) || 14;
@@ -3516,39 +4014,14 @@ function scanUndeposited(opts) {
     for (const rf of ROOT_FILES) {   // v2.6.9（P0）：改用单源常量（原为内联三元组，是"加一个根文件牵连多处"的稀释点）
       try { deposited += fs.readFileSync(portable(MEMORY_ROOT + "/" + rf), "utf8"); } catch (e0) {}
     }
-    const RES = [
-      /`([^`\n]{6,120})`/g,
-      /[A-Za-z]:\\[^\s`"'（）()|,，。；;、]{4,120}/g,
-      /〔[^〕\n]{1,20}〕\d{1,4}号/g,
-      /https?:\/\/[^\s`"'（）()|]{6,120}/g,
-      /\b[\w.-]{2,40}\.(ps1|py|mjs|cjs|exe|json|xlsx|docx|md)\b/g,
-    ];
-    // ── 「值得沉淀」判据（v2.6.8 收紧）──
-    // 初版只按长度收，实测真库首屏大半是代码碎片（`$out=& cmd`、`if (floatProc !== null) return true`、
-    //   `注释下方出现`）——报告变噪音等于功能没用。判据：必须像"可复用的精确字面量"，且排除代码/通配形态。
-    const CMD_START = /^(npm|npx|pip|pip3|uv|git|node|python|pwsh|powershell|winget|choco|scoop|curl|ssh|scp|certutil|netsh|reg)\s/;
-    const PS_CMD = /^(Set|Get|New|Remove|Copy|Move|Start|Stop|Enable|Disable|Add|Clear|Test|Invoke|Out|Select|Where|Sort|Group|Measure|ConvertTo|ConvertFrom)-[A-Za-z]+/;
-    const isWorthyLiteral = (lit) => {
-      if (!lit || lit.length < 6 || lit.length > 120) return false;
-      const isUrl = /^https?:\/\//.test(lit);
-      if (!isUrl && /[*?#<>{}|]/.test(lit)) return false;                       // 通配符/占位/管道/花括号 = 形态不是字面量
-      const isPath = /^[A-Za-z]:[\\/]/.test(lit) || /^%[A-Za-z]+%/.test(lit) || /^\\\\/.test(lit);
-      const hasExt = /\.(ps1|py|mjs|cjs|exe|json|xlsx|docx|md|yaml|yml|txt|zip|pdf|wps|ofd|log|bak)\b/i.test(lit);
-      const hasDocNo = /〔[^〕]+〕/.test(lit);
-      const hasScope = /@[A-Za-z0-9_-]+\/[A-Za-z0-9._-]+/.test(lit);
-      const hasNum = /\d{4,}/.test(lit);
-      if (!(isPath || isUrl || hasExt || hasDocNo || hasScope || hasNum)) return false;
-      // 带空格的必须"像命令/像路径/像文号"，否则多半是散文或代码
-      if (/\s/.test(lit) && !isPath && !isUrl && !CMD_START.test(lit) && !PS_CMD.test(lit) && !hasDocNo) return false;
-      return true;
-    };
+    // [4.5.16] 提取器/判据已提升到模块级（LIT_RES / isWorthyLiteral），此处只保留 md 版扫描主体。
     const seen = new Set(), out = [];
     for (const rel of files) {
       let txt = "";
       try { txt = fs.readFileSync(portable(MEMORY_ROOT + "/" + rel), "utf8"); } catch (e3) { continue; }
       for (const line of txt.split("\n")) {
         if (!line.trim()) continue;
-        for (const re of RES) {
+        for (const re of LIT_RES) {
           re.lastIndex = 0;
           let m;
           while ((m = re.exec(line))) {
@@ -3569,29 +4042,171 @@ function scanUndeposited(opts) {
   }
 }
 
-// 水位账本：只记 firstSeen（新增判定 + 滞龄统计），独立点文件，不与 dream 结算共用 .integrate.json。
-function updateDepositWatch(items) {
+// ═══ 4.5.16（P0 换源）：DB 版未沉淀扫描 ═══
+//   背景（CRA 审计 A/B 实测）：md 版扫描源自 2026-10-30 起冻结（真源迁 mem.db），且 cap=300 在
+//   sessions/archive/2026-09-29.md 处截断 ⇒ 报告恒为「300+（8~9 月）／新增 0」，是源冻结假象。
+//   口径（审计 A G8 裁决）：**主题口径**——raw = 日摘要/会话检查点/笔记/子代理对话摘要/日摘要明细
+//   主题的活句；src 只用于窗口日期（G14）。已沉淀侧 = 其余主题活句，用**字面量集合**比对（审计 B F3：
+//   includes 子串判定有 10% 假「已沉淀」；集合 75ms 建 + 0ms 查，取代 1.5s includes）。
+//   纪律：只读；不写库；不开事务；任何异常/降级 ⇒ ok:false（调用方回落 md 版且不出账）。
+const RAW_TOPIC_NAME_RES = [/^\d{4}-\d{2}-\d{2}/, /会话检查点/, /^笔记·/, /子代理对话摘要/, /^日摘要/, /^会话摘要/];
+function isRawTopicName(name) {
+  const n = String(name || "");
+  for (const re of RAW_TOPIC_NAME_RES) if (re.test(n)) return true;
+  return false;
+}
+/** DB 版扫描：opts = {days=14, cap=2000}；返回 {ok, source:"db", items, rawSentences, truncated, ms, ...} */
+function scanUndepositedDb(store, opts) {
+  const t0 = Date.now();
+  const o = opts || {};
+  const days = Number(o.days) > 0 ? Number(o.days) : 14;
+  const cap = Number(o.cap) > 0 ? Number(o.cap) : 2000;
+  const fail = (why) => ({ ok: false, source: "db", why: why, items: [], rawSentences: 0, truncated: false, ms: Date.now() - t0 });
+  try {
+    if (!store || typeof store.allSentences !== "function" || typeof store.topics !== "function") return fail("store-unavailable");   // G1/G12
+    if (typeof store.transactionDepth === "function" && Number(store.transactionDepth()) !== 0) return fail("tx-depth");               // G9
+    const topics = store.topics() || [];
+    if (topics.length > 20000) return fail("too-many-topics");                                                                        // G10
+    const tmap = new Map();
+    for (const t of topics) tmap.set(t.id, t);
+    const rows = store.allSentences() || [];
+    const cutoff = Date.now() - days * 86400000;
+    const raw = [];
+    for (const r of rows) {
+      const t = tmap.get(r && r.topicId);
+      if (!t || !isRawTopicName(t.name)) continue;
+      raw.push(r);
+    }
+    // 窗口硬规则（G14）：sessions 取 src 内 ISO 日期；src 无日期 ⇒ 排除（禁 created_at 兜底）；
+    //   note: 与空 src（运行时写入的子代理摘要等）用句子 created_at；其余（knowledge/ 历史下沉档）排除。
+    const win = [];
+    for (const r of raw) {
+      const src = String((r && r.src) || "");
+      let d = null;
+      const m = /^sessions\/(?:archive\/)?(\d{4})-(\d{2})-(\d{2})/.exec(src);
+      if (m) d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])).getTime();
+      else if (/^note:/.test(src) || !src) d = Number((r && r.createdAt) || 0);
+      else continue;
+      if (!(d >= cutoff)) continue;
+      win.push({ r: r, d: d });
+    }
+    const rawInWindow = win.length;
+    if (rawInWindow === 0) return { ok: true, source: "db", why: "no-raw-in-window", items: [], rawSentences: 0, depSentences: rows.length - raw.length, scannedSentences: rows.length, truncated: false, ms: Date.now() - t0 };
+    // 已沉淀侧：字面量集合（B F3）；超大字库降级（G5）
+    let depChars = 0;
+    const depSet = new Set();
+    for (const r of rows) {
+      const t = tmap.get(r && r.topicId);
+      if (!t || isRawTopicName(t.name)) continue;
+      const body = String((r && r.text) || "");
+      depChars += body.length;
+      for (const re of LIT_RES) {
+        re.lastIndex = 0;
+        let mm;
+        while ((mm = re.exec(body))) { const lit = String(mm[1] || mm[0] || "").trim(); if (isWorthyLiteral(lit)) depSet.add(lit); }
+      }
+      if (depChars > 8 * 1024 * 1024) return fail("dep-too-large");                                                                    // G5
+    }
+    // 原始侧候选：按日期倒序（G11）后再 cap
+    win.sort((a, b) => b.d - a.d);
+    const seen = new Set(), cands = [];
+    for (const w of win) {
+      const body = String((w.r && w.r.text) || "");
+      for (const re of LIT_RES) {
+        re.lastIndex = 0;
+        let mm;
+        while ((mm = re.exec(body))) {
+          const lit = String(mm[1] || mm[0] || "").trim();
+          if (!isWorthyLiteral(lit) || seen.has(lit)) continue;
+          seen.add(lit);
+          cands.push({ lit: lit, src: String((w.r && w.r.src) || ""), d: w.d });
+        }
+      }
+    }
+    const undep = [];
+    for (const c of cands) if (!depSet.has(c.lit)) undep.push(c);
+    const items = undep.slice(0, cap);
+    const ms = Date.now() - t0;
+    if (ms > 3000) {                                                                                                                   // G4
+      try { cwarn("[dsh-memory] 未沉淀 DB 扫描偏慢 ms=" + ms + " cand=" + cands.length + " depChars=" + depChars); } catch (e0) {}
+      try { monitorEvent("undeposit", "slow ms=" + ms + " cand=" + cands.length + " dep=" + depChars); } catch (e1) {}
+    }
+    if (ms > 8000) return fail("too-slow");
+    return { ok: true, source: "db", items: items, truncated: undep.length > cap, rawSentences: rawInWindow, depSentences: rows.length - raw.length, depChars: depChars, cands: cands.length, undeposited: undep.length, scannedSentences: rows.length, ms: ms };
+  } catch (e) {
+    return fail("throw:" + ((e && e.message) || String(e)));
+  }
+}
+
+// ═══ 水位账本 v2（4.5.16）═══
+//   entry = {f:firstSeen, s:lastSeenUndeposited, n:missedRounds}；兼容 v1（number）。
+//   ★ v1 遗留条目 n=-1 = **永不出账**（保留历史滞龄；防「换源首轮新集合与旧账本几乎不相交 ⇒ 3 轮全删」误删）。
+function depositEntryOf(v) {
+  if (typeof v === "number") return { f: Number(v) || 0, s: Number(v) || 0, n: -1 };
+  if (v && typeof v === "object") return { f: Number(v.f) || 0, s: Number(v.s) || 0, n: Number.isFinite(Number(v.n)) ? Number(v.n) : 0 };
+  return { f: 0, s: 0, n: 0 };
+}
+const DEPOSIT_LEDGER_CAP = 2000;
+const DEPOSIT_OUT_N = 3;              // 连续 3 轮未出现
+const DEPOSIT_OUT_MS = 7 * 86400000;  // 且距 lastSeen ≥7 天（防手动连发 3 轮误删）
+function depositWatchUpdate(items, opts) {
   const now = Date.now();
+  const o = opts || {};
   let prev = {};
   try { prev = (JSON.parse(fs.readFileSync(portable(DEPOSIT_WATCH_FILE), "utf8")) || {}).items || {}; } catch (e0) {}
-  const next = Object.assign({}, prev);
-  for (const it of (items || [])) if (it && it.lit && !next[it.lit]) next[it.lit] = now;
-  // 软上限：账本只用于「新增/滞龄」，超量时按 firstSeen 保最新 2000 条（防无限增长）
-  let nextKeys = Object.keys(next);
-  if (nextKeys.length > 2000) {
-    const keptKeys = nextKeys.sort((a, b) => (next[b] || 0) - (next[a] || 0)).slice(0, 2000);
-    const trimmed = {};
-    for (const k of keptKeys) trimmed[k] = next[k];
-    nextKeys = keptKeys;
-    try { fs.writeFileSync(portable(DEPOSIT_WATCH_FILE), JSON.stringify({ at: now, items: trimmed }, null, 2), "utf8"); } catch (e2) {}
-    return { fresh: (items || []).filter((it) => it && it.lit && !prev[it.lit]).length, aged: 0, total: (items || []).length, ledger: nextKeys.length };
+  const present = new Set();
+  for (const it of (items || [])) if (it && it.lit) present.add(String(it.lit));
+  // 出账四前置（G2）：仅「DB 轮 + 扫描 ok + 未截断 + 原始侧>0」才推进 n/删除；否则账本零变更
+  const canOut = o.allowOutAccount === true && o.scanOk === true && o.storeReady === true && !o.truncated && Number(o.rawSentences || 0) > 0;
+  const next = {};
+  for (const k of Object.keys(prev)) {
+    const e = depositEntryOf(prev[k]);
+    if (e.n < 0) { next[k] = e; continue; }                     // v1 遗留：保留、不推进
+    if (present.has(k)) { e.s = now; e.n = 0; next[k] = e; continue; }
+    if (!canOut) { next[k] = e; continue; }                     // 非观测轮：零变更
+    e.n += 1;
+    if (e.n >= DEPOSIT_OUT_N && (now - (e.s || e.f)) >= DEPOSIT_OUT_MS) continue;   // G7 出账
+    next[k] = e;
   }
-  const fresh = (items || []).filter((it) => it && it.lit && !prev[it.lit]).length;
-  const aged = Object.keys(prev).filter((k) => now - (prev[k] || 0) > 21 * 86400000).length;
-  try { fs.writeFileSync(portable(DEPOSIT_WATCH_FILE), JSON.stringify({ at: now, items: next }, null, 2), "utf8"); } catch (e1) {}
-  return { fresh: fresh, aged: aged, total: (items || []).length, ledger: Object.keys(next).length };
+  let fresh = 0;
+  for (const it of (items || [])) {
+    if (!it || !it.lit) continue;
+    const k = String(it.lit);
+    if (next[k]) continue;
+    next[k] = { f: now, s: now, n: 0 };
+    fresh += 1;
+  }
+  // aged 口径 B（G3）：只算**本轮 items 中** firstSeen >21 天 的条数
+  let aged = 0;
+  for (const it of (items || [])) {
+    if (!it || !it.lit) continue;
+    const e = next[String(it.lit)];
+    if (e && (now - e.f) > 21 * 86400000) aged += 1;
+  }
+  // 软上限：**待出账项（n>=1）优先保留**，其余按 firstSeen 保最新（**用 depositEntryOf 归一化**；
+  //   禁止对象相减——审计 A 表2-2.6 确定 bug）。★裁剪不受 canOut 约束：这是防文件无限增长的硬闸，
+  //   非观测轮也要裁（与 G2「零变更」的口径冲突在 CHANGELOG 已知限制里写明）。
+  let keys = Object.keys(next);
+  if (keys.length > DEPOSIT_LEDGER_CAP) {
+    keys.sort((a, b) => {
+      const ea = depositEntryOf(next[a]), eb = depositEntryOf(next[b]);
+      const pa = ea.n >= 1 ? 0 : 1, pb = eb.n >= 1 ? 0 : 1;   // 待出账先保留
+      if (pa !== pb) return pa - pb;
+      return eb.f - ea.f;                                     // 其余按 firstSeen 新→旧
+    });
+    const kept = keys.slice(0, DEPOSIT_LEDGER_CAP);
+    const trimmed = {};
+    for (const k of kept) trimmed[k] = next[k];
+    try { fs.writeFileSync(portable(DEPOSIT_WATCH_FILE), JSON.stringify({ at: now, v: 2, items: trimmed }, null, 2), "utf8"); } catch (e2) {}
+    return { fresh: fresh, aged: aged, total: (items || []).length, ledger: kept.length };
+  }
+  try { fs.writeFileSync(portable(DEPOSIT_WATCH_FILE), JSON.stringify({ at: now, v: 2, items: next }, null, 2), "utf8"); } catch (e1) {}
+  return { fresh: fresh, aged: aged, total: (items || []).length, ledger: keys.length };
 }
+// 兼容入口（G15①）：单参调用 = 旧行为（不出账）。★A24 门逐字断言本签名，勿改。
+function updateDepositWatch(items) { return depositWatchUpdate(items, null); }
 export { scanUndeposited, updateDepositWatch };
+export { scanUndepositedDb, depositWatchUpdate, isRawTopicName };
 // v2.4.28（D0）：按 rel 预算表（写时校验/预览用）——global/index 与 CHAR_LIMIT 同源（上表），projects 用 PROJECT_CHAR_HARD/SOFT；sessions/|knowledge/|tools/ 无预算（null）。
 function budgetOf(rel) {
   const r = String(rel || "");
@@ -4048,7 +4663,7 @@ function listOverLimitTopicsFromDb(store, opts) {
     const tier = isIndex ? "index" : ((lv && lv.get(t.id) === "detail") ? "detail" : "main");
     const tlimit = tier === "index" ? INDEX_TOPIC_CHAR_LIMIT : (tier === "detail" ? DETAIL_TOPIC_CHAR_LIMIT : PROJECT_CHAR_HARD);
     if (chars <= tlimit) continue;  // 本档未超 ⇒ 不算超限
-    out.push({ topicId: t.id, name: String(t.name || ""), chars: chars, limit: tlimit, overBy: Math.max(0, chars - tlimit), tier: tier });
+    out.push({ topicId: t.id, name: String(t.name || ""), chars: chars, limit: tlimit, overBy: Math.max(0, chars - tlimit), tier: tier, state: String(t.state || "") });
   }
   out.sort((a, b) => b.chars - a.chars);
   return out;
@@ -4996,12 +5611,16 @@ function dreamCheckpointEvidence(rows, opts) {
 
 // ═══ [4.5.15][L-6] R2「累积学习（Accumulated learnings）」段：预算常量 + 节抽取 ═══
 // 预算自洽（§8.9/§9.6/§10.1）：≤2 检查点 × 2 节 × ≤2 条 × ≤100 字 = 800 + 段头 ≈ 60 ⇒ **段 ≤900 字**；
-//   段头插在【检查点续接】之前；总收口 R2_TOTAL 6100→6900 ⇒ 饱和（四段 6100 + learnings 900 = 7000 > 6900）
+//   段头插在【检查点续接】之前；总收口 = R2_TOTAL_DEFAULT（4.5.37 起为 7000，见 :5628 起的常量定义）⇒
+//   饱和时四段 6953 + learnings 890 > 7000 ⇒ learnings 是**第一刀**。
 //   时 learnings 作为**第一刀**被砍、dropped 记 "learnings"（门可满足，见 §10.1）。
 const R2_LEARN_MAX_CP = 2;            // 最多取最近 2 个检查点
 const R2_LEARN_ITEMS_PER_SEC = 2;     // 每节最多 2 条
 const R2_LEARN_ITEM_CHARS = 100;      // 每条 ≤100 字（超长按字符硬截 + 省略号；行内不切半句语义）
 const R2_LEARN_SEG_MAX = 900;         // 整段（含段头）≤900 字
+// [4.5.37 预算第1档] R2 总收口默认值提取为**单一真源**：原先在两处内联（Math.min(6900,…) 与 `: 6900`），
+//   靠一条静态正则测试防不同步（T14）。改为常量后，两处与测试钩子同源，不会再"改一半"。
+const R2_TOTAL_DEFAULT = 7000;        // = ③3200 + 指针120 + 1150 + 350 + 1900 + 装头225 + 8 = 6953，取 7000
 const R2_LEARN_SECTIONS = Object.freeze(["关键结论", "错误与修复"]);
 
 /** 名字归一（与 dreamCheckpointEvidence 的 nzCp 同口径：NFKC + 小写 + 去空白/标点/分隔符） */
@@ -5152,7 +5771,7 @@ function buildDreamPromptLibrary(extras) {
   const cap = "## 主题库容量（库内实测字符数 = readTopic().sentences 的 text.length 之和）\n"
     + "md 是导出视图（projects/ knowledge/ sessions/ tools/ 目录）——**不要读、不要写这些目录下的 .md**；主题库才是真源，要读用 memory_read <主题ID|名字>。\n"
     + "人工稳定层例外：global.md / index.md 可读可写（它们是人工层，不是导出视图）。\n"
-    + renderOverLimitTopicsForPrompt(overTopics);
+    + renderOverLimitTopicsForPrompt(overTopics, store);
   const scope = "## Input Scope（主题库模式：按主题寻址，不读 md 导出视图）\n"
     + "- 读：memory_read <主题ID|名字>；找：memory_search <关键词>。禁止 read/glob/grep 任何导出视图 md。\n"
     + (candTopics.length ? "- 候选主题（库内非归档 · 按最近变更排序 · 已排除自动索引类主题，最多 20 个）：" + candTopics.map((t) => t.id + "「" + t.name + "」").join("、") + "\n" : "- 候选主题：（库内暂无）\n")
@@ -5195,10 +5814,33 @@ function buildDreamPromptLibrary(extras) {
     + "- 只准调用 dsh_spiral_thresh / dsh_maint_thresh 工具并带 reason；无需调整就不调用。\n\n"
     + "## Write Path\n- 工具面：read/grep/glob/memory_search/memory_size_preview/memory_dream_patch/memory_split_topic/memory_review_topic/memory_rename_topic；没有写文件工具。\n"
     + "- 一切写入走 memory_dream_patch：库模式用 topic 寻址（优先）；global.md/index.md 属人工稳定层，仍可用 file 写。\n"
+    // ═══ [4.5.32 · 2026-11-24 · 问题清单 P4] 写入位置先做语义匹配 ═══
+    // 真机案例：dream 把「知识库新平台·地址/接口/14 个 kbguid 台账」全部追加进 T-0282「长沙项目-知识库录入」
+    //   （语义 = 上传哪个文件到哪个库、点哪个确认框），而更贴切的 T-0230「长沙场地 · NexBot 平台技术事实」本轮零更新。
+    //   后果：查「录入操作」看到一堆接口 UUID，查「平台接口」却搜不到 —— 与 P3 叠加进一步降低可检索性。
+    // 依据（MiMo-Code 对照）：MiMo 的记忆单元是**路径**（scope/scope_id/key），写入位置由 path 决定，不存在
+    //   "选哪个主题"的判断 ⇒ 无从借鉴；我们能做的是把"选主题"变成显式步骤 + 要求交代理由（可被人工纠正）。
+    + "- **写入位置必须先做语义匹配（4.5.32）**：append/edit 之前，用新增内容的 2~3 个核心词先 memory_search 一次，"
+    + "确认「是否已有语义更贴切的承载主题」。判断看**主题语义**而不是名字像不像、更不是「最近写过谁」：\n"
+    + "  · 事实台账（地址/接口/ID/参数/表结构）→ 找「…技术事实」「…接口」「…台账」类主题；\n"
+    + "  · 操作过程（点哪个按钮/跑哪个脚本/待办）→ 找「…录入」「…操作」「…排查」类主题；\n"
+    + "  · 决策/取舍 → 找「…决策」「…方案」类主题。\n"
+    + "- **dream 没有建主题权限**（memory_dream_patch 只能寻址既有主题，传新名字会报 topic 未找到）⇒ 找不到合适承载者时，"
+    + "**不要硬塞进语义不匹配的主题**：本轮不写，并在 Output 里输出一行「建议新建主题：<名字>（依据：…）」交人工决定。\n"
     + "- 结构分片（主题超限、内容确属多个子主题）走 memory_split_topic：先 memory_read 读全文，再传 sentence_texts（原文逐字）。\n"
     + "- 待审队列裁决走 memory_review_topic（keep=转 active / merge=并入 into 并归档源）：**必须**先 memory_read 读正文再判，不许凭名字猜。\n"
     + "- 不要读/写 projects/ knowledge/ sessions/ tools/ 目录下的 md（导出视图）；不要 glob 这些目录。\n\n"
-    + "## Output — brief summary only\n- Written topics: 本次写入的 topicId/名字列表\n- Consolidated: n entries added\n- Updated / Deleted / Skipped\n- 若做了结构分片：输出一行「split <源topicId> → <新topicId>（移走 n 句，原因：…）」\n- 若裁决了待审队列：输出一行「review <topicId> keep（依据：…）」或「review <topicId> merge→<intoId>（并入 n 句，依据：…）」\n";
+    // ═══ [4.5.32 · 2026-11-24 · 问题清单 P6] 报告口径显式化 ═══
+    // 真机案例：dream 自报「沉淀 0 · 拒绝 2 · 未命中回滚重喂 8」，同页又写「写入 8 个主题 / 合并 32 条」，
+    //   使用者据此判断"自相矛盾"。实为两套账：沉淀/拒绝统计的是**漏网 lesson 候选**的 L1/L2 表态，
+    //   与"往主题写了多少句"无关。报告里没有任何口径说明 ⇒ 只能靠猜。修法：规定标签化输出格式。
+    + "## Output — brief summary only（**数字必须带标签，禁止只写裸数字**）\n"
+    + "- Written topics: 本次写入的 topicId/名字列表；**每个主题后面附一句「为什么写它」**（语义匹配依据：名字命中 / 内容主题一致 / 唯一承载者）\n"
+    + "- 统计行（逐项写明含义，没有的写 0）：`新建主题 N（本轮恒 0：dream 无建主题权限）· 追加既有主题 M · 写入句子 K · 替换 R · 删除 D`\n"
+    + "- 漏网候选行：`沉淀 X · 拒绝 Y`（**只统计 lesson 候选的 L1/L2 表态**，与上一行的写入句数是两套账，不得混算）\n"
+    + "- 回滚重喂行：`未命中回滚重喂 Z`（工具报未命中后重新喂入的候选条数）\n"
+    + "- 若找不到合适承载主题：`建议新建主题：<名字>（依据：…）`\n"
+    + "- 若做了结构分片：输出一行「split <源topicId> → <新topicId>（移走 n 句，原因：…）」\n- 若裁决了待审队列：输出一行「review <topicId> keep（依据：…）」或「review <topicId> merge→<intoId>（并入 n 句，依据：…）」\n";
   // ═══ [4.5.13 A1/A2] 预筛块 + 检查点证据块（flag `dreamPrescreen`，默认 true；关 ⇒ 不插任何字节）═══
   let _psRes = { blockText: "", notes: 0, related: 0, fallback: 0, dropped: 0, ms: 0, items: [] };
   let _ckRes = { blockText: "", items: 0, chars: 0, ms: 0, ids: [] };
@@ -5285,7 +5927,9 @@ function buildOverLimitHealthLibrary(store, opts) {
     }
     if (tier === "detail") {
       stuck[t.topicId].lastAction = "suggest-split";
-      healthLines.push("主题「" + t.name + "」（" + t.topicId + "）已达 " + t.chars + " 字符（明细上限 " + limit + "）——建议 splitTopic 分段");
+      // [4.5.32 · P5] dormant 明细不进注入面（族级分层里是"归档级"承载）⇒ 催它处理是不可执行建议，标注可延后。
+      const _stTag = String(t.state || "") === "dormant" ? "（dormant 明细：不进注入面，可延后）" : "";
+      healthLines.push("主题「" + t.name + "」（" + t.topicId + "）已达 " + t.chars + " 字符（明细上限 " + limit + "）" + _stTag + "——建议 splitTopic 分段");
       continue;
     }
     if (rounds >= 2) {
@@ -5328,28 +5972,117 @@ function exportViewReadBlock(toolName, args) {
   return null;
 }
 // [task-54] 库模式任务书：超限主题块（建议 splitTopic/提炼；不含任何 md 路径）
-function renderOverLimitTopicsForPrompt(topicList) {
+// ═══ [4.5.32 · 2026-11-24 · 问题清单 P5] 超限主题的「建议拆分点」（语义聚类，不机械切分）═══
+// 动因（P5 真机实测）：四个主题全部超 40000，dream 每轮只被允许处理"字符最大的 1 个"⇒ 队列永远消化不完；
+//   且旧文案只有一句"建议 splitTopic 分段"——没告诉从哪切、切完叫什么，而设计上又禁止按字符数机械切 ⇒ 无从下手。
+// 做法：在**主题内部**找"共享稀有词"的句子簇：df 落在 [2, 30%] 的 token（重复出现 ⇒ 是主题词；
+//   不是满篇都有 ⇒ 有区分度），每组给「候选词 + 句数 + 字符数」。产出可直接喂 memory_split_topic 的 sentence_texts。
+// 依据（MiMo-Code 对照）：MiMo 的记忆单元是文件路径、没有"主题内拆分"这一层 ⇒ 无可借鉴；
+//   故只给**建议**、由 dream 确认后再切（自动切会切断论证链，2026-11-04 已有教训，见 renderOverLimitTopicsForPrompt）。
+function suggestSplitPoints(store, topicId, maxGroups) {
+  const out = [];
+  // 噪音词表：文件系统/格式/常用词 —— 它们 df 很高但毫无语义分组价值（真机 T-0653 首版给出
+  //   「scratch/docs/tools」、T-0267 给出「jpeg/docs」，全是路径片段，对"拆成哪几个子主题"零帮助）。
+  const STOP = new Set(["docs", "doc", "docx", "xlsx", "pptx", "pdf", "png", "jpg", "jpeg", "gif", "json", "jsonl", "txt",
+    "tools", "tool", "scratch", "temp", "tmp", "src", "lib", "bin", "node", "modules", "html", "css", "http", "https",
+    "users", "home", "desktop", "appdata", "local", "roaming", "program", "programs", "windows", "system32", "path", "file",
+    "files", "data", "test", "tests", "index", "main", "readme", "error", "true", "false", "null", "none", "value", "values",
+    "note", "notes", "flag", "flags", "return", "starry", "session", "sessions", "memory", "topic", "topics", "dsh", "user",
+    "users", "line", "lines", "text", "code", "item", "items", "list", "lists", "name", "names", "type", "types", "count",
+    "check", "state", "status", "mode", "kind", "level", "start", "stop", "step", "steps", "turn", "agent", "model",
+    "prompt", "token", "tokens", "cache", "yaml", "void", "string", "number", "boolean", "object", "array", "async"]);
+  try {
+    if (!store || typeof store.readTopic !== "function") return out;
+    const r = store.readTopic(topicId);
+    const sents = (r && r.sentences) || [];
+    if (sents.length < 8) return out;
+    const toksOf = (txt) => {
+      const s = String(txt || "");
+      const set = new Set();
+      for (const m of s.matchAll(/[A-Za-z][A-Za-z0-9_.\-]{3,39}/g)) {
+        const tk = m[0].toLowerCase();
+        const i = m.index || 0, j = i + m[0].length;
+        const prev = s[i - 1] || "", next = s[j] || "";
+        if (/[\/\\]/.test(prev) || /[\/\\]/.test(next)) continue;      // 路径成分（docs/、/scratch/、tools\）不算语义词
+        if (/[._]/.test(prev) || /[._]/.test(next)) continue;          // 文件名/扩展名片段（a.md、x.docx）
+        if (STOP.has(tk)) continue;
+        if (/^[0-9a-f]{6,}$/.test(tk)) continue;                       // 哈希/短 id 片段（b736c53）不是语义词
+        set.add(tk);
+      }
+      for (const m of s.matchAll(/[《「【]([^》」】\n]{2,12})[》」】]/g)) set.add(m[1]);
+      return [...set];
+    };
+    const df = new Map();
+    for (const s of sents) for (const tk of toksOf(s.text)) df.set(tk, (df.get(tk) || 0) + 1);
+    const n = sents.length;
+    // 上限：占比 ≤40%（且绝对 ≤40 句）—— 出现太多说明它就是"主题本身"而不是子主题；
+    //   30% 太紧（真机 20 句里 8 句讲同一件事就该算独立子主题，却会被刷掉）。
+    const capDf = Math.max(3, Math.min(40, Math.floor(n * 0.4)));
+    const cands = [...df.entries()]
+      .filter(([tk, d]) => d >= 2 && d <= capDf && String(tk).length >= 3)
+      .sort((a, b) => b[1] - a[1] || String(a[0]).localeCompare(String(b[0])))
+      .slice(0, Number(maxGroups) || 3);
+    for (const [tk, d] of cands) {
+      let cnt = 0, chars = 0;
+      const low = String(tk).toLowerCase();
+      for (const s of sents) {
+        const tx = String(s.text || "");
+        if (tx.toLowerCase().indexOf(low) >= 0) { cnt += 1; chars += tx.length; }
+      }
+      out.push({ token: tk, df: d, sentences: cnt, chars: chars });
+    }
+  } catch (e) { return []; }
+  return out;
+}
+function renderOverLimitTopicsForPrompt(topicList, store) {
   const list = Array.isArray(topicList) ? topicList.slice() : [];
   if (!list.length) return "（无超限主题）\n";
-  const t0 = list[0];
-  // [P3 修信号] 文案按**本档上限**（主 9000 / 明细 40000 / 索引 200000）说明，不再统一 9000；
-  //   对"只超一点点"的主题明确劝退分片（真机 T-0475 只超 14 字符，为它新建主题收益为负）。
-  const t0limit = Number(t0.limit) || PROJECT_CHAR_HARD;
+  // [4.5.32 · 2026-11-24 · P5] 1 → 2：旧版硬编码"本轮只处理字符最大的 1 个，其余下轮"
+  //   ⇒ 实测 4 个主题长期挂着谁都不动（dream 每轮只动一个，新内容又不断进来）。改 2 个/轮，队列能收敛。
+  const MAX_ACT = 2;
+  const act = list.slice(0, MAX_ACT);
+  const rest = list.slice(MAX_ACT);
+  // 状态标注：dormant 明细不进注入面（族级分层里它们是"归档级"承载），催它们处理是**不可执行建议**（同 P0-2 笔记教训）
+  const stateTag = (x) => {
+    const st = String(x.state || "");
+    if (st === "dormant" && String(x.tier || "") === "detail") return "（dormant 明细：不进注入面，可延后处理）";
+    if (st === "dormant") return "（dormant：不进注入面）";
+    if (st === "archived") return "（archived）";
+    return "";
+  };
   let txt = "超限主题（按本档上限判定：主主题 " + PROJECT_CHAR_HARD + " / 明细 " + DETAIL_TOPIC_CHAR_LIMIT + " / 索引 " + INDEX_TOPIC_CHAR_LIMIT
-    + " 字符；本轮只处理字符最大的 1 个，其余下轮）:\n- " + t0.topicId + "「" + t0.name + "」" + t0.chars + " 字符（本档上限 " + t0limit + "，超 " + t0.overBy + "）\n";
-  if (list.length > 1) txt += "其余下轮: " + list.slice(1).map((x) => x.topicId + "(" + x.chars + "/" + (Number(x.limit) || PROJECT_CHAR_HARD) + ")").join("、") + "\n";
+    + " 字符；本轮最多处理 " + act.length + " 个，其余下轮）:\n";
+  for (const x of act) {
+    txt += "- " + x.topicId + "「" + x.name + "」" + x.chars + " 字符（本档上限 " + (Number(x.limit) || PROJECT_CHAR_HARD) + "，超 " + x.overBy + "）" + stateTag(x) + "\n";
+  }
+  if (rest.length) txt += "其余下轮: " + rest.map((x) => x.topicId + "(" + x.chars + "/" + (Number(x.limit) || PROJECT_CHAR_HARD) + ")").join("、") + "\n";
   // [P3 修信号][2026-11-04 用户选 2] 按「超限比例」分流策略——真机验证：只超 14 字符的索引主题 dream 已正确删 1 句；
   //   而 114126/40000（2.85×）这种"同一条论证链"硬切 65% 会切断语义（两边都读不全）⇒ 应优先**收敛合并**。
-  const _ratio = t0limit > 0 ? (t0.chars / t0limit) : 0;
-  if (t0.overBy > 0 && t0.overBy <= Math.max(120, Math.floor(t0limit * 0.01))) {
-    txt += "⚠ 该主题只超 " + t0.overBy + " 字符：**优先删/精简 1~2 句**即可达标，**不要**为它新建主题（切分收益为负）。\n";
-  } else if (_ratio > 2) {
-    txt += "⚠ 该主题已达本档上限的 " + _ratio.toFixed(1) + " 倍（多为同一条论证链/流水记录）：**优先收敛合并**——"
-      + "用 memory_dream_patch 的 action:\"edit\"（old_string→new_string）把冗长/重复的过程记录压成结论、删掉可推导的中间步骤；"
-      + "**不要**一次切走大半内容（会切断论证链，且切完两边都读不全）。只有确认其中存在**独立子主题**时，才对那部分用 memory_split_topic。\n";
-  } else {
-    txt += "建议动作：先用 memory_read " + t0.topicId + " 读全文 → 提炼/收敛写入该主题（memory_dream_patch 的 topic 寻址）；若内容确属多个子主题，用 memory_split_topic({ topic, name, sentence_texts }) 按语义分片（**不要**按字符数机械切，也不要手工复制句子）。\n";
+  // [4.5.32 P5] 分流建议对**每个待处理主题**各给一段（旧版只给 t0）。
+  for (const t0 of act) {
+    const t0limit = Number(t0.limit) || PROJECT_CHAR_HARD;
+    const _ratio = t0limit > 0 ? (t0.chars / t0limit) : 0;
+    const head = act.length > 1 ? "▶ " + t0.topicId + "：" : "";
+    if (t0.overBy > 0 && t0.overBy <= Math.max(120, Math.floor(t0limit * 0.01))) {
+      txt += head + "该主题只超 " + t0.overBy + " 字符：**优先删/精简 1~2 句**即可达标，**不要**为它新建主题（切分收益为负）。\n";
+    } else if (_ratio > 2) {
+      txt += head + "该主题已达本档上限的 " + _ratio.toFixed(1) + " 倍（多为同一条论证链/流水记录）：**优先收敛合并**——"
+        + "用 memory_dream_patch 的 action:\"edit\"（old_string→new_string）把冗长/重复的过程记录压成结论、删掉可推导的中间步骤；"
+        + "**不要**一次切走大半内容（会切断论证链，且切完两边都读不全）。只有确认其中存在**独立子主题**时，才对那部分用 memory_split_topic。\n";
+    } else {
+      txt += head + "建议动作：先用 memory_read " + t0.topicId + " 读全文 → 提炼/收敛写入该主题（memory_dream_patch 的 topic 寻址）；若内容确属多个子主题，用 memory_split_topic({ topic, name, sentence_texts }) 按语义分片（**不要**按字符数机械切，也不要手工复制句子）。\n";
+    }
   }
+  // [4.5.32 · P5] 只给"最大那个"算候选拆分点：聚类要读全文，对多个主题算会拖慢任务书构建。
+  try {
+    const t0 = act[0];
+    const sug = suggestSplitPoints(store, t0.topicId, 3);
+    if (sug.length) {
+      txt += "候选拆分点（" + t0.topicId + "，按**共享稀有词**聚类；只是提示、不是机械切分）："
+        + sug.map((x, i) => (i + 1) + ") 含「" + x.token + "」的 " + x.sentences + " 句/" + x.chars + " 字符").join("；")
+        + " —— 若这几组确属独立子主题，用 memory_split_topic 传对应 sentence_texts（原文逐字）。\n";
+    }
+  } catch (eSug) { /* 建议算不出来不影响任务书 */ }
   return txt;
 }
 // v2.8.4（A 配套）：**模块级**分节表（`## ` 切节 → 字符数）。为什么不用现成的 `charSectionBreakdown`：
@@ -6824,6 +7557,15 @@ function monitorToolCall(toolName, meta, args, sid) {
       if (d.recentQueries.length > 20) d.recentQueries = d.recentQueries.slice(-20);
     }
     // v1.12.15：跟随信号集——①memory_search/skill ②read/grep/glob 目标路径含 .dsh/memory（直读记忆文件是最常见跟随形态）
+    // [4.5.28 Part B] A 类 per-trigger 跟随：走自己的 per-sid pending（不依赖 hintOpen 全局单槽）；信号集含 memory_read/
+    //   session_search/memory_topics（db 模式的升级阶梯），**不含 skill**（技能加载不是"查记忆"，算进去会虚高跟进率）。
+    try {
+      if (HINT_FOLLOW_TOOLS.has(toolName)) hintTriggerRecordFollow(sid);
+      else if (toolName === "read" || toolName === "grep" || toolName === "glob") {
+        const _p2 = String((args && (args.file_path || args.path)) || "").toLowerCase().replace(/\\/g, "/");
+        if (_p2.includes(".dsh/memory")) hintTriggerRecordFollow(sid);
+      }
+    } catch (eTF) { /* 忽略 */ }
     const isQuerySignal = toolName === "memory_search" || toolName === "skill";
     let memReadSignal = false;
     if (!isQuerySignal && d.hintOpen && (toolName === "read" || toolName === "grep" || toolName === "glob")) {
@@ -7332,6 +8074,61 @@ function armBreakSuspect(toolName, args, result, isError, spSid) {
 //   顶格后最旧 id 静默丢失 ⇒ 重复归档或漏档。裁剪必要（防状态文件无限增长），但必须**同源 + 留痕**。
 const LEDGER_CAP = 5000;
 const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
+// ═══ v4.5.20：有界解码（治 100MB 会话整份解码致 host 3.28GB OOM）═══
+//   根因（crash-2026-11-12T13-02-57-808Z-host.log，exit 134 / GC 3282.7MB 只回收 4MB）：
+//   resolveInjectUsedOnce 只判「有无真实用户回合」，却 decodeSessionLog 整份解压
+//   （100MB → 297MB → concat → ~600MB 字符串 → split 10 万行，峰值 ≈1.5GB；叠加会话常驻 1.3~1.8GB = 3.28GB）。
+//   修法：① 大文件只读尾部/头部窗口、逐帧早退；② decodeSessionLog 加体积门（≤8MB 行为同旧版，>8MB 只解尾部窗口）。
+const MAX_FULL_DECODE_BYTES = 8 * 1024 * 1024;   // ≤8MB：整份解码（行为同旧版）
+const TAIL_DECODE_BYTES = 8 * 1024 * 1024;       // >8MB：尾部窗口
+const HEAD_DECODE_BYTES = 1 * 1024 * 1024;       // >8MB：再补头部窗口（用户回合常在开头）
+// 从文件读一个窗口（不整份读入）；返回 {buf, size, partial}
+function readWindow(filePath, windowBytes, fromEnd) {
+  const fd = fs.openSync(filePath, "r");
+  try {
+    const size = fs.fstatSync(fd).size;
+    const start = fromEnd ? Math.max(0, size - windowBytes) : 0;
+    const len = Math.min(windowBytes, size - start);
+    const buf = Buffer.alloc(len);
+    let read = 0;
+    while (read < len) {
+      const n = fs.readSync(fd, buf, read, len - read, start + read);
+      if (!n) break;
+      read += n;
+    }
+    return { buf: read === len ? buf : buf.subarray(0, read), size, partial: start > 0 };
+  } finally { try { fs.closeSync(fd); } catch (e) {} }
+}
+// 窗口解码：截断的首帧可能解不出（decodeFramesIn 已按精确帧边界解、跳过截断尾帧）
+function scanWindowForTurn(win) {
+  let buf = win.buf;
+  if (win.partial) {
+    const firstMagic = buf.indexOf(ZSTD_MAGIC);
+    if (firstMagic < 0) return false;
+    buf = buf.subarray(firstMagic);
+  }
+  const { chunks } = decodeFramesIn(buf, win.partial);
+  for (const b of chunks) {
+    const s = b.toString("utf8");
+    if (s.includes('"type":"turn/start"')) return true;
+    if ((s.includes('"type":"user/message"') || s.includes('"type": "user/message"'))
+      && (s.includes('"kind":"user"') || s.includes('"kind": "user"'))) return true;
+  }
+  return false;
+}
+// 有界判定：true=有真实用户回合 / false=确定没有 / null=读不到或大文件窗口内未见（调用方按「未知」保守处理）
+function sessionHasRealUserTurn(filePath) {
+  try {
+    const size = fs.statSync(filePath).size;
+    if (size <= MAX_FULL_DECODE_BYTES) {
+      const full = readWindow(filePath, size, false);
+      return scanWindowForTurn({ buf: full.buf, partial: false });
+    }
+    if (scanWindowForTurn(readWindow(filePath, TAIL_DECODE_BYTES, true))) return true;
+    if (scanWindowForTurn(readWindow(filePath, HEAD_DECODE_BYTES, false))) return true;
+    return null;   // 大文件两端都未见 ⇒ 未知（不可判 false，否则可能误判「未使用」→ 漏网归档）
+  } catch (e) { return null; }
+}
 // ═══ 批0（P0-2）单源解码器：帧扫描 + 逐帧解压**只此一份** ═══
 //   根因（2026-09-17 实测 7/7 复现）：把**整文件**交给 zlib.zstdDecompressSync 只会解出**第一帧**——
 //   5 KB 与 28.6 MB 文件**同样**只返回 224–379 B（首帧头），且**不抛错** ⇒ 任何"整文件解码"写法
@@ -7345,24 +8142,89 @@ function scanZstdFrames(buf) {
   return out;
 }
 // 逐帧解压：失败**只丢该帧**（返回 null）——绝不因单帧损坏丢掉整个文件
-function decompressFrameAt(buf, off) {
-  try { return zlib.zstdDecompressSync(buf.subarray(off)); } catch (e) { return null; }
+//   [4.5.20 加固] maxOutputLength：窗口扫描/伪 magic 命中的垃圾字节可能声明超大解压尺寸 ⇒
+//   不加闸会触发 ERR_MEMORY_ALLOCATION_FAILED / 数百 MB 字符串（实测 12MB 夹具即命中）。
+//   end：可选帧尾（窗口尾部截断帧必须给精确边界，否则 zstdDecompressSync 报 Z_BUF_ERROR 整帧丢弃）。
+const MAX_FRAME_DECODED_BYTES = 64 * 1024 * 1024;
+// [4.5.31] 超限帧可观测（本项的直接来源：session-search 5.2.0 踩过同族坑）。
+//   现状（2026-11-17 全库实测，1,673 个日志）：
+//     · ≤8MB 日志走**全文件解码**（1,577 个）⇒ 最大单帧 **27.63 MB**，>64MB 的帧 **0 个**；
+//     · >8MB 日志只解**尾部 8MB 窗口**（96 个，v4.5.20 有界解码）⇒ 窗口内 >64MB 的帧 **0 个**；
+//     · 全库确有 53 个 >64MB 的合法帧（最大 260.4MB），但**全部位于 >8MB 日志的头部**，本解码器不读它们。
+//   ⇒ **64MB 这个闸在所有真实代码路径上零丢失**，且对实测最大帧有 2.3 倍余量，**不应盲目提高**：
+//     提高它只是削掉 4.5.20 加这个闸的本意（挡住伪 magic/损坏字节声明的失控尺寸 ⇒ ERR_MEMORY_ALLOCATION_FAILED）。
+//   ⇒ 正确做法是"**让它可观测**"：原实现 `catch { return null }` 把"超限"和"损坏"都吞成 null，
+//     若将来真有合法帧超限，会**静默丢帧**且无从发现（这正是 CLI 5.2.0 那次事故的形态）。
+//     这里区分 `ERR_BUFFER_TOO_LARGE`（超限）与其它（损坏），累计计数并**首次出现时打一行明确告警**。
+const FRAME_DECODE_STATS = { ok: 0, oversize: 0, corrupt: 0, maxSeenBytes: 0, lastOversizeAt: 0, oversizeSamples: [] };
+let FRAME_OVERSIZE_WARNED = false;
+function frameDecodeStatReset() {
+  FRAME_DECODE_STATS.ok = 0; FRAME_DECODE_STATS.oversize = 0; FRAME_DECODE_STATS.corrupt = 0;
+  FRAME_DECODE_STATS.maxSeenBytes = 0; FRAME_DECODE_STATS.lastOversizeAt = 0; FRAME_DECODE_STATS.oversizeSamples = [];
+  FRAME_OVERSIZE_WARNED = false;
+}
+function decompressFrameAt(buf, off, end, maxBytes) {
+  const cap = (Number.isFinite(Number(maxBytes)) && Number(maxBytes) > 0) ? Number(maxBytes) : MAX_FRAME_DECODED_BYTES;
+  try {
+    const slice = end === undefined ? buf.subarray(off) : buf.subarray(off, end);
+    const out = zlib.zstdDecompressSync(slice, { maxOutputLength: cap });
+    FRAME_DECODE_STATS.ok++;
+    if (out.length > FRAME_DECODE_STATS.maxSeenBytes) FRAME_DECODE_STATS.maxSeenBytes = out.length;
+    return out;
+  } catch (e) {
+    const code = (e && e.code) ? String(e.code) : "";
+    if (code === "ERR_BUFFER_TOO_LARGE") {
+      FRAME_DECODE_STATS.oversize++;
+      FRAME_DECODE_STATS.lastOversizeAt = Date.now();
+      if (FRAME_DECODE_STATS.oversizeSamples.length < 5) FRAME_DECODE_STATS.oversizeSamples.push({ off: off, cap: cap, end: end == null ? null : end });
+      if (!FRAME_OVERSIZE_WARNED) {
+        FRAME_OVERSIZE_WARNED = true;
+        try {
+          cwarn("[dsh-memory] 帧解压超限（> " + (cap / 1048576).toFixed(0) + " MB）：该帧内容将被丢弃。"
+            + " 已按实测（2026-11-17：全库最大合法帧 27.63 MB / 53 个超大帧均在 >8MB 日志头部、本解码器不读）"
+            + " 判定为**异常而非常态**；若持续出现请核查日志格式或调大 MAX_FRAME_DECODED_BYTES。");
+        } catch (e2) {}
+      }
+    } else {
+      FRAME_DECODE_STATS.corrupt++;
+    }
+    return null;
+  }
+}
+// 有界窗口/整份共用的逐帧解码：按**精确帧边界**解压；partial 窗口的**尾帧可能被截断** ⇒ 跳过。
+function decodeFramesIn(buf, partial) {
+  const offs = scanZstdFrames(buf);
+  const chunks = [];
+  let okFrames = 0;
+  const oversize0 = FRAME_DECODE_STATS.oversize;
+  for (let i = 0; i < offs.length; i++) {
+    const isLast = i === offs.length - 1;
+    if (partial && isLast) break;                 // 截断尾帧：跳过（不完整，解必失败）
+    const b = decompressFrameAt(buf, offs[i], isLast ? buf.length : offs[i + 1]);
+    if (b) { chunks.push(b); okFrames++; }
+  }
+  // [4.5.31] 把"本次解码里有多少帧因超限被丢"报给调用方（原先完全不可见）
+  return { chunks, frames: offs.length, okFrames, oversizeFrames: FRAME_DECODE_STATS.oversize - oversize0 };
 }
 // 逐帧解码全文件（宽容模式）：返回 {text, frames, okFrames, err}
 //   批0（P1-1）：原实现 catch 在 while **外** ⇒ 任一帧抛错 = 整文件 null（该会话内容全丢）；
 //   且 `out = Buffer.concat([out, frame])` 在循环内 = O(n²) 拷贝（30 MB/千帧累计十余 GB）。
 //   现改为：坏帧跳过 + 数组收集（末尾一次 join）。
+// 逐帧解码（v4.5.20 有界）：≤8MB 整份（行为同旧版）；>8MB 只解尾部窗口，返回 partial:true。
+//   返回 {text, frames, okFrames, err, partial}
 function decodeSessionLog(filePath) {
-  let buf = null;
-  try { buf = fs.readFileSync(filePath); } catch (e) { return { text: "", frames: 0, okFrames: 0, err: "read" }; }
-  const offs = scanZstdFrames(buf);
-  const chunks = [];
-  let okFrames = 0;
-  for (const off of offs) {
-    const b = decompressFrameAt(buf, off);
-    if (b) { chunks.push(b); okFrames++; }
+  let win = null;
+  try { win = readWindow(filePath, MAX_FULL_DECODE_BYTES, true); }
+  catch (e) { return { text: "", frames: 0, okFrames: 0, err: "read", partial: false }; }
+  let buf = win.buf;
+  if (win.partial) {
+    const firstMagic = buf.indexOf(ZSTD_MAGIC);
+    if (firstMagic < 0) return { text: "", frames: 0, okFrames: 0, err: "", partial: true };
+    buf = buf.subarray(firstMagic);
   }
-  return { text: Buffer.concat(chunks).toString("utf8"), frames: offs.length, okFrames: okFrames, err: "" };
+  const { chunks, frames, okFrames, oversizeFrames } = decodeFramesIn(buf, win.partial);
+  // 仍 concat（窗口 ≤8MB，峰值可忽略），但大文件只得到尾部窗口文本
+  return { text: chunks.length ? Buffer.concat(chunks).toString("utf8") : "", frames: frames, okFrames: okFrames, oversizeFrames: oversizeFrames || 0, err: "", partial: win.partial };
 }
 function decompressSessionLog(filePath) {
   // 兼容既有调用口径（L3490 的 used 判定、L8379 的子代理 token 统计）：全失败仍返回 null
@@ -7375,6 +8237,12 @@ function decompressSessionLog(filePath) {
 // 批0：具名导出（门用；先例 L1533 `export { sizeStateOf, … }`、L1652 `export { scanUndeposited, … }`）
 //   —— 让 _test-raw-decode.mjs 能**直接行为断言**单源解码器，而不是只做源码正则。
 export { scanZstdFrames, decompressFrameAt, decodeSessionLog };
+// [4.5.31] 超限帧可观测（门 test/_test-frame-cap.mjs 直调线上同一份实现）
+export { FRAME_DECODE_STATS as __frameDecodeStats, frameDecodeStatReset as __frameDecodeStatReset,
+  decodeFramesIn as __decodeFramesIn, MAX_FRAME_DECODED_BYTES as __maxFrameDecodedBytes };
+// [4.5.28] 离线回放工具（tools/eval-a-class-replay.mjs）复用同一个准入谓词，避免"工具里复制一份、与线上漂移"
+export { isEnglishTriggerAdmissible as __isEnglishTriggerAdmissible };
+export { sessionHasRealUserTurn, readWindow };   // [4.5.20] 有界解码（门用）
 // v2.8.4（P19）：模块级纯函数具名导出（让门/探针直接调用真实现，不把逻辑复制进测试）。
 //   2026-11-04（漏网归档链整体删除）：归档专用导出随函数一起删除；此处只留**仍被其它链使用**的。
 export {
@@ -7779,20 +8647,11 @@ function resolveInjectUsedOnce(sessionId) {
         if (!zs.length) return true;   // 找不到日志 → 视为已用（保守方向安全）
         let anyReadable = false;
         for (const zp of zs) {
-          const txt = decompressSessionLog(zp);
-          if (txt === null) continue;                      // 该文件读不到 ⇒ 看下一个（而不是立刻保守 true）
+          // v4.5.20：有界解码（大文件只读尾部/头部窗口，不再整份解压 ⇒ 治 100MB 会话 1.5GB 峰值）
+          const verdict = sessionHasRealUserTurn(zp);
+          if (verdict === null) continue;                  // 读不到 / 大文件窗口内未见 ⇒ 看下一个（未知，不判 false）
           anyReadable = true;
-          // 真实用户回合判定：日志含 turn/start，或含 user/message 且 source.kind=user（排除插件/系统 source）
-          if (txt.includes('"type":"turn/start"')) return true;
-          // [2026-09-23 V4] 旧正则尾部 "user"/ 在 V3 时代即从未命中（实为死代码，全靠 turn/start）；
-          //   且 user/message 的 content 可长达数万字符排在 source 前，400 窗口必漏。日志一行一事件 ⇒ 同行判真。
-          {
-            const tls = txt.split("\n");
-            for (const ln of tls) {
-              if ((ln.includes('"type":"user/message"') || ln.includes('"type": "user/message"'))
-                && (ln.includes('"kind":"user"') || ln.includes('"kind": "user"'))) return true;
-            }
-          }
+          if (verdict) return true;
         }
         return anyReadable ? false : true;   // 全部读不到 → 仍走保守方向（视为已用）
       }
@@ -7826,6 +8685,10 @@ const DEFAULT_CFG = { staleSessionDays: 5, staleAction: "remind", integrateEnabl
   // [4.5.15][L-6] R2「累积学习（learnings）」段开关：默认 true。
   //   关 ⇒ R2 重灌文本逐字回到 4.5.14 基线（sha16 门；四段 body 硬上限合计 5800 < 6100 ⇒ 预算放宽不产生字节差）。
   rebuildLearnings: true,
+  // [4.5.17][CRA G3] R2 重灌 head 的 Verify-before-act 提醒开关：默认 true；关 ⇒ head 逐字回 4.5.14 基线。
+  //   与 rebuildLearnings **解耦**（CRA 审计：挂 learnings 会让「关 learnings」的用户静默丢 verify 提示）。
+  //   落点四处：DEFAULT_CFG / SETTINGS_SCHEMA / normalizeCfg 布尔归一 / /dsh-memory/config 的 WRITABLE（热更新）。
+  verifyBeforeAct: true,
   // [P4-A] 插件子代理（检查点 writer / 归档 / dream）的 Agent Preset 名。
   //   DSH 0.2.x 的 spawn 路径已**丢弃 request.toolFilter**（dsh-subagent startLocal 的
   //   snapshotSubagentDescriptor 只收 mode/provider/label/agentProvider/agentModel/agentReasoningEffort；
@@ -7896,6 +8759,8 @@ const SETTINGS_SCHEMA = z.object({
   recallPerTurn: z.boolean().default(DEFAULT_CFG.recallPerTurn).volatile(),
   // [4.5.15] R2 累积学习段开关（默认 true）：关 ⇒ 重灌文本逐字回到 4.5.14
   rebuildLearnings: z.boolean().default(DEFAULT_CFG.rebuildLearnings).volatile(),
+  // [4.5.17][CRA G3] R2 Verify-before-act 开关（默认 true）：与 rebuildLearnings 解耦
+  verifyBeforeAct: z.boolean().default(DEFAULT_CFG.verifyBeforeAct).volatile(),
   // v1.12.0：使用监控开关（默认开）——记录提醒/查询/错误事件到 .monitor.json，设置界面显示汇总
   monitorEnabled: z.boolean().default(true).volatile(),
   // v2.0.2：LLM循环试错提醒（D类）——打转探针双条件命中时注入提醒；关闭则回退纯影子记录
@@ -7982,6 +8847,7 @@ function normalizeCfg(raw) {
   // [4.5.15] 两个新开关布尔归一（非法值一律回落默认 true；关 ⇒ recall 零注入 / R2 逐字回基线）
   if (typeof cfg.recallPerTurn !== "boolean") cfg.recallPerTurn = DEFAULT_CFG.recallPerTurn;
   if (typeof cfg.rebuildLearnings !== "boolean") cfg.rebuildLearnings = DEFAULT_CFG.rebuildLearnings;
+  if (typeof cfg.verifyBeforeAct !== "boolean") cfg.verifyBeforeAct = DEFAULT_CFG.verifyBeforeAct;
   if (typeof cfg.spiralRemind !== "boolean") cfg.spiralRemind = DEFAULT_CFG.spiralRemind;
   if (typeof cfg.spiralBreak !== "boolean") cfg.spiralBreak = DEFAULT_CFG.spiralBreak;
   if (!(cfg.brkLevel >= 1 && cfg.brkLevel <= 3)) cfg.brkLevel = DEFAULT_CFG.brkLevel;
@@ -8503,6 +9369,10 @@ const TOPIC_NOTIFIED_MAX = 200;
 const TOPICDB_REMINDER_MAX_LINES = 1;   // 硬约束：每会话恰好 1 行
 const TOPICDB_REGISTRY_MAX_CHARS = 400; // 注册表切片硬上限（ID+摘要+triggers）
 const TOPICDB_SEARCH_BUDGET = 3600;     // memory_search 主题块单次返回字符预算
+// [4.5.17 检索积极性][CRA G1] brief 默认档预算：1400（8 个主题头 + 每主题 1 行硬截 160 字能放下；
+//   旧 900 实测 8 主题×300 字命中行时只可见 ~4.5 个主题且不列被截 ID ⇒ 可发现性下降，CRA 要求修）。
+//   超预算时尾部主题降级为「仅 topic:id「名」」清单（topicDbRenderSearch），可发现性不降。
+const TOPICDB_SEARCH_BUDGET_BRIEF = 1400;
 
 function topicSessionKey(agent, kind) {
   let sid = "";
@@ -8704,32 +9574,89 @@ function topicDbSearchTopics(store, q, { maxTopics = 6 } = {}) {
     if (store && typeof store.searchSentencesByTokens === "function") bulkRows = store.searchSentencesByTokens(tokens);
     if (store && typeof store.mergeViewTopicIds === "function") mergeIds = store.mergeViewTopicIds();
   } catch (eBulk) { bulkRows = null; mergeIds = null; }
-  const scored = [];
+  // ═══ [4.5.32 · 2026-11-24 · BM25 打分] ═══════════════════════════════════════════
+  // 动因（用户问题清单 P3 实测，2026-11-24）：旧公式 = head（名字+别名+triggers）每命中一个
+  //   token 加 3、正文**每命中一行**加"该行命中的 token 数"，全是**平权计数**。后果实测：
+  //   query「kbguid 新平台 接口 匿名检索」全库 129 个主题命中，T-0282（正文里有 kbguid/新平台/
+  //   接口）只得 7 分排第 14，被 top-8 截断 ⇒ 「内容写进去了，但搜不到 = 等于没记」。
+  //   根因是**没有 IDF**：泛词「接口」（200+ 主题都有）与稀有词「kbguid」同权重，大主题靠行数碾压小主题。
+  // 依据（MiMo-Code 对照，packages/opencode/src/memory/service.ts）：MiMo **完全不维护关键词表**，
+  //   用 SQLite FTS5 的 bm25() 排序 —— IDF + tf 饱和 + 文档长度归一，稀有词天然主导；再叠加
+  //   "相对分数地板 0.15×top" 去噪、limit 10。我们这里是 JS 侧自研打分，没有 FTS5，故按同一精神实现：
+  //   · idf(tk) = ln(1 + (N-df+0.5)/(df+0.5))    df = 含该 token 的**主题数**（文档级）
+  //   · 正文得分 = Σ_idf(tk) × tf(k1+1)/(tf + k1×(1-b+b×dl/avgdl))   tf = 含该 token 的行数
+  //   · head 得分 = HEAD_WEIGHT × Σ_idf(tk)     （名字/别名/triggers 当作"标题字段"）
+  //   · 刻意**不引入**"自动关键词表"作为主修：MiMo 的经验是关键词表必然漂移，排序本身要能扛。
+  // [4.5.32 档 1 · 2026-11-24 用户选定] head 拆成**两个字段**分别加权（关键：不能把名字和 triggers 一起降权）：
+  //   · 名字 + 别名 = 主题**身份** ⇒ 保持 3×idf（query 正好是主题名时必须排第一：实测「长沙 知识库 录入」
+  //     在合并 head 权重降到 1 后 T-0282 直接掉出 top3 —— 那是对"名字命中"的误伤，不是对 triggers 的降权）；
+  //   · triggers = **可选标签** ⇒ 1×idf（退为辅助/决胜信号）。
+  //   依据（真实库实测）：731 主题 1949 个不同 trigger，**1600 个（82%）只挂 1 个主题**、单主题中位数 2 个
+  //   ⇒ triggers 早已不是"共享词表"，而是每主题两个私有标签；挂载最多的 5 个（工作区 key ×55/×43/×27/×27/×14）
+  //   还被泛化机制判成 ignored。19 条真实 query 的 A/B 显示"清空 triggers"会让 12/19 结果变化（双向），
+  //   故不直接删，改为：名字/别名主导 + triggers 辅助。
+  const BM25_K1 = 1.2, BM25_B = 0.75, HEAD_WEIGHT_NAME = 3, HEAD_WEIGHT_TRIGGER = 1;
+  const NOTE_TOPIC_SEARCH_PENALTY = 0.6;   // [4.5.33] 会话笔记主题检索降权（只降排序不降召回；1 = 关闭）
+  const SEARCH_SCORE_FLOOR = 0.15;     // 相对地板（对齐 MiMo memory_search_score_floor 默认值）
+  const live = [];
+  const dfMap = new Map();             // token -> 含它的主题数
   for (const t of all) {
     if (t.state === "archived") continue;   // 归档仅原文检索可见（决策 13）
-    const trig = topicDbTriggers(t);
-    const head = [t.name, ...(t.aliases || []), ...trig].join(" ").toLowerCase();
-    let score = 0;
-    for (const tk of tokens) {
-      if (head.includes(tk)) score += 3;
-    }
+    // 名字/别名 = 身份字段；triggers = 可选标签字段（分别加权，见上方常量注释）
+    const nameHead = [t.name, ...(t.aliases || [])].join(" ").toLowerCase();
+    const trigHead = topicDbTriggers(t).join(" ").toLowerCase();
+    const nameHits = tokens.filter((tk) => nameHead.includes(tk));
+    const trigHits = tokens.filter((tk) => !nameHead.includes(tk) && trigHead.includes(tk));
+    const headHits = nameHits.concat(trigHits);   // 仅用于 df 统计与"有 head 命中"判定
     let rows;
     if (t.sentences > 0) {
       if (mergeIds && mergeIds.has(t.id)) rows = store.readTopic(t.id).sentences;   // 合并视图：refs 聚合
       else if (bulkRows) rows = bulkRows.get(t.id) || [];                            // 快路径：已命中的行（ord 序）
       else rows = store.readTopic(t.id).sentences;                                   // 回落：原路径
     } else rows = [];
-    const hits = [];
+    const rowHits = [];      // [{text, src, hit:[token]}]
+    const seen = new Set(headHits);
     for (const r of rows) {
       const low = String(r.text).toLowerCase();
-      let n = 0;
-      for (const tk of tokens) if (low.includes(tk)) n += 1;
-      if (n > 0) { score += n; if (hits.length < 3) hits.push({ text: r.text, src: r.src || "" }); }
+      const hit = tokens.filter((tk) => low.includes(tk));
+      if (!hit.length) continue;
+      rowHits.push({ text: r.text, src: r.src || "", hit });
+      for (const tk of hit) seen.add(tk);
     }
-    if (score > 0) scored.push({ topic: t, score, hits });
+    for (const tk of seen) dfMap.set(tk, (dfMap.get(tk) || 0) + 1);
+    live.push({ t, nameHits, trigHits, rowHits, dl: Math.max(1, Number(t.chars) || 0) });
+  }
+  const N = live.length || 1;
+  const avgdl = live.length ? (live.reduce((a, x) => a + x.dl, 0) / live.length) : 1;
+  const idfOf = (tk) => {
+    const df = dfMap.get(tk) || 0;
+    if (!df) return 0;                                    // 该 token 谁都没有（如中文复合词没被切开的）⇒ 不贡献
+    return Math.log(1 + (N - df + 0.5) / (df + 0.5));
+  };
+  const scored = [];
+  for (const item of live) {
+    const norm = BM25_K1 * (1 - BM25_B + BM25_B * (item.dl / (avgdl || 1)));
+    const tfMap = new Map();                              // token -> 含它的行数
+    for (const x of item.rowHits) for (const tk of x.hit) tfMap.set(tk, (tfMap.get(tk) || 0) + 1);
+    let score = 0;
+    for (const [tk, tf] of tfMap) score += idfOf(tk) * ((tf * (BM25_K1 + 1)) / (tf + norm));
+    for (const tk of item.nameHits) score += HEAD_WEIGHT_NAME * idfOf(tk);
+    for (const tk of item.trigHits) score += HEAD_WEIGHT_TRIGGER * idfOf(tk);
+    // [4.5.33 · 2026-11-25] 会话笔记主题固定降权。动因（重启后真机 A/B，同一 20 条真实 query）：
+    //   top-1 是「笔记·…」主题的数量 **旧公式 1 → BM25 8**（top3 含笔记 4 → 14），而笔记只占主题库 16%（114/712）。
+    //   结构性原因：笔记平均 402 字/1.7 句，其余主题平均 7864 字/52.7 句 ⇒ BM25 的长度归一 + IDF
+    //   天然偏向"短文档 + 满篇稀有词"。笔记是**未提炼的会话流水**（且随会话数持续增长），
+    //   按设计该被 dream 提炼进长期主题后收敛；不压它就会把沉淀好的结论挤下去。
+    //   ×0.6 只影响**排序**不影响**召回**（笔记仍可被搜到，只是不再轻易占第一）。
+    //   想彻底关掉：把 NOTE_TOPIC_SEARCH_PENALTY 改成 1。
+    if (score > 0 && isNoteTopicName(item.t.name)) score *= NOTE_TOPIC_SEARCH_PENALTY;
+    if (score > 0) scored.push({ topic: item.t, score: Math.round(score * 100) / 100, hits: item.rowHits.slice(0, 3).map((x) => ({ text: x.text, src: x.src })) });
   }
   scored.sort((a, b) => b.score - a.score || (b.topic.updatedAt || 0) - (a.topic.updatedAt || 0));
-  const hits = scored.slice(0, maxTopics);
+  // 相对地板（MiMo 同款）：只留 ≥ top×0.15 的；#1 恒保留（BM25 幅度随语料规模变，绝对阈值不可靠）
+  const topScore = scored.length ? scored[0].score : 0;
+  const cutoff = topScore > 0 ? topScore * SEARCH_SCORE_FLOOR : 0;
+  const hits = scored.filter((x, i) => i === 0 || x.score >= cutoff).slice(0, maxTopics);
   let conflicts = [];
   try {
     const conf = store.queryTriggerConflicts();
@@ -8740,29 +9667,64 @@ function topicDbSearchTopics(store, q, { maxTopics = 6 } = {}) {
   return { hits, conflicts };
 }
 /** memory_search 主题块渲染（受字符预算；同主题多条命中合并成一块） */
-function topicDbRenderSearch(store, q, { budget = TOPICDB_SEARCH_BUDGET } = {}) {
-  const { hits, conflicts } = topicDbSearchTopics(store, q, { maxTopics: 8 });
+function topicDbRenderSearch(store, q, { budget = TOPICDB_SEARCH_BUDGET, brief = false } = {}) {
+  // [4.5.32 2026-11-24] 8 → 10：对齐 MiMo memory_search 的 limit 默认 10。
+  //   配合上面的相对地板（≥top×0.15）使用——地板负责去噪，放宽 N 才不会把结果灌成噪音；
+  //   旧版"硬截 8 + 无地板"正是 P3「129 个命中里正确答案排第 14」的直接成因。
+  const { hits, conflicts } = topicDbSearchTopics(store, q, { maxTopics: 10 });
   if (!hits.length && !conflicts.length) return null;   // 0 命中 ⇒ 调用方回落原 md 结果（不改变原行为）
-  const blocks = [];
-  if (conflicts.length) {
-    blocks.push("【冲突·未自动择一】" + conflicts.map((c) => "trigger「" + c.trigger + "」同时归属 " + c.topics.map((x) => x.id + "「" + x.name + "」").join(" / ")).join("；"));
-  }
-  for (const { topic: t, score, hits: hs } of hits) {
+  const headLine = "检索命中 " + hits.length + " 个主题（主题账本；按相关度排序，同主题多块已合并）：\n\n";
+  const conflictBlock = conflicts.length
+    ? ("【冲突·未自动择一】" + conflicts.map((c) => "trigger「" + c.trigger + "」同时归属 " + c.topics.map((x) => x.id + "「" + x.name + "」").join(" / ")).join("；"))
+    : "";
+  // [task-16] 主题块里的 triggers 只列 effectiveTriggers（不参与加权的泛化词单列标注），
+  //   与 memory_topics 行尾标注同源：泛化词"保留可见、不参与判定"。
+  const topicHeadOf = (t, score) => {
     const trig = topicDbTriggers(t);
-    // [task-16] 主题块里的 triggers 只列 effectiveTriggers（不参与加权的泛化词单列标注），
-    //   与 memory_topics 行尾标注同源：泛化词"保留可见、不参与判定"。
-    const head = "【主题】topic:" + t.id + " @ " + (TOPIC_STATE_LABEL[t.state] || t.state) + "「" + t.name + "」"
+    return "【主题】topic:" + t.id + " @ " + (TOPIC_STATE_LABEL[t.state] || t.state) + "「" + t.name + "」"
       + (trig.length ? " triggers:" + trig.slice(0, 6).join("/") : "")
       + topicDbGenericTag(t)
       + "（" + t.sentences + " 句 / " + t.chars + " 字" + (t.aliases && t.aliases.length ? " / 别名 " + t.aliases.length : "") + "，相关度 " + score + "）";
-    // [溯源纪律 2026-11-04 对齐 MiMo-Code] 命中行带 `⟪src⟫` 来源（原文件/知识档相对路径）——
-    //   MiMo 的纪律是「记忆=工作索引，原始轨迹=真源，怀疑冲突时拿 session_id 回查」；我们句子表本就有 src 列，
-    //   但检索结果一直不显示 ⇒ 模型看到一句话无法判断出处、更无从回查。现在直接给出来源，可 grep/read 原文核对。
-    const body = hs.length ? hs.map((x) => "  - " + x.text + (x.src ? " ⟪" + String(x.src).slice(0, 40) + "⟫" : "")).join("\n") : "  - （主题名/triggers 命中，无正文行摘录）";
-    blocks.push(head + "\n" + body);
+  };
+  // [溯源纪律 2026-11-04 对齐 MiMo-Code] 命中行带 `⟪src⟫` 来源（原文件/知识档相对路径）——
+  //   MiMo 的纪律是「记忆=工作索引，原始轨迹=真源，怀疑冲突时拿 session_id 回查」；我们句子表本就有 src 列，
+  //   但检索结果一直不显示 ⇒ 模型看到一句话无法判断出处、更无从回查。现在直接给出来源，可 grep/read 原文核对。
+  const hitLineOf = (x, lineCap) => {
+    const txt = String(x.text == null ? "" : x.text);
+    const shown = (lineCap > 0 && txt.length > lineCap) ? (txt.slice(0, lineCap) + "…") : txt;
+    return "  - " + shown + (x.src ? " ⟪" + String(x.src).slice(0, 40) + "⟫" : "");
+  };
+  if (!brief) {
+    // detail 路径 = 4.5.16 原行为：每主题全部命中行（检索层每主题 ≤3 条）+ budget 硬截断。
+    const blocks = [];
+    if (conflictBlock) blocks.push(conflictBlock);
+    for (const { topic: t, score, hits: hs } of hits) {
+      const body = hs.length ? hs.map((x) => hitLineOf(x, 0)).join("\n") : "  - （主题名/triggers 命中，无正文行摘录）";
+      blocks.push(topicHeadOf(t, score) + "\n" + body);
+    }
+    let out = headLine + blocks.join("\n\n");
+    if (out.length > budget) out = out.slice(0, budget) + "\n\n[注：主题块超预算已截断，用 memory_read 读具体主题]";
+    return out;
   }
-  let out = "检索命中 " + hits.length + " 个主题（主题账本；按相关度排序，同主题多块已合并）：\n\n" + blocks.join("\n\n");
-  if (out.length > budget) out = out.slice(0, budget) + "\n\n[注：主题块超预算已截断，用 memory_read 读具体主题]";
+  // [4.5.17][CRA G1] brief：每行硬截 160 字 + 每主题首条命中行；放不下的尾部主题降级为「仅 topic:id「名」」清单
+  //   （旧实现 900 预算直接 slice ⇒ 主题块被切半、被截主题不列 ID ⇒ 可发现性下降，CRA 判定必须修）。
+  const BRIEF_LINE_CAP = 160;
+  const briefTip = "（brief：每主题首条命中行（≤160 字）；更多行传 detail:true，全文用 memory_read）";
+  let out = headLine + (conflictBlock ? conflictBlock + "\n\n" : "");
+  let used = out.length + briefTip.length + 2;
+  const fullBlocks = [];
+  const restTopics = [];
+  for (const { topic: t, score, hits: hs } of hits) {
+    const body = hs.length ? hitLineOf(hs[0], BRIEF_LINE_CAP) : "  - （主题名/triggers 命中，无正文行摘录）";
+    const block = topicHeadOf(t, score) + "\n" + body;
+    if (used + block.length + 2 <= budget) { fullBlocks.push(block); used += block.length + 2; }
+    else restTopics.push("- topic:" + t.id + "「" + String(t.name).slice(0, 18) + "」相关度 " + score);
+  }
+  out += fullBlocks.join("\n\n");
+  if (restTopics.length) out += (fullBlocks.length ? "\n\n" : "") + "其余 " + restTopics.length + " 个命中主题（被预算截断未展开；用 memory_read 直读）：\n" + restTopics.join("\n");
+  out += "\n\n" + briefTip;
+  const hardCap = budget + 600;   // 清单/提示预留；仍超则硬截（保底，绝不无限长）
+  if (out.length > hardCap) out = out.slice(0, hardCap) + "\n[注：输出超预算已硬截断]";
   return out;
 }
 /** 注册表切片（ID+一行摘要+triggers，硬上限字符）：注入层"主题注册表"最小形态 */
@@ -8882,6 +9844,162 @@ const TOPICDB_EXPORT_PATHS = {
   manifestRel: "_export/.manifest.json",
   maxEntries: 50,
 };
+// [4.5.30·空间优化 2026-11-17] 导出保留策略（审计 A 推荐方案 B：**同日只留最新 1 份、保留 60 天目录、只删文件不删目录**）
+//   为什么是 B 而不是"留最近 N 天整目录删"：后者会把 16/18 天的历史快照整个抹掉——"派生数据可重出"只对**当前**状态成立，
+//   **历史快照不可重建**（库只保留最新态）。B 每天保 1 份 ⇒ 历史一天不缺，同时砍掉 82% 冗余（同日 6 份重复）。
+//   为什么只删文件不删目录：① 不触发 `rmSync(recursive)` 的符号链接/EBUSY/半删风险；② 避开本仓「留空目录 + 刷 mtime
+//   ⇒ 面板把 0 字节文件当最新」的事故族（CHANGELOG L1147-1149）；③ 空目录不占空间。
+//   为什么 keepDays 只作**目录数上限**（60）：防多年累积；不做"删整个旧日"以免历史断档。
+const TOPICDB_EXPORT_KEEP = {
+  keepDays: 60,        // 保留多少天的目录（超出后只清该日文件、目录留存）
+  keepPerDay: 1,       // 每个日目录只保留最新几份导出快照
+};
+// [4.5.30·审计 A Q3] 保护窗口：10 分钟内写出的导出永不删（防系统时钟/时区回拨把"当次导出"判成最旧）
+const TOPICDB_EXPORT_PRUNE_PROTECT_MS = 10 * 60 * 1000;
+/** 语义日期校验：形状 + 能被 Date 解析 + 回写后逐字相等（挡住 2026-13-45 / 2026-02-30 这类"格式对但日历上不存在"的值） */
+function topicDbIsRealDate(s) {
+  const t = String(s);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(t)) return false;
+  const d = new Date(t + "T00:00:00Z");
+  return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === t;
+}
+/**
+ * [4.5.30] 导出保留清理（幂等、只删 `_export/<日期>/memory-export-*.md`）。
+ * 只做三件事：① 超出 keepDays 的日目录里清掉导出 md；② 每个日目录只留最新 keepPerDay 份；③ 返回统计。
+ * **永不**删除目录、`.manifest.json`、`_export/` 之外的任何路径、以及任何不匹配 `^memory-export-\d{6}-\d{3}\.md$` 的文件。
+ * 任何异常都被吞掉并记录，绝不让清理失败影响一次成功导出。
+ * @param {{keepDays?:number, keepPerDay?:number, dryRun?:boolean}} [opts]
+ */
+function topicDbExportPrune(opts) {
+  const o = opts || {};
+  const res = { ok: true, dryRun: o.dryRun === true, keptFiles: 0, removed: [], bytesFreed: 0, days: 0, errors: [] };
+  const numOr = (v, dflt) => {
+    const n = Math.trunc(Number(v));
+    return Number.isFinite(n) && n >= 1 ? n : dflt;   // ★ 挡住 NaN/0/负数（`Math.max(1, NaN)` 仍是 NaN ⇒ slice 全删）
+  };
+  const keepDays = numOr(o.keepDays == null ? TOPICDB_EXPORT_KEEP.keepDays : o.keepDays, TOPICDB_EXPORT_KEEP.keepDays);
+  const keepPerDay = numOr(o.keepPerDay == null ? TOPICDB_EXPORT_KEEP.keepPerDay : o.keepPerDay, TOPICDB_EXPORT_KEEP.keepPerDay);
+  // 保护窗口可按调用方覆盖（门禁/一次性清理传 0 以关掉；`numOr` 不允许 0 ⇒ 这里单独用 Number 校验）
+  const protectMs = (o.protectMs == null) ? TOPICDB_EXPORT_PRUNE_PROTECT_MS
+    : (Number.isFinite(Number(o.protectMs)) && Number(o.protectMs) >= 0 ? Number(o.protectMs) : TOPICDB_EXPORT_PRUNE_PROTECT_MS);
+  let root;
+  try {
+    root = path.resolve(topicDbExportRoot());
+    if (!fs.existsSync(root) || !fs.statSync(root).isDirectory()) { res.ok = true; res.skipped = "no-export-root"; return res; }
+    // 父目录断言：必须正好是 <MEMORY_ROOT>/_export（realpath 归一后再比，挡符号链接/junction 逃逸）
+    let realRoot = root;
+    try { realRoot = fs.realpathSync(root); } catch (e) {}
+    const realMemory = fs.realpathSync(path.resolve(portable(MEMORY_ROOT)));
+    if (path.dirname(realRoot) !== realMemory) { res.ok = false; res.skipped = "root-not-under-memory"; return res; }
+    root = realRoot;
+  } catch (e) { res.ok = false; res.skipped = "root-unresolvable"; res.errors.push(String((e && e.message) || e)); return res; }
+  const EXPORT_FILE_RE = /^memory-export-\d{6}-\d{3}\.md$/;
+  let dayDirs = [];
+  try {
+    dayDirs = fs.readdirSync(root).filter((n) => {
+      if (!topicDbIsRealDate(n)) return false;         // ★ 语义校验：畸形名（2026-13-45）不参与排序，也不会被当"最新"
+      try {
+        const p = path.join(root, n);
+        const st = fs.lstatSync(p);
+        return st.isDirectory() && !st.isSymbolicLink();   // 只处理真目录，不跟随符号链接
+      } catch (e) { return false; }
+    }).sort();
+  } catch (e) { res.ok = false; res.errors.push(String((e && e.message) || e)); return res; }
+  res.days = dayDirs.length;
+  const cutoff = dayDirs.length > keepDays ? dayDirs[dayDirs.length - keepDays] : null;   // 早于它的日目录 ⇒ 只清文件
+  for (const day of dayDirs) {
+    const dir = path.join(root, day);
+    let files = [];
+    try {
+      files = fs.readdirSync(dir).filter((n) => {
+        if (!EXPORT_FILE_RE.test(n)) return false;      // 绝不碰 .manifest.json 或任何非导出文件
+        try { return fs.lstatSync(path.join(dir, n)).isFile(); } catch (e) { return false; }
+      }).sort();                                        // 文件名含 HHMMSS+毫秒 ⇒ 字典序即时间序
+    } catch (e) { res.errors.push(day + ": " + String((e && e.message) || e)); continue; }
+    const keepN = (cutoff && day < cutoff) ? 0 : keepPerDay;   // 超龄日 ⇒ 全清（但仍不删目录）
+    const drop = keepN === 0 ? files : (files.length > keepN ? files.slice(0, files.length - keepN) : []);
+    res.keptFiles += files.length - drop.length;
+    for (const n of drop) {
+      const full = path.join(dir, n);
+      let st2 = null;
+      try { st2 = fs.lstatSync(full); } catch (e) { res.errors.push(day + "/" + n + ": " + String((e && e.message) || e)); continue; }
+      // 护栏（审计 A · Q3）：**10 分钟内写出的导出永不删**。防"本地时间/时区回拨"或系统时钟跳变
+      //   让当次导出被判成最旧那一份（方案首版只靠文件名排序，回拨时会误删刚写的文件）。
+      if (Date.now() - Number(st2.mtimeMs || 0) < protectMs) { res.protected = (Number(res.protected) || 0) + 1; continue; }
+      if (res.dryRun) { res.removed.push(day + "/" + n); res.bytesFreed += st2.size; continue; }
+      try { fs.unlinkSync(full); res.removed.push(day + "/" + n); res.bytesFreed += st2.size; }
+      catch (e) { res.errors.push(day + "/" + n + ": " + String((e && e.message) || e)); }
+    }
+  }
+  // 判定"是否真的失败"：有错误但一个都没删成 ⇒ ok=false；删了部分 ⇒ ok 仍为 true（部分成功，详情在 errors）
+  if (res.errors.length && res.removed.length === 0) res.ok = false;
+  // ④ [4.5.30·审计 A P1] 删完必须把两份 manifest 的悬空条目清掉。
+  //   为什么放在 prune 内部而不是调用方：`tools/export-prune.mjs --apply` **不经过** `topicDbAutoExport`，
+  //   原先只删文件不修 manifest ⇒ 实测留下 78 条日条目 + 36 条全局悬空（指向已删文件）。
+  //   ★ 条件用 `!dryRun`（而不是 `removed.length`）：历史遗留的悬空条目在"本轮没东西可删"时也必须被修掉，
+  //     否则永远没有机会自愈。成本 = 每个日目录读一次 manifest + ≤50 次 existsSync（毫秒级）。
+  if (!res.dryRun) {
+    try {
+      const fix = topicDbExportPruneManifests();
+      res.manifestRewrite = fix;
+      res.errors.push.apply(res.errors, fix.errors || []);
+      if ((fix.errors || []).length) res.ok = false;   // manifest 修不动 ⇒ 数据不一致，明确报失败
+    } catch (e) { res.ok = false; res.errors.push("manifest-rewrite: " + String((e && e.message) || e)); }
+  }
+  return res;
+}
+/** 保留清理后的 manifest 修复：把两份 manifest 里指向「已删文件」的条目丢掉，并修 `lastExport`。 */
+function topicDbExportPruneManifests() {
+  const out = { daysFixed: 0, globalFixed: false, errors: [] };
+  const root = path.resolve(topicDbExportRoot());
+  let dayDirs = [];
+  try { dayDirs = fs.readdirSync(root).filter((n) => topicDbIsRealDate(n)); } catch (e) { out.errors.push("readdir: " + String((e && e.message) || e)); return out; }
+  for (const day of dayDirs) {
+    const p = path.join(root, day, ".manifest.json");
+    try {
+      if (!fs.existsSync(p)) continue;
+      const j = JSON.parse(fs.readFileSync(p, "utf8"));
+      const before = (Array.isArray(j.exports) ? j.exports : []).length;
+      const after = topicDbExportsAlive(j.exports);
+      if (after.length === before) continue;
+      j.exports = after; j.updatedAt = Date.now(); j.prunedAt = j.updatedAt;
+      topicDbExportWriteJson(p, j);
+      out.daysFixed++;
+    } catch (e) { out.errors.push(day + ": " + String((e && e.message) || e)); }
+  }
+  try {
+    const gp = portable(MEMORY_ROOT) + "/" + TOPICDB_EXPORT_PATHS.manifestRel;
+    if (fs.existsSync(gp)) {
+      const g = JSON.parse(fs.readFileSync(gp, "utf8"));
+      const before = (Array.isArray(g.exports) ? g.exports : []).length;
+      const after = topicDbExportsAlive(g.exports);
+      const lastAlive = (g.lastExport && g.lastExport.file) ? (topicDbExportsAlive([g.lastExport])[0] || null) : null;
+      if (after.length !== before || (g.lastExport && !lastAlive)) {
+        g.exports = after;
+        g.lastExport = lastAlive || (after.length ? after[after.length - 1] : null);
+        g.updatedAt = Date.now(); g.prunedAt = g.updatedAt;
+        topicDbExportWriteJson(gp, g);
+        // 内存缓存必须失效，否则下次导出会把磁盘上已裁剪的列表读成旧值
+        TOPICDB_EXPORT.manifest = null; TOPICDB_EXPORT.manifestLoaded = false;
+        out.globalFixed = true;
+      }
+    }
+  } catch (e) { out.errors.push("global: " + String((e && e.message) || e)); }
+  return out;
+}
+/** 现存导出文件集合（供 manifest 裁剪：manifest 里指向已删文件的条目必须被丢掉，否则会"复活"——审计 A 阻断项 1） */
+function topicDbExportsAlive(entries) {
+  const out = [];
+  const seen = new Set();
+  for (const e of (Array.isArray(entries) ? entries : [])) {
+    if (!e || !e.file) continue;
+    if (seen.has(e.file)) continue;
+    try { if (!fs.existsSync(portable(MEMORY_ROOT) + "/" + e.file)) continue; } catch (err) { continue; }
+    seen.add(e.file);
+    out.push(e);
+  }
+  return out;
+}
 const TOPICDB_EXPORT = {
   lastAt: 0,                 // 内存内最近一次成功导出时间（进程重启后由 .manifest.json 兜底）
   inFlight: false,
@@ -8982,6 +10100,17 @@ function topicDbAutoExport(opts) {
       topics: rows.length, sentences: sentences, chars: chars,
       durationMs: Date.now() - t0,
     };
+    // ①-0 [4.5.30] 保留清理（**必须在写 manifest 之前**：manifest 要按"现存文件"裁剪，否则已删条目会被写回 ⇒ "复活"）
+    //   独立 try/catch：审计 A 阻断项 2 —— 若它落在外层 try 内且无内层兜底，`rmSync/unlink` 的 EPERM 会把
+    //   一次**成功**的导出判成 res.ok=false + "自动导出失败"，误导排查。
+    let pruneRes = null;
+    try {
+      pruneRes = topicDbExportPrune({ dryRun: process.env.DSH_MEMORY_EXPORT_PRUNE_DRY === "1" });
+      if (pruneRes && pruneRes.removed && pruneRes.removed.length) {
+        try { clog("[dsh-memory] [auto-export] 保留清理：删 " + pruneRes.removed.length + " 份，释放 "
+          + Math.round(pruneRes.bytesFreed / 1024) + " KB；保留 " + pruneRes.keptFiles + " 份" + (pruneRes.dryRun ? "（dry-run）" : "")); } catch (e) {}
+      }
+    } catch (eP) { pruneRes = { ok: false, error: String((eP && eP.message) || eP) }; }
     // ① 当日 manifest（同日多次导出累计）
     const dayManifestPath = dayFull + "/.manifest.json";
     let dayManifest = { date: date, exports: [] };
@@ -8995,6 +10124,7 @@ function topicDbAutoExport(opts) {
     dayManifest.date = date;
     dayManifest.updatedAt = now;
     dayManifest.exports.push(entry);
+    dayManifest.exports = topicDbExportsAlive(dayManifest.exports);   // ★ 丢掉指向已删文件的条目
     if (dayManifest.exports.length > TOPICDB_EXPORT_PATHS.maxEntries) dayManifest.exports = dayManifest.exports.slice(-TOPICDB_EXPORT_PATHS.maxEntries);
     topicDbExportWriteJson(dayManifestPath, dayManifest);
     // ② 全局 manifest（`_export/.manifest.json`：最近一次 + 历史摘要）
@@ -9005,7 +10135,9 @@ function topicDbAutoExport(opts) {
       lastExportAt: now,
       lastExport: entry,
       dir: TOPICDB_EXPORT_PATHS.dirRel,
-      exports: (Array.isArray(global.exports) ? global.exports : []).concat([entry]),
+      // ★ [4.5.30] 只保留**仍存在**的条目。原实现 `global.exports.concat([entry])` 会把内存里缓存的
+      //   已删条目**写回磁盘**（审计 A 阻断项 1 实测：裁到 2 天后约 45/50 条悬空且无法自愈）。
+      exports: topicDbExportsAlive((Array.isArray(global.exports) ? global.exports : []).concat([entry])),
     };
     if (nextGlobal.exports.length > TOPICDB_EXPORT_PATHS.maxEntries) nextGlobal.exports = nextGlobal.exports.slice(-TOPICDB_EXPORT_PATHS.maxEntries);
     topicDbExportWriteJson(portable(MEMORY_ROOT) + "/" + TOPICDB_EXPORT_PATHS.manifestRel, nextGlobal);
@@ -9016,6 +10148,11 @@ function topicDbAutoExport(opts) {
     res.dir = dayRel;
     res.file = fileRel;
     res.export = entry;
+    res.prune = pruneRes ? {
+      ok: pruneRes.ok !== false, dryRun: pruneRes.dryRun === true,
+      keptFiles: pruneRes.keptFiles, removedCount: (pruneRes.removed || []).length,
+      bytesFreed: pruneRes.bytesFreed, errors: (pruneRes.errors || []).length, skipped: pruneRes.skipped || null,
+    } : null;
     res.manifest = TOPICDB_EXPORT_PATHS.manifestRel;
     res.dayManifest = dayRel + "/.manifest.json";
     // ③ 开关打开时顺带加只读标记（默认关；只碰有 src 映射的原文件，绝不碰 global/index/AGENTS）
@@ -13261,10 +14398,11 @@ function topicDbRegisterTools(toolSvc, deps = {}) {
         if (actor !== "dream") {
           const _kind = kindOfExec(exec);
           try { if (typeof monitorEvent === "function") monitorEvent("memory", "main-agent-write-denied kind=" + _kind); } catch (eM) { }
-          // 按会话类别给**可执行**的下一步：子代理两条通道都关（memory_write 拒 + memory_note 返回 SUBAGENT_SKIP），
-          //   只能把发现写进最终报告；顶层会话则确实有 memory_note 这条活路。
+          // [4.5.18] 口径更新：rc.2「队友即子代理」+ C 项放开后，普通子代理/队友**可以**用 memory_note
+          //   写自己的会话笔记；只有插件自己的子代理（registry/label 判定）仍被 note 闸拒。
+          //   所以这里对 normal 的提示指向 memory_note（活路），不再说「两条通道都关」。
           const _msg = (_kind === "normal")
-            ? "子代理不能写长期库，也不能写会话笔记（memory_note 会返回 SUBAGENT_SKIP）。请把值得沉淀的发现写进最终报告，由主会话决定是否记。"
+            ? "子代理不能写长期库（memory_write 仅 dream 可写）。会话级笔记可用 memory_note 记（普通子代理/队友放行）；值得长期沉淀的发现写进最终报告，由主会话决定是否提炼。"
             : "长期库（主题正文）只由 dream 维护。请用 memory_note 记会话笔记（append-only，dream 整合时会提炼进长期库）；"
               + "精确字面量也先进笔记，dream 会把它归入「精确字面量索引」。";
           return JSON.stringify({
@@ -13418,6 +14556,8 @@ function topicDbRegisterTools(toolSvc, deps = {}) {
 export { TOPICDB as __topicdb, topicDbSync as __topicdbSync, topicDbEnsure as __topicdbEnsure,
   topicDbInjectionParts as __topicdbInjectionParts, topicDbRegisterTools as __topicdbRegisterTools,
   topicDbRenderSearch as __topicdbRenderSearch, topicDbSearchTopics as __topicdbSearchTopics, topicDbTokens as __topicdbTokens, topicDbRegistrySlice as __topicdbRegistrySlice };   // [perf 自测] 快/慢路径等价断言用
+// [4.5.32 · 2026-11-24 · P3] 打分公式与写侧 trigger 自动并入的自测钩子（test/_search-bm25-selftest.mjs）
+export { suggestSplitPoints as __suggestSplitPoints };
 // [topicdb] v3.5.1（task-10）新增测试钩子：面板/stats 快照/预览语义/健康计数必须能被脚本直调断言
 export { topicDbStatsSnapshot as __topicdbStats, topicDbPanelBlock as __topicdbPanelBlock,
   topicDbPanelInject as __topicdbPanelInject, topicDbHealthTick as __topicdbHealthTick,
@@ -13447,7 +14587,10 @@ export { topicDbAutoExport as __topicdbAutoExport, topicDbMarkMd as __topicdbMar
   topicDbScheduleAutoExport as __topicdbScheduleAutoExport, topicDbMaybeAutoExport as __topicdbMaybeAutoExport,
   topicDbMarkMdEnabled as __topicdbMarkMdEnabled, topicDbExportReset as __topicdbExportReset,
   TOPICDB_EXPORT as __topicdbExportState, TOPICDB_MARK_MD_LINE as __topicdbMarkMdLine,
-  TOPICDB_EXPORT_PATHS as __topicdbExportPaths };
+  TOPICDB_EXPORT_PATHS as __topicdbExportPaths,
+  // [4.5.30·空间优化] 导出保留清理（只读/幂等；门 test/_export-prune-selftest.mjs 直调线上同一份实现）
+  topicDbExportPrune as __topicdbExportPrune, topicDbExportsAlive as __topicdbExportsAlive,
+  topicDbIsRealDate as __topicdbIsRealDate, TOPICDB_EXPORT_KEEP as __topicdbExportKeep };
 // [task-49] 能力自检 compat 测试钩子：C01–C05 直调线上同一份实现（compat 写入闸/服务探测不可复制进测试）
 export { COMPAT as __compat, compatSelfCheck as __compatSelfCheck, compatFinalize as __compatFinalize,
   compatSkillsList as __compatSkillsList, compatDshPkg as __compatDshPkg,
@@ -13829,7 +14972,7 @@ export default {
                 const WRITABLE = new Set(["staleSessionDays", "staleAction", "integrateEnabled", "integrateDays", "active",
                   "monitorEnabled", "spiralRemind", "regressionEnabled", "initGuideEnabled", "updateCheckEnabled",
                   "spiralBreak", "brkLevel", "brkHardAbort", "brkSameN", "brkMaxDeny", "brkMinSteps", "maintTriggerChars",
-                  "recallPerTurn", "rebuildLearnings", "dreamPrescreen"]);   // [4.5.15] 每轮提醒 / R2 learnings 开关；[4.5.13 Part A] 预筛开关可写 + 热更新（dreamPrescreen 保持在末尾：门 S-4 静态断言 `"dreamPrescreen"]`）
+                  "recallPerTurn", "rebuildLearnings", "verifyBeforeAct", "dreamPrescreen"]);   // [4.5.15] 每轮提醒 / R2 learnings 开关；[4.5.17] verifyBeforeAct；[4.5.13 Part A] 预筛开关可写 + 热更新（dreamPrescreen 保持在末尾：门 S-4 静态断言 `"dreamPrescreen"]`）
                 const clean = {};
                 for (const [k, v] of Object.entries(patch)) {
                   if (!WRITABLE.has(k)) return reply(400, { ok: false, error: "field not writable: " + k });
@@ -14001,6 +15144,48 @@ export default {
     }
     // v9：sessionId → agent（compaction 事件时按会话查 agent 注入提醒）
     const agentsBySession = new Map();
+    // [4.5.22] 4.5.19 的 `agentsAnyBySid`（强引用所有 agent 含子代理）**已删除**：
+    //   CRA 审计 A/B（docs/audit/mem-retention_*）结论 = 它把已完成子代理（含 43MB seed 会话）延长到进程级；
+    //   而 WeakRef+prune 依赖 GC 不可控。改为 **完全不持有**：cancel 时用宿主权威注册表现查
+    //   （`agents.get(id)` 返回 live agent；`agent.id === session.id` 由 host `enter()` 强校验）。
+    function agentBySidLive(sid) {
+      if (!sid) return null;
+      const top = agentsBySession.get(sid);
+      if (top) return top;
+      try {
+        const svc = ctx.get("agents");
+        if (svc && typeof svc.get === "function") return svc.get(String(sid)) || null;
+      } catch (e) { /* 宿主无 agents 服务（极旧版本）⇒ 降级为不 cancel */ }
+      return null;
+    }
+    // [4.5.22] 内存可观测：CRA 审计 A M-G1 要求 stats 带 heap/rss（只计数不足以归因）
+    function agentRegistryStats() {
+      let heapUsedMB = 0, rssMB = 0, heapLimitMB = 0;
+      try { const mu = process.memoryUsage(); heapUsedMB = Math.round(mu.heapUsed / 1048576); rssMB = Math.round(mu.rss / 1048576); } catch (e0) {}
+      // [4.5.23] heap 上限（验证 `--js-flags=--max-old-space-size=6144` 是否生效）
+      try { heapLimitMB = Math.round(v8.getHeapStatistics().heap_size_limit / 1048576); } catch (e0b) {}
+      let guards = -1, regQ = -1, streams = -1;
+      try { guards = SUBAGENT_GUARDS.size; } catch (e1) {}
+      try { regQ = REGRESSION_QUEUE.size; } catch (e2) {}
+      try { streams = TEXT_STREAM_BUF.size; } catch (e3) {}
+      return { top: agentsBySession.size, lastTop: !!LAST_TOP_AGENT, seenAt: agentSeenAt.size, guards: guards, regQ: regQ, streams: streams, heapUsedMB: heapUsedMB, rssMB: rssMB, heapLimitMB: heapLimitMB };
+    }
+    try { MEM_TEST_HOOKS.agentRegistryStats = agentRegistryStats; } catch (eMH) {}
+    // [4.5.22] 每 5 分钟一条 mem 观测（审计 A M-G1/M-G2：先有数据再谈修复）；顺带清 TEXT_STREAM_BUF 断流残留
+    try {
+      ctx.interval(() => {
+        try {
+          try {
+            const now = Date.now();
+            for (const [k, v] of TEXT_STREAM_BUF) { if (!v || (now - (v.at || 0)) > 300000) TEXT_STREAM_BUF.delete(k); }
+            if (TEXT_STREAM_BUF.size > 200) { const ks = [...TEXT_STREAM_BUF.keys()].slice(0, TEXT_STREAM_BUF.size - 200); for (const k of ks) TEXT_STREAM_BUF.delete(k); }
+          } catch (eT) {}
+          const s = agentRegistryStats();
+          try { monitorEvent("mem", "registry top=" + s.top + " lastTop=" + s.lastTop + " seenAt=" + s.seenAt + " guards=" + s.guards + " regQ=" + s.regQ + " streams=" + s.streams + " heap=" + s.heapUsedMB + "/" + s.heapLimitMB + "MB rss=" + s.rssMB + "MB"); } catch (e1) {}
+          if (s.guards > 50 || s.streams > 50 || s.regQ > 200) { try { cwarn("[dsh-memory] 内存观测异常：guards=" + s.guards + " streams=" + s.streams + " regQ=" + s.regQ); } catch (e2) {} }
+        } catch (e) {}
+      }, 300000);
+    } catch (eI) {}
     // [2026-09-23 dsh 0.1.7 适配] **parent 必填守卫**：宿主 spawn 驱动 startInProcessRun 无条件走
     //   resolveChildDepth(request.parent) → delegationDepthOf(agent) → 读 agent.options.subagentDepth；
     //   request.parent 缺省即抛 TypeError: Cannot read properties of undefined (reading 'options')
@@ -14026,7 +15211,18 @@ export default {
     //   最近活跃（未归档）→ 任一未归档 live；**已归档的一律不给**；全无则如实返回 null（绝不挑一个注定被 gate 拒的父）。
     function pickSpawnParent(preferred, sessionId) {
       const live = (a) => !!(a && typeof a === "object" && a.options && a.session);
-      const usable = (a) => { try { return live(a) && !isArchivedAgent(a); } catch (e) { return false; } };
+      // [4.5.22] 宿主活性校验（审计 A M7/M-G9）：options/session 齐备不代表宿主仍注册该 agent
+      //   （rc.2 下用死父 spawn 会直接 UNAUTHORIZED）。宿主注册表为权威；服务不可用时放行（旧宿主兼容）。
+      const hostLive = (a) => {
+        try {
+          const svc = ctx.get("agents");
+          if (!svc || typeof svc.get !== "function") return true;
+          const sid = a && a.session && a.session.id;
+          if (!sid) return true;
+          return svc.get(String(sid)) === a;
+        } catch (e) { return true; }
+      };
+      const usable = (a) => { try { return live(a) && hostLive(a) && !isArchivedAgent(a); } catch (e) { return false; } };
       try { if (usable(preferred)) return preferred; } catch (eP) {}
       try { if (preferred && live(preferred)) cwarn("[dsh-memory] 择父：跳过已归档会话 " + (agentSessionIdOf(preferred) || "?").slice(0, 20) + "（宿主的归档闸会拒掉它的子代理，必 blocked）"); } catch (ePl) {}
       try {
@@ -14045,6 +15241,11 @@ export default {
     // v10.3：同实例维护提醒去重——一个 DSH 实例内只注入一次（第一个顶层会话），
     // 避免多个主会话并发收到整理指令、并发 edit 同一文件
     let maintenanceInjected = false;
+    // [4.5.17 检索积极性] A 类领域提醒最近一次命中的领域名——recall RT 文本用它做「相关领域：X」具体化线索。
+    //   **per-sid Map**（不是全局变量）：插件实例内多会话/多 teammate 并发，全局变量会把 A 会话的领域串到 B 会话的 RT。
+    //   只存短名、不存文件路径；LRU 上限 200（防长驻进程无限增长）。
+    const LAST_HINT_DOMAIN_BY_SID = new Map();
+    const LAST_HINT_DOMAIN_CAP = 200;
 
     // v10.3：判断是否顶层会话（主会话），排除子代理
     // 依据 SessionHeader.origin === 'subagent'（持久化标记，可靠）；header 可能缺失时退回
@@ -14951,6 +16152,36 @@ DREAM_TEST_HOOKS.limits = { main: PROJECT_CHAR_HARD, detail: DETAIL_TOPIC_CHAR_L
     function subagentsHasStart(s) {
       return !!s && (typeof s.start === "function" || typeof s.startActivation === "function");
     }
+    // [4.5.18 2026-11-12] 桌面升 0.2.2-rc.2 后 **spec 形状又变**：
+    //   0.2.2 = **flat**：startActivation(spec) 顶层读 spec.parent.id / spec.prompt / spec.maxDepth /
+    //           spec.agentPreset / spec.outputSchema（assertSubagentMaxDepth/assertCapabilities/startLocalNamed 全读顶层）
+    //   0.2.1 = **nested**：读 spec.request.parent / spec.request.maxDepth / spec.request.outputSchema
+    //   实测事故：只把 parent 放 request ⇒ rc.2 报 `Cannot read properties of undefined (reading 'id')`
+    //   ⇒ 压缩子代理 / 意图检查点 / 合并维护 / dream 整合四链路全停（19:33~20:10 日志，每 30s 一轮）。
+    //   修法（CRA 审计 A-G1′/A-G6/A-G7）：**形状探测**（flat 先试；形状类错误 ⇒ 切 nested 并缓存）+
+    //   **flat 形状必须摊平整个 req**（prompt/parent/maxDepth/agentPreset/outputSchema/agentOptions/cwd…），
+    //   label/signal/delivery 保持顶层；两形状都失败 ⇒ monitor `shape-unknown`（不静默）。
+    let SUBAGENT_SPEC_SHAPE = "";   // "" | "flat" | "nested"（探测一次，进程内缓存）
+    const SPEC_SHAPE_ERR_RE = /reading '(parent|prompt|maxDepth|agentPreset|outputSchema|agentOptions|cwd)'|cannot read propert/i;
+    function specShapeProblem(err) {
+      const m = String((err && err.message) || err || "");
+      if (/UNAUTHORIZED|exact live parent/.test(m)) return false;   // 真错误（A-G10）：父 agent 非精确 live，不重试
+      return SPEC_SHAPE_ERR_RE.test(m);
+    }
+    function mapActivationResult(h) {
+      const id = (h && h.childId) || "";
+      if (!id) {   // A-G8：空 childId ⇒ fail-closed（否则 markPluginSubagent("") no-op ⇒ 插件子代理被当普通子代理）
+        const e = new Error("subagent spawn returned empty childId（宿主协议异常）");
+        e.__spawnFail = "empty-child-id";
+        try { monitorEvent("spawn", "empty-child-id"); } catch (e0) {}
+        throw e;
+      }
+      return {
+        id: id,
+        result: h && h.result,
+        dispose: (h && typeof h.dispose === "function") ? (() => h.dispose()) : undefined
+      };
+    }
     async function startSubagentCompat(s, opts) {
       if (typeof s.start === "function") {
         // 0.1.x 原路（一字不改），只摘掉 0.2.x 专有字段，防旧后端把未知字段当校验错误
@@ -14959,22 +16190,27 @@ DREAM_TEST_HOOKS.limits = { main: PROJECT_CHAR_HARD, detail: DETAIL_TOPIC_CHAR_L
         return s.start("spawn", legacy);
       }
       const req = Object.assign({}, opts || {});
-      // [P4-A] agentPreset 留在 request 里：0.2.x manager.startLocal 从 request.agentPreset 读，
-      //   写进 child meta/composition 并在 :1797 mount（toolFilter 恰在此路径被丢弃）。
-      const label = req.label; delete req.label;
-      const signal = req.signal; delete req.signal;   // signal 归 spec 层，不进 request（免语义重复）
-      const h = await s.startActivation({
-        provider: "spawn",
-        ...(label === undefined ? {} : { label: label }),
-        request: req,
-        ...(signal === undefined ? {} : { signal: signal }),
-        delivery: "caller"
-      });
-      return {
-        id: (h && h.childId) || "",
-        result: h && h.result,
-        dispose: (h && typeof h.dispose === "function") ? (() => h.dispose()) : undefined
-      };
+      const shape = SUBAGENT_SPEC_SHAPE;
+      if (shape) return mapActivationResult(await s.startActivation(buildActivationSpec(req, shape)));
+      // 形状探测：先 flat（桌面 0.2.2 主流）；形状类错误 ⇒ nested 重试一次并缓存
+      try {
+        const h = await s.startActivation(buildActivationSpec(req, "flat"));
+        SUBAGENT_SPEC_SHAPE = "flat";
+        try { monitorEvent("spawn", "shape=flat"); } catch (e0) {}
+        return mapActivationResult(h);
+      } catch (eFlat) {
+        if (!specShapeProblem(eFlat)) throw eFlat;   // UNAUTHORIZED 等真错误：直接上抛（A-G10）
+        try { monitorEvent("spawn", "shape-probe flat-failed→nested " + String((eFlat && eFlat.message) || eFlat).slice(0, 80)); } catch (e0) {}
+        try {
+          const h2 = await s.startActivation(buildActivationSpec(req, "nested"));
+          SUBAGENT_SPEC_SHAPE = "nested";
+          try { monitorEvent("spawn", "shape=nested"); } catch (e1) {}
+          return mapActivationResult(h2);
+        } catch (eNested) {
+          try { monitorEvent("spawn", "shape-unknown flat=" + String((eFlat && eFlat.message) || eFlat).slice(0, 60) + " nested=" + String((eNested && eNested.message) || eNested).slice(0, 60)); } catch (e2) {}
+          throw eNested;
+        }
+      }
     }
     // v2.4.31：compactOnce 支持 per-call 超时覆盖（timingOverride={softMs,hardMs}，仅 slim 轮用更短预算；缺省=全局常量）
     async function compactOnce(subagents, parent, promptText, tag, timingOverride, sessionId) {
@@ -15015,20 +16251,39 @@ DREAM_TEST_HOOKS.limits = { main: PROJECT_CHAR_HARD, detail: DETAIL_TOPIC_CHAR_L
           try { _ctrl.abort(); } catch (eA) {}
         }, _hardMs);
         let run = null;
+        const _spawnTry = async (o) => {
+          try { return { run: await startSubagentCompat(subagents, o) }; }
+          catch (e) { return { err: e }; }
+        };
         if (_writerPreset) {
-          try {
-            run = await startSubagentCompat(subagents, Object.assign({}, opts, { agentPreset: _writerPreset }));
-          } catch (ePreset) {
-            run = null;
-            try {
-              monitorEvent("maint", "preset-fallback " + tag + " [" + _writerPreset + "] "
-                + String((ePreset && ePreset.message) || ePreset).slice(0, 120));
-            } catch (eM) {}
-            cwarn("[dsh-memory] 压缩子代理(" + tag + ") preset \"" + _writerPreset + "\" 挂载失败，回落默认 preset：",
-              (ePreset && ePreset.message) || String(ePreset));
-          }
+          const r1 = await _spawnTry(Object.assign({}, opts, { agentPreset: _writerPreset }));
+          if (r1.err) {
+            const msg = String((r1.err && r1.err.message) || r1.err);
+            // A-G9：只有 preset 相关错误才回退；协议/权限/空 id 错误直接本轮放弃（不再二次 spawn）
+            const isPresetErr = /preset|AGENT_PRESET|unknown preset|not registered|not found/i.test(msg)
+              && !/UNAUTHORIZED|exact live parent|empty childId/i.test(msg);
+            try { monitorEvent("maint", (isPresetErr ? "preset-fallback " : "spawn-protocol-error ") + tag + " [" + _writerPreset + "] " + msg.slice(0, 120)); } catch (eM) {}
+            if (!isPresetErr) {
+              cwarn("[dsh-memory] 压缩子代理(" + tag + ") 启动失败（非 preset 原因，不重试）：", msg);
+              return null;
+            }
+            cwarn("[dsh-memory] 压缩子代理(" + tag + ") preset \"" + _writerPreset + "\" 挂载失败，回落默认 preset：", msg);
+          } else run = r1.run;
         }
-        if (!run) run = await startSubagentCompat(subagents, opts);
+        if (!run) {
+          const r2 = await _spawnTry(opts);
+          if (r2.err) {
+            cwarn("[dsh-memory] 压缩子代理(" + tag + ") 启动失败:", (r2.err && r2.err.message) || String(r2.err));
+            try { monitorEvent(String(tag || "").startsWith("intent") ? "intent" : "maint", "spawn-fail " + tag + " " + String((r2.err && r2.err.message) || r2.err).slice(0, 120)); } catch (eM2) {}
+            return null;
+          }
+          run = r2.run;
+        }
+        if (!run || !run.id) {   // A-G8 兜底（适配层已 fail-closed，这里双保险）
+          cwarn("[dsh-memory] 压缩子代理(" + tag + ") 启动失败：空 run.id，按失败处理");
+          try { monitorEvent("maint", "empty-run-id " + tag); } catch (eM3) {}
+          return null;
+        }
         markPluginSubagent(run.id);   // v2.4.27：登记插件子代理 sid（A/B/C/D 提醒隔离全关，只计 monitor）
         const result = await raceSubagentDead(run.id, run.result, "压缩子代理(" + tag + ")");   // v3.4.1：秒死兜底
         _clearT();
@@ -15044,6 +16299,8 @@ DREAM_TEST_HOOKS.limits = { main: PROJECT_CHAR_HARD, detail: DETAIL_TOPIC_CHAR_L
       } catch (e) {
         _clearT();
         cwarn("[dsh-memory] 压缩子代理失败(" + tag + "):", e && e.message ? e.message : String(e));
+        // A-G3′：失败必须有持久可观测痕迹（monitor），不只 cwarn
+        try { monitorEvent(String(tag || "").startsWith("intent") ? "intent" : "maint", "subagent-fail " + tag + " " + String((e && e.message) || e).slice(0, 120)); } catch (eM) {}
         if (e && e.__maintFail) throw e;   // v2.4.5：维护合并专用标记错误透传给 runMaintenanceMerge 登记退避（intent 路径不受影响）
         return null;
       }
@@ -15122,6 +16379,17 @@ DREAM_TEST_HOOKS.limits = { main: PROJECT_CHAR_HARD, detail: DETAIL_TOPIC_CHAR_L
     //   - 写入：spawn 轻量子代理（工具仅 memory_search），输入=宿主压缩摘要，输出固定三节结构
     //   - 位置：prepend 到文件头部的独立小节（注入端 latest.text.slice(0,1500) 从头截断，保证下会话可见）
     //   - 幂等：marker `<!-- intent: <compactionId> -->`；防重入：INTENT_RUNNING 同步占位
+    // [4.5.37 预算第1档][CRA 表1 L11 / G1 / F5] prompt 的分节预算与删序**不再手写**，一律由常量拼接。
+    //   历史教训（这里是第二份真源）：
+    //     ① cap 改了 prompt 不改 ⇒ 模型仍按旧 cap 写。4.5.37 把 Σcap 2200→2950，若不同步这句，
+    //        模型看到的还是「≤200字」，等于白提 —— 这是「双份真源」最典型的失效形态。
+    //     ② 删序文案更离谱：原文案写「未决问题→任务与待办→错误与修复→文件与代码」，而 INTENT_DELETE_ORDER
+    //        （:3756，v4.5.4 反转删序后）恰是**反向** ⇒ 模型以为「未决问题」最先被删，于是主动把它写短。
+    //        这类「文案与机器行为不一致 ⇒ 模型行为偏移」与「下一步行动 29.4% 空白」可能同源，先消掉已知的一处。
+    const INTENT_CAP_SENTENCE = INTENT_SECTIONS_8.map((s) => s.name + "≤" + s.cap + "字").join("；");
+    const INTENT_CORE_NAMES = INTENT_SECTIONS_8.filter((s) => s.core).map((s) => s.name).join("/");
+    const INTENT_CORE_COUNT = INTENT_SECTIONS_8.filter((s) => s.core).length;
+    const INTENT_DELETE_SENTENCE = INTENT_DELETE_ORDER.join("→");
     const INTENT_INSTRUCTION =
       "你是会话检查点记录器（对标 MiMo-Code checkpoint-writer）。输入材料按块给出：「最近对话原文」（原始消息，含用户原话 / 助手文本 / 工具调用结果）、「任务与待办」（todo/goal 快照）、「宿主压缩摘要」（二手已压缩结论，放最后）。\n" +
       "基于这些输入，提炼本次会话的续接状态，输出固定 8 节 Markdown（**只输出这 8 节、按下列顺序、标题逐字**，不要任何额外解释或开场白）：\n" +
@@ -15139,8 +16407,8 @@ DREAM_TEST_HOOKS.limits = { main: PROJECT_CHAR_HARD, detail: DETAIL_TOPIC_CHAR_L
       "  · 基线结论若被推翻/修正，**必须显式改写**该条（禁止照抄旧结论）——这是本机制唯一的质量风险；\n" +
       "  · 「文件与代码」「任务与待办」等清单类：只列新增/变更项，未变的省略。\n" +
       "  · 无该块时按完整 8 节写（首次检查点行为不变）。\n" +
-      "纪律（分节预算，严格）：本次目标≤200字；当前状态≤400字；下一步行动≤200字；关键结论≤400字；文件与代码≤300字；错误与修复≤300字；任务与待办≤200字；未决问题≤200字。输出总长由插件机器测量并现场裁剪（分节预算+总预算3000），无需自行数数字符。\n" +
-      "超限处置（插件执行，供你知情）：超总预算时按「未决问题→任务与待办→错误与修复→文件与代码」整节删除；本次目标/当前状态/下一步行动/关键结论四节永不整节删除。宁缺毋断，字面量禁止截半句。不确定就写「未明确」，不编造。\n" +
+      "纪律（分节预算，严格）：" + INTENT_CAP_SENTENCE + "。输出总长由插件机器测量并现场裁剪（分节预算+总预算" + INTENT_TOTAL_BUDGET + "），无需自行数数字符。\n" +
+      "超限处置（插件执行，供你知情）：超总预算时按「" + INTENT_DELETE_SENTENCE + "」整节删除；" + INTENT_CORE_NAMES + " 这 " + INTENT_CORE_COUNT + " 节永不整节删除。宁缺毋断，字面量禁止截半句。不确定就写「未明确」，不编造。\n" +
       "结构纪律（v2.4.12）：正文禁止输出任何 `<!--` 注释行/HTML 注释（含 `<!-- compaction:`、`<!-- intent:` 字样）；如需示例代码请用成对 ``` 围栏包住且必须闭合。\n" +
       "补全通道：材料通常已全文直喂；仅超长时出现「本节截断/本节中省略」标记——见标记且需精确字面量时，先 memory_search 查当日要点区（sessions/日期.md 头部）；原始摘要逐字在会话日志 compaction/summary 事件（~/.dsh/sessions/<工作目录>/<会话id>/session.jsonl.zstd 或新版 session.v3.jsonl.zstd）可查。再定稿。\n\n";
     let INTENT_RUNNING = false;
@@ -15986,13 +17254,24 @@ DREAM_TEST_HOOKS.limits = { main: PROJECT_CHAR_HARD, detail: DETAIL_TOPIC_CHAR_L
         {
           const norm = normalizeCheckpoint(sum, { sections: INTENT_SECTIONS_8, totalBudget: INTENT_TOTAL_BUDGET, deleteOrder: INTENT_DELETE_ORDER, sid8: sid8 });
           const beforeChars = String(sum).trim().length;
-          if (norm.dropped.length || norm.chars !== beforeChars || norm.residual) {
+          // [4.5.35 W2 / G8+G9] 观测面：P-A 之后 dropped 在生产恒空，「丢了什么」只能靠 trimmed/empty-body 看。
+          //   三个字段全部只增，旧读方（monitor/clog/P2_STATS）不受影响。
+          const _trimmedChars = Number(norm.trimmedChars || 0);
+          const _trimmedNames = (Array.isArray(norm.trimmedSections) ? norm.trimmedSections : []).map((x) => x.name + "-" + x.chars).join("/");
+          const _emptied = Array.isArray(norm.emptiedSections) ? norm.emptiedSections : [];
+          if (norm.dropped.length || _trimmedChars > 0 || norm.chars !== beforeChars || norm.residual) {
             monitorEvent("intent", "normalize " + String(compactionId).slice(0, 8) + " " + beforeChars + "→" + norm.chars
-              + (norm.dropped.length ? " dropped=" + norm.dropped.join("/") : "") + (norm.pointer ? " pointer=" + norm.pointer.length : "") + (norm.residual ? " residual" : ""));
+              + (norm.dropped.length ? " dropped=" + norm.dropped.join("/") : "")
+              + (_trimmedChars > 0 ? " trimmed=" + _trimmedChars + "(" + _trimmedNames + ")" : "")
+              + (_emptied.length ? " empty-body=" + _emptied.join("/") : "")
+              + (norm.pointer ? " pointer=" + norm.pointer.length : "") + (norm.residual ? " residual" : ""));
             clog("[dsh-memory] 意图检查点归一：" + beforeChars + " → " + norm.chars + " 字（节=" + norm.sections.join("/")
-              + (norm.dropped.length ? "；删段=" + norm.dropped.join("/") : "") + (norm.pointer ? "；已加回溯指针" : "") + (norm.residual ? "；核心节超纲保留残量" : "") + "）");
+              + (norm.dropped.length ? "；删段=" + norm.dropped.join("/") : "")
+              + (_trimmedChars > 0 ? "；裁尾=" + _trimmedNames + " 共" + _trimmedChars + "字" : "")
+              + (_emptied.length ? "；⚠正文被裁空=" + _emptied.join("/") : "")
+              + (norm.pointer ? "；已加回溯指针" : "") + (norm.residual ? "；核心节超纲保留残量" : "") + "）");
           }
-          P2_STATS.lastNormalize = { at: Date.now(), compactionId: String(compactionId || ""), beforeChars: beforeChars, afterChars: norm.chars, dropped: norm.dropped, droppedChars: norm.droppedChars || 0, pointer: norm.pointer || "", residual: norm.residual, sections: norm.sections };
+          P2_STATS.lastNormalize = { at: Date.now(), compactionId: String(compactionId || ""), beforeChars: beforeChars, afterChars: norm.chars, dropped: norm.dropped, droppedChars: norm.droppedChars || 0, pointer: norm.pointer || "", residual: norm.residual, sections: norm.sections, trimmedChars: _trimmedChars, trimmedSections: norm.trimmedSections || [], emptiedSections: _emptied };
           sum = norm.text;
         }
         // ══ [topicdb][task-40 P1] flag 开 ⇒ 意图检查点改写主题库 D8「会话检查点」线（**不再写 md**）══
@@ -16402,9 +17681,16 @@ DREAM_TEST_HOOKS.limits = { main: PROJECT_CHAR_HARD, detail: DETAIL_TOPIC_CHAR_L
         memoryHits: memHits,
         files: scanned.files,
       };
+      // [4.5.34 · 2026-11-25 · 对标 MiMo-Code] 头部补两条"怎么用这份事实包"的纪律
+      //   （MiMo `llm.ts` Active recall protocol + `checkpoint.ts:1364`「auto-loaded… do not Read them as
+      //   whole files, use Grep」+ `checkpoint.ts:481` Verify-before-act）。原来只有"与摘要冲突以事实为准"，
+      //   没说"这些已经在上下文里、别整文件重读"，也没说"记忆条目是写入时刻的说法"。约 +76 字，
+      //   预算从 header.length 里扣（buildExternalFacts 的 budget 参数），不会撑爆 3000。
       const header = "【外部事实包（dsh-memory · compaction " + String(compactionId || "").slice(0, 8) + "）】"
         + "以下为**摘要之外**的外部事实源（最近用户原话 / todo / goal / 记忆库命中 / 改动文件）；"
-        + "与摘要冲突时以外部事实为准，尤其字面量（路径/ID/命令/文号）与文件清单。";
+        + "与摘要冲突时以外部事实为准，尤其字面量（路径/ID/命令/文号）与文件清单。"
+        + "**这些内容已经在你上下文里**：不要整文件重读，要具体某一条用 grep / memory_search 精确定位；"
+        + "记忆类条目的路径/ID/函数名是**写入那一刻**的说法，动手前先核实。";
       const built = buildExternalFacts(parts, EXTERNAL_FACTS_BUDGET - header.length - 1);
       if (!built || !built.text) return { text: "", kept: [], dropped: [], totalChars: 0, parts: parts };
       const text = header + "\n" + built.text;
@@ -16436,7 +17722,11 @@ DREAM_TEST_HOOKS.limits = { main: PROJECT_CHAR_HARD, detail: DETAIL_TOPIC_CHAR_L
     // [审计 F5 修复 2026-11-04] 原 { 2500, 1200, 400, 2000 } 合计 6100 —— 但总收口按 `text.length`（含四个段头
     //   ~300 字）算 ⇒ 四段全满时总长 6400 > 6100，砍序会先整段砍掉 profile（验收「含四段」在饱和时不成立）。
     //   修法：body 合计下调到 5800，给装配头留 300 余量，总收口仍 6100 ⇒ 四段全满也放得下。
-    const POST_COMPACT_REHYDRATE_BUDGET = Object.freeze({ checkpoint: 2400, project: 1150, profile: 350, note: 1900 });
+    // [4.5.37 预算第1档][CRA 表4 E4] checkpoint 2400 → INTENT_INJECT_SLOT(3200)，**必须 ≥ ②(3150)**：
+    //   本槽是 R2（压缩后重灌）。另有一条库回落路径 :17824 同样用 dbCheckpointSlice（整句让位）⇒
+    //   槽 < stored 时整份 dropped="checkpoint:empty"，续接信息归零。
+    //   ⚠ 只提 ①/② 不提本槽 = 白提（多写的内容照样进不了下一轮上下文）。
+    const POST_COMPACT_REHYDRATE_BUDGET = Object.freeze({ checkpoint: INTENT_INJECT_SLOT, project: 1150, profile: 350, note: 1900 });
     // [P4-C2-fix][2026-11-02 真机实测·用户"似乎没等待"] 等待上限 30s ⇒ **永远等不到**：
     //   writer = spawn 子代理异步写，实测耗时 **75565ms**（23:47:48.624 compaction/end 触发 → 23:49:04.196 落库），
     //   30s 一到立刻降级 ⇒ 重灌灌的仍是**上一版**检查点（实测 #6871 注入的是别的会话 91a8aef6 的旧检查点）。
@@ -16629,18 +17919,23 @@ DREAM_TEST_HOOKS.limits = { main: PROJECT_CHAR_HARD, detail: DETAIL_TOPIC_CHAR_L
           const _nRows = ((_r2Store.readTopic(_nTp.id) || {}).sentences || []).map((s) => String((s && s.text) || ""));
           if (_nRows.length) {
             // 尾部优先：从最后一条往前累加，直到预算
+            // [4.5.35 W2 / F1 独立 bug] 原为 `break`：**最新一条**超预算就终止整个循环 ⇒ picked 为空
+            //   ⇒ 整段笔记注入消失（连主 agent 更早自己记的也看不到），而且只有一条 monitor 线索。
+            //   改为 `continue`：跳过这一条、继续累加更早的句子（跳过数在 header 里如实体现）。
             const picked = [];
             let used = 0;
+            let skipped = 0;
             for (let i = _nRows.length - 1; i >= 0; i--) {
               const ln = _nRows[i];
               if (!ln) continue;
-              if (used + ln.length + 3 > POST_COMPACT_REHYDRATE_BUDGET.note) break;
+              if (used + ln.length + 3 > POST_COMPACT_REHYDRATE_BUDGET.note) { skipped++; continue; }
               picked.unshift("- " + ln);
               used += ln.length + 3;
             }
             if (picked.length) {
               const _noteHead = "【会话笔记（本会话 · 主 agent 自己记的，共 " + _nRows.length + " 条"
-                + (picked.length < _nRows.length ? "，此处只注最近 " + picked.length + " 条" : "") + "）】";
+                + (picked.length < _nRows.length ? "，此处只注最近 " + picked.length + " 条" : "")
+                + (skipped > 0 ? "，另有 " + skipped + " 条超单条预算已跳过" : "") + "）】";
               segs.push({ key: "note", head: _noteHead, body: picked.join("\n") });
             } else {
               dropped.push("note:over-budget");
@@ -16724,18 +18019,26 @@ DREAM_TEST_HOOKS.limits = { main: PROJECT_CHAR_HARD, detail: DETAIL_TOPIC_CHAR_L
         } catch (e5) { dropped.push("learnings:error"); }
       }
       if (!segs.length) return { text: "", dropped: dropped, checkpointFile: cpFile, chars: 0, learnings: 0 };
+      // [4.5.17 检索积极性] 补 Verify-before-act（方案 §4-1 声称已做、此前实际未实现）：独立 flag `verifyBeforeAct` 控制
+      //   （CRA G3：不能挂 rebuildLearnings —— 关 learnings 的用户会静默丢 verify 提示）；flag 关时 head 逐字回 4.5.14 基线（门 H10 双 flag 夹具）。
+      const _verifyNote = (PLUGIN_CFG.verifyBeforeAct !== false)
+        ? "记忆可能过期：动手前用 memory_search/memory_read 验证相关结论；与当前代码/用户最新说法冲突时以现状为准。"
+        : "";
       const head = "【压缩后记忆重灌（dsh-memory）】压缩会清掉历史里的记忆注入，以下为补回的记忆背景"
-        + "（非当前任务指令；与用户最新消息冲突时以其为准）。按需 memory_search 查详情，勿全文重读。";
+        + "（非当前任务指令；与用户最新消息冲突时以其为准）。" + _verifyNote + "按需 memory_search 查详情，勿全文重读。";
       // [CRA M1 修复 2026-11-05] note 引导**不塞进重灌 head**：+109 字会让「四段全饱和」时超出总收口 102 字，
       //   而收口第一刀必砍「用户画像」段（_accept-p4 只造 3 段，测不到这个饱和态）。
       //   改为压缩后**单独入队一条 note 提醒**（走 REGRESSION_QUEUE，不占重灌预算）——见压缩点 noteRemindReset 处。
-      // 总收口：[4.5.15 §10.1] R2_TOTAL **6100 → 6900**：四段 body 上限合计 5800 + 装配头 ≈300 = 6100，
-      //   learnings 段 ≤900 ⇒ 饱和时 6100+900=7000 > 6900 ⇒ learnings 作为**第一刀**被砍、dropped 记 "learnings"。
+      // 总收口：[4.5.37 预算第1档][CRA 表4 E3] R2_TOTAL **6900 → 7000**。正确算式（旧注释漏了两项）：
+      //   ③(3200) + R2 回溯指针(≤120，:17804 仅当截掉 >200 字才加) + project(1150) + profile(350) + note(1900)
+      //   + 装配头 **225**（实测，不是 300：_test-rehydrate-learnings 6025−5800）+ 8 = **6953** ⇒ 取 7000（余 47）。
+      //   learnings 段 ≤890 ⇒ 饱和时 6953+890 > 7000 ⇒ learnings 仍是**第一刀**（与 4.5.15 语义同构）。
       //   砍序（低→高价值）：**learnings（最先）** → 画像 → 项目 → 笔记 → 检查点（检查点最后才动，它承载最新意图）。
+      //   ⚠ 不要为了"看起来更宽"设 8400：多出的 700 字是空转，且会掩盖真正的饱和点（CRA 明确裁决）。
       const _budgetRaw = Number(opts && opts.budget);
       const _budgetCap = Number.isFinite(_budgetRaw) && _budgetRaw > 0
-        ? Math.max(1200, Math.min(6900, Math.floor(_budgetRaw)))
-        : 6900;
+        ? Math.max(1200, Math.min(R2_TOTAL_DEFAULT, Math.floor(_budgetRaw)))
+        : R2_TOTAL_DEFAULT;
       const R2_TOTAL = _budgetCap;
       const render = () => head + (segs.length ? "\n\n" + segs.map((s) => s.head + "\n" + s.body).join("\n\n") : "");
       let text = render();
@@ -16942,7 +18245,12 @@ DREAM_TEST_HOOKS.limits = { main: PROJECT_CHAR_HARD, detail: DETAIL_TOPIC_CHAR_L
         const body = String(text || "").trim();
         if (!k || !body) return;
         const lastMsgKey = P4C_PENDING.get(k) || "";
-        P4C_LAST_CP.set(k, { text: body.slice(0, 2000), lastMsgKey: lastMsgKey });
+        // [4.5.37 预算第1档][CRA 表4 E5 / F4] 基线 2000 → INTENT_INJECT_SLOT(3200)，**必须 ≥ ②(3150)**。
+        //   本缓存是「增量模式」的基线（writer prompt :16373-16377 要求"与基线相同的条目写（同上）"）。
+        //   若基线被 head 截断 ⇒ 模型看不到尾节（任务与待办/未决问题）⇒ 把它们当"新增"重抄
+        //   ⇒ 下一轮 stored 更大、下一轮基线仍只截前 N ⇒ **正反馈自我膨胀**，且轮次间内容抖动。
+        //   ⚠ 这不是"性能"问题，是**检查点自身跨轮一致性**问题。
+        P4C_LAST_CP.set(k, { text: body.slice(0, INTENT_INJECT_SLOT), lastMsgKey: lastMsgKey });
         P4C_PENDING.delete(k);
         if (P4C_LAST_CP.size > P4C_LAST_CP_CAP) {
           const first = P4C_LAST_CP.keys().next().value;
@@ -18304,6 +19612,21 @@ DREAM_TEST_HOOKS.limits = { main: PROJECT_CHAR_HARD, detail: DETAIL_TOPIC_CHAR_L
       })();
     });
 
+    // [4.5.22] agent 释放 ⇒ 清掉插件持有的引用（CRA 审计 A M1 / B F3：agentsBySession 只 set 不 delete，
+    //   顶层会话 agent（含整份 session log，100MB 会话解压后数百 MB）会被永久强引用 ⇒ 内存不回落）。
+    //   宿主 `agents.enter()` 返回的 detach 闭包注销时 emit `agent/disposed`（payload {agent}，dsh-agent 源码实证）。
+    compatOn(ctx, "agent/disposed", (payload) => {
+      try {
+        const ag = payload && payload.agent;
+        const sid = ag && ag.session && ag.session.id;
+        if (!sid) return;
+        const had = agentsBySession.delete(String(sid));
+        try { agentSeenAt.delete(String(sid)); } catch (e0) {}
+        if (LAST_TOP_AGENT === ag) LAST_TOP_AGENT = null;
+        if (had) { try { monitorEvent("mem", "agent-disposed " + String(sid).slice(0, 8) + " left=" + agentsBySession.size); } catch (e1) {} }
+      } catch (e) { /* 清理失败不影响主流程 */ }
+    });
+
     // v1.12.0：自动提醒查记忆/查 skill（判断 A）——
     // agent/pre-step 每轮模型请求前触发，payload 含 messages（用户消息）。命中已知领域 → 注入提醒。
     // waterfall 语义：必须 await next() 保持链路；判断极轻（内存 Set includes）；节流防刷屏。
@@ -18356,6 +19679,8 @@ DREAM_TEST_HOOKS.limits = { main: PROJECT_CHAR_HARD, detail: DETAIL_TOPIC_CHAR_L
             dm.hintOpen = null;
             scheduleMonitorSave();
           }
+          // [4.5.28 Part B] 新用户回合到达 ⇒ 上一轮 A 类提醒的 per-trigger pending 结算（未跟随=miss）
+          try { hintTriggerRecordMiss(sid); } catch (eHM) { /* 忽略 */ }
           settleTurnProfile(sid);  // v1.12.16: 新用户输入=上一任务周期结束，落盘轮次画像；v2.0.1 按会话分桶结算
           // v2.4.30（W 类）：用户新回合到达 → 看门狗计数复位（用户在环时不触发；无用户介入计时从本回合起算）
           const WB = spiralBucket(sid);
@@ -18365,12 +19690,14 @@ DREAM_TEST_HOOKS.limits = { main: PROJECT_CHAR_HARD, detail: DETAIL_TOPIC_CHAR_L
           if (WB.brk) { WB.brk.suspectKeys = new Set(); WB.brk.denyN = 0; WB.brk.fullStop = false; WB.brk.seq = 0; WB.brk.seqKey = ""; WB.brk.lastRFp = ""; }
         } catch (e) {}
         // v1.12.10：检查/提醒解耦 —— 每条输入都跑关键词检查（免费）；提醒受两道闸：
-        //   ① 冷却：距上次提醒至少隔 1 条用户输入（用户定：第 1 条提醒了，最早第 3 条再提醒）
+        //   ① 冷却：距上次提醒至少隔 N-1 条用户输入（v1.12.10 定 N=2；[4.5.24 P0-e.2] 改 N=5，见下）
         //   ② 领域去重：同会话同记忆文件只提醒 1 次；冷却期内的新领域保留不标已见，冷却后补提醒
         const seq = (MEMORY_HINT_THROTTLE.get(sid) || 0) + 1;
         MEMORY_HINT_THROTTLE.set(sid, seq);
         const lastSeq = MEMORY_HINT_LAST_SEQ.get(sid) || -999;
-        const inCooldown = (seq - lastSeq) < 2;
+        // [4.5.24 P0-e.2] 冷却 2 → 5：P0-e 换源后 A 类命中率 8.4%→29.6%（真机 6h），跟进率仅 ~12% ⇒ 提醒太勤且指错地方。
+        //   配合精度三闸（active-only / 排除系统主题 / 弱 trigger），把 A 类拉回「偶发但准」的定位；RT 已负责每轮保温，不靠 A 类喊话。
+        const inCooldown = (seq - lastSeq) < 5;
         // ═══ v2.6.7（W2）：近限「按变化报」——补 W1 治不了的洞 ═══
         // 为什么必须补：注入面超限提醒受 maintenanceInjected 闸（见 L6850）→ **每插件实例仅 1 次、且只在首个
         //   顶层会话**；而实证事故是**会话中途**把 index.md 写到 2102 字符，那时闸早已消费完 → 只把告警线降到
@@ -18441,18 +19768,40 @@ DREAM_TEST_HOOKS.limits = { main: PROJECT_CHAR_HARD, detail: DETAIL_TOPIC_CHAR_L
 
         // v2.4.26（用户拍板）：skill 优先——命中技能时先加载技能按其流程；记忆仅背景参考。文案简要。
         // v2.8.5：条目携「何时读」触发语时直接展示（模型据此判断该不该真去读，替代盲指针）。
-        const memLines = memHits.map(h => "- 记忆: memory_search " + JSON.stringify(h.name) + "（" + h.file + "，踩坑/现成脚本/约定" + (h.parts && h.parts.length ? "；触发词: " + h.parts.join("、") : "") + (h.trigger ? "；何时读: " + h.trigger : "") + "）").join("\n");
+        // [4.5.24 P0-e] 条目渲染：db 换源后 file 是 "topic:<id>"，对模型显示「主题库」而不是内部 id
+        const memLines = memHits.map(h => {
+          const isTopic = String(h.file || "").indexOf("topic:") === 0;
+          const where = isTopic ? "主题库" : h.file;
+          return "- 记忆: memory_search " + JSON.stringify(h.name) + "（" + where + (isTopic ? "" : "，踩坑/现成脚本/约定") + (h.parts && h.parts.length ? "；触发词: " + h.parts.join("、") : "") + (h.trigger ? "；何时读: " + h.trigger : "") + "）";
+        }).join("\n");
         const skillLine = skillHits.length > 0 ? "技能命中：" + skillHits.slice(0, 2).map((s) => "「" + s + "」先加载 SKILL.md 按其流程").join("；") + "。" : "";
         const hintText = "<system-reminder>\n【dsh-memory 提示】" +
           (skillLine || ("此任务可能涉及已知领域，先查再动手：\n" + memLines)) +
           (skillLine && memHits.length > 0 ? "\n记忆仅作背景参考（memory_search " + JSON.stringify(memHits[0].name) + "）。" : "") +
-          "\n（纯读零成本；若无关可忽略本条）\n</system-reminder>";
+          // [4.5.24 P0-c] 删掉旧豁免句（原「若无关…本条」那句）——它直接教模型静默跳过（用户 2026-11-13 拍板：
+          //   保留弃权声明、不省 token）。改「判定无关则先说明再作答」：把静默忽略变成显式弃权 ⇒ 可 grep 观测 提醒→决策。
+          "\n（纯读零成本；判定无关则先说明再作答，不要静默跳过）\n</system-reminder>";
         // v1.12.10：记录本次提醒序号 + 标记领域已见
         MEMORY_HINT_LAST_SEQ.set(sid, seq);
         memHits.forEach((h) => seenDom.add(h.file));
         MEMORY_HINT_SEEN.set(sid, seenDom);
         // 监控：记录 A 类提醒（打开跟随判定窗口）
         monitorHintA(memHits[0] && memHits[0].name ? memHits[0].name : "?");
+        // [4.5.28 Part B] per-trigger 影子统计（hit + per-sid pending；默认不退役）
+        try { hintTriggerRecordHit(sid, memHits[0], PLUGIN_CFG); } catch (eHT) { /* 忽略 */ }
+        try {
+          const _hd = String((memHits[0] && memHits[0].name) || "");
+          const _sidKey = String(sid || "");   // [CRA G4] 写读路径统一 String 归一（防 numeric id 类型不对称）
+          if (_hd && _sidKey && _sidKey !== "?") {
+            LAST_HINT_DOMAIN_BY_SID.delete(_sidKey);   // 重插到尾部（LRU 更新）
+            LAST_HINT_DOMAIN_BY_SID.set(_sidKey, { name: _hd, at: Date.now() });
+            while (LAST_HINT_DOMAIN_BY_SID.size > LAST_HINT_DOMAIN_CAP) {
+              const _firstSid = LAST_HINT_DOMAIN_BY_SID.keys().next().value;
+              if (_firstSid === undefined) break;
+              LAST_HINT_DOMAIN_BY_SID.delete(_firstSid);
+            }
+          }
+        } catch (eHD) { /* 线索记录失败不影响提醒 */ }
         // v2.4.1：注入改「pre-step 决策直入当轮请求」——不再 setTimeout(0)+agent.inject（agent.inject → next-step 队列，
         //   下一 step/下回合才被 claim 送达；单步回合（纯文本答）提示必滞后一轮，且提示 append 进会话历史诱发多余模型回合）。
         //   新方式：改写 PreStepDecision.enter.messages 追加 hint —— hint 只存在于当轮模型请求尾部，不进 inbox/会话历史：
@@ -18495,12 +19844,41 @@ DREAM_TEST_HOOKS.limits = { main: PROJECT_CHAR_HARD, detail: DETAIL_TOPIC_CHAR_L
     let RECALL_LAST_SKIP = "";             // 观测（M-1）：最近一次 **recall 分支** skip reason（不含 R3 分支）
     let RECALL_LAST_R3_SKIP = "";          // 观测：最近一次 **R3 分支** skip reason（not-due / won / empty）
     let RECALL_LAST_INJECT = null;         // 观测：最近一次注入 {kind, chars, sid}
-    // §10.2 定稿文本（含标签各 ≤180 字；db 177/176、md 同量级）——mode-aware（K-7/B3）：
+    // §10.2 定稿文本（含标签各 ≤180 字）——mode-aware（K-7/B3）：
     //   db 模式提 `memory_read`；md 模式换成「read 直读 ~/.dsh/memory/」且**不含** memory_read/memory_topics。
-    const RECALL_TEXT_DB = "<system-reminder>\n【记忆检索】本会话有记忆（检查点/笔记/待办）。需要时：memory_search(\"<稀有词>\") → memory_read；原文/逐字 → session_search。\n命中即信；摘要丢字面量取原文；0 命中换稀有词→直读→原文→放宽范围。\n不要问用户记忆里已记过的事。\n</system-reminder>";
-    const RECALL_TEXT_MD = "<system-reminder>\n【记忆检索】本会话有记忆。需要时：memory_search(\"<稀有词>\") → read 直读 ~/.dsh/memory/；原文/逐字 → session_search。\n命中即信；摘要丢字面量取原文；0 命中换稀有词→直读→原文→放宽范围。\n不要问用户记忆里已记过的事。\n</system-reminder>";
-    /** 当前模式的 recall 文本（db 模式才提 memory_read） */
-    function recallTextOf() { return (TOPICDB && TOPICDB.enabled) ? RECALL_TEXT_DB : RECALL_TEXT_MD; }
+    // [4.5.24 P0-a] 文案从「说明书」改「行动指令 + 显式弃权」（用户 2026-11-13 拍板：不省 token，要可观测性）：
+    //   · 首句「先查再答」是祈使句——旧版「本会话有记忆」是零信息钩子（模型从上下文就知道本会话有没有记忆）；
+    //   · 「判定无关先说明」把「静默忽略」变成「显式弃权」（唯一可事后 grep 观测的 提醒→决策 钩子）；
+    //   · 线索锚点随之从「本会话有记忆」改为「库内有沉淀」（recallTextOf 用，见下）。
+    // 硬约束（改文案前必看 test/_test-recall-reminder.mjs）：
+    //   `【记忆检索】` 是**精确串**（RECALL_MARK `:44`，`recallCount()` `:60` 靠它计数——写成「【记忆检索·xx】」会打挂 H8f 与全部计数门）；
+    //   `过期→先验证` 由 H12b 守着；db 必含 memory_read、md 必含「read 直读」且不含 memory_read/memory_topics（H8d/H8e）。
+    //   为守住 ≤180 去掉了「摘要丢字面量→原文」——该纪律仍逐字保留在 memory_search 工具描述里（H9d 守着），不丢能力。
+    // 实测：db=162 字符 / md=158（线索余量 11/15，nameCap 仍 10）。
+    const RECALL_TEXT_DB = "<system-reminder>\n【记忆检索】先查再答：答前 memory_search(\"最稀有词\")→memory_read 读全文。\n判定无关先说明；库内有沉淀。\n命中即信；过期→先验证；逐字→session_search；0 命中→换词→放宽范围；不要问用户记忆里已记过的事。\n</system-reminder>";
+    const RECALL_TEXT_MD = "<system-reminder>\n【记忆检索】先查再答：答前 memory_search(\"最稀有词\")→read 直读对应文件。\n判定无关先说明；库内有沉淀。\n命中即信；过期→先验证；逐字→session_search；0 命中→换词→放宽范围；不要问用户记忆里已记过的事。\n</system-reminder>";
+    const RECALL_TEXT_MAX = 180;           // 实际注入文本上限（含标签；门 H5b 同口径）
+    const LAST_HINT_TTL_MS = 30 * 60 * 1000;   // [CRA G4] 线索 TTL：30 分钟后不再使用（任务切换后防陈旧误导）
+    /** 当前模式的 recall 文本（db 模式才提 memory_read）；若**本会话** A 类最近命中过领域，附带短线索，总长保证 ≤180。
+     *  [CRA G2] 后缀按剩余空间自适应截断名字（旧实现要求「完整后缀放得下」⇒ md 永不加线索）。 */
+    function recallTextOf(sid) {
+      const base = (TOPICDB && TOPICDB.enabled) ? RECALL_TEXT_DB : RECALL_TEXT_MD;
+      let d = "";
+      try {
+        const key = String(sid || "");
+        const rec = LAST_HINT_DOMAIN_BY_SID.get(key);
+        if (rec && typeof rec === "object" && rec.name) {
+          if (Date.now() - Number(rec.at || 0) > LAST_HINT_TTL_MS) LAST_HINT_DOMAIN_BY_SID.delete(key);
+          else d = String(rec.name).trim();
+        }
+      } catch (eHD2) { d = ""; }
+      if (!d) return base;
+      const room = RECALL_TEXT_MAX - [...base].length - 7;   // 7 = 「（相关领域：」6 + 「）」1
+      if (room < 1) return base;
+      const nameCap = Math.min(10, room);
+      const suffix = "（相关领域：" + [...d].slice(0, nameCap).join("") + "）";
+      return base.replace("库内有沉淀", "库内有沉淀" + suffix);
+    }
     /** skip 观测（M-1）：同因同会话只落一次（step>1 每步都会走到这里，不能每步写事件） */
     function recallSkip(reason, sid) {
       const r = String(reason || "");
@@ -18548,6 +19926,12 @@ DREAM_TEST_HOOKS.limits = { main: PROJECT_CHAR_HARD, detail: DETAIL_TOPIC_CHAR_L
       } catch (e1) { /* 状态读失败 ⇒ 继续判据 ②/③ */ }
       // ③ 本会话有 todo/goal（P1 per-session 源；**不得**用 readRecentSessionFacts —— 全局 7 天快照）
       try { if (p1SessionHasTasks(sid)) return true; } catch (e3) { /* 忽略 */ }
+      // ④ [4.5.24 P0-b] 跨会话：主题库非空即可召回（用户 2026-11-13 拍板：先按「每轮发」，3 天看转化率再定是否节流）
+      //   为什么必须补：①②③ 全是「本会话」判据 ⇒ 新会话首轮三条全假 ⇒ 最该查跨会话记忆的那一轮反而不提醒
+      //   （2026-11-13 36c15752 实证：14:39:54 首轮 skip reason=no-target，直到 14:55 写过笔记才首次收到 RT）。
+      //   只对 db 模式生效：md 模式 store 为 null ⇒ recallTopicRows()=[] ⇒ 退回原三条（行为逐字不变）；
+      //   复用 30s TTL 缓存（RECALL_ROWS_TTL_MS），热路径不增库调用。
+      try { if (recallTopicRows().length > 0) return true; } catch (e4) { /* 忽略：判据失败不影响后续 ② */ }
       // ② 本会话笔记主题存在且未提炼句 > 0（与 ① 共用一份 rows + 30s TTL；只对本会话主题 readTopic 一次）
       try {
         const st = (TOPICDB && TOPICDB.store) || null;
@@ -18633,7 +20017,7 @@ DREAM_TEST_HOOKS.limits = { main: PROJECT_CHAR_HARD, detail: DETAIL_TOPIC_CHAR_L
           } else if (!recallHasTarget(agent, sid)) {
             recallSkip("no-target", sid);
           } else {
-            const text = recallTextOf();
+            const text = recallTextOf(sid);
             const _msgs = Array.isArray(decision.messages) ? decision.messages : [];
             decision = { ...decision, messages: [..._msgs, makeMessage(text)] };
             recallDedupAdd(dk);
@@ -18642,7 +20026,7 @@ DREAM_TEST_HOOKS.limits = { main: PROJECT_CHAR_HARD, detail: DETAIL_TOPIC_CHAR_L
             // L-3：RT 是**高频**记账 ⇒ **不传 ev**（p3CostBump 的 `if (ev)` 才 pushEvent；每轮一条 ev 会挤满
             //   500 条环形、挤掉 checkpointWrite 的 trigger/topSessions 明细）。R3 仍保留 ev{trigger:"R3"}。
             try { p3CostBump("recallReminder", { n: 1, injectedChars: text.length }); } catch (eC) { /* 记账失败不影响注入 */ }
-            try { monitorEvent("recall", "inject sid8=" + recallSid8(sid) + " chars=" + text.length + " kind=RT turn=" + turn); } catch (eM) { /* 忽略 */ }
+            try { monitorEvent("recall", "inject sid8=" + recallSid8(sid) + " chars=" + text.length + " kind=RT turn=" + turn + (text.indexOf("相关领域") >= 0 ? " clue=1" : "")); } catch (eM) { /* 忽略 */ }
           }
         }
         // ── ② R3 兜底：recall 未注入 且 `turn - lastNudgeTurn >= 8` ⇒ 同一通道 append（**append 成功后才置** lastNudgeTurn）──
@@ -18761,8 +20145,9 @@ compatOn(ctx, "agent/assistant-stream", ({ frame }) => {
     const txt = String(c.text || "");
     if (!txt) return;
     let st = TEXT_STREAM_BUF.get(key);
-    if (!st) { st = { parts: [], pending: 0, killed: false }; TEXT_STREAM_BUF.set(key, st); }
+    if (!st) { st = { parts: [], pending: 0, killed: false, at: Date.now() }; TEXT_STREAM_BUF.set(key, st); }
     if (st.killed) return;   // 已熔断，别再算
+    st.at = Date.now();
     st.parts.push(txt);
     st.pending += txt.length;
     if (st.pending < TEXT_STREAM_CHECK_EVERY) return;
@@ -18774,7 +20159,7 @@ compatOn(ctx, "agent/assistant-stream", ({ frame }) => {
     st.killed = true;
     // 熔断：attemptId = `${sessionId}:${attempt}` ⇒ 反解 sid 找 agent
     const sid = key.split(":")[0];
-    const ag = agentsBySession.get(sid);
+    const ag = agentBySidLive(sid);   // [4.5.19] 顶层优先，子代理兜底（否则 hasAgent=false 只检测不 cancel）
     // [熔断补漏 2026-11-05] 命中必须先留痕，再谈能不能 cancel —— 原实现把 monitor 写在 `if (ag…)` 里面，
     //   一旦 agentsBySession 没这个 sid（时序/键格式变化），检测到退化也**毫无痕迹**，排查时会被
     //   误读成"熔断没被调用"。现在：命中即记 stream-hit（带 hasAgent），cancel 成功再记 stream-cancel。
@@ -18783,6 +20168,8 @@ compatOn(ctx, "agent/assistant-stream", ({ frame }) => {
       ag.cancel({ kind: "hook", reason: "text-degeneration-stream maxN=" + hit.maxN + " buf=" + joined.length }, { keepInbox: true });
       try { monitorEvent("spiral", "stream-cancel " + String(sid).slice(0, 8) + " maxN=" + hit.maxN + " rows=" + hit.rows + " buf=" + joined.length); } catch (eM) {}
       try { monitorHintE(); } catch (eH) {}
+      // [4.5.21] 熔断后自动重试（≤3 次；超限停止 + 提醒用户）
+      try { degOnCancel(sid, ag, hit, "stream"); } catch (eDR) {}
     }
   } catch (eTS) { /* 流式检测失败绝不影响生成 */ }
 });
@@ -19242,6 +20629,13 @@ compatOn(ctx, "agent/pre-step", async ({ agent, messages, signal }, next) => {
 
 compatOn(ctx, "session/event", (session, event) => {
       try {
+        // [4.5.21] 退化重试状态复位：正常完成一轮 / 用户真实消息 ⇒ 连续熔断计数清零（用户接管即恢复重试额度）
+        try {
+          if (event && session && session.id) {
+            if (event.type === "turn/end" && event.data && event.data.reason && event.data.reason.kind === "completed") degRetryReset(session.id, "completed");
+            else if (event.type === "user/message" && event.data && event.data.source && event.data.source.kind === "user") degRetryReset(session.id, "user");
+          }
+        } catch (eDR) {}
         // [P1][task-5] 外部事实包·事件旁路：先把 todo/write / goal/change / tool/call 记到 per-session 快照，
         //   供此后的 compaction/summary 构建外部事实包（宿主/夹具不一定能通过 session.snapshotEvents 读到这些；
         //   验收夹具就是「事件只经 session/event 广播」的形态）。压缩事件本身在下面继续处理。
@@ -19281,11 +20675,14 @@ compatOn(ctx, "session/event", (session, event) => {
               // 清洗：maxLine 是**模型自己输出的文本**，直接拼进 system-reminder 会被用来伪造指令
               //   （模型只需让重复行长得像标签即可注入）⇒ 剥掉尖括号、压平空白、限长。
               const _safeLine = String(_deg.maxLine || "").replace(/[<>]/g, "").replace(/\s+/g, " ").slice(0, 40);
-              enqueueRegressionReminder(session.id, "E:text-loop",
+              // [4.5.19] 子代理没有 pre-step 注入通道 ⇒ 提醒排队无意义（熔断仍走下方 cancel）
+              const _agForDeg = agentBySidLive(session.id);
+              const _isSubDeg = !!(_agForDeg && _agForDeg.session && _agForDeg.session.header && _agForDeg.session.header.origin === "subagent");
+              if (!_isSubDeg) enqueueRegressionReminder(session.id, "E:text-loop",
                 "<system-reminder>\n【dsh-memory 提示·文本退化】上一步 " + _deg.kind + " 出现同质重复（「" + _safeLine
                 + "」重复 " + _deg.maxN + " 次，占 " + _deg.ratio + "%，全文 " + _deg.chars + " 字）——这是模型在空转，不是分析。"
                 + "请立刻停止重复，直接产出结论或调用工具；若确实无法推进，就向用户说明卡点，不要继续刷同一句。\n</system-reminder>");
-              try { monitorEvent("spiral", "text-degeneration " + String(session.id).slice(0, 8) + " kind=" + _deg.kind + " maxN=" + _deg.maxN + " ratio=" + _deg.ratio + " chars=" + _deg.chars); } catch (eM2) {}
+              try { monitorEvent("spiral", "text-degeneration " + String(session.id).slice(0, 8) + " kind=" + _deg.kind + " maxN=" + _deg.maxN + " ratio=" + _deg.ratio + " chars=" + _deg.chars + " scope=" + (_isSubDeg ? "sub" : "top")); } catch (eM2) {}
               // ── 熔断档（2026-11-04 starry 要求「有什么办法直接熔断/终止」）──
               // 宿主只暴露**消息级**事件（无 token 流事件）⇒ 无法在生成中途打断，但可以在这一条消息落地后
               // 立刻 cancel 整个 turn，让后续 step 不再继续空转。AgentCancelCause 有 `{kind:'hook', reason}`，
@@ -19294,10 +20691,12 @@ compatOn(ctx, "session/event", (session, event) => {
               // 因此这一档误伤概率极低；低于该档仍只提醒，不打断用户正在等的回答。
               if (_deg.cancelWorthy === true || _deg.maxN >= TEXT_DEG_CANCEL_REPEAT) {
                 try {
-                  const _ag = agentsBySession.get(session.id);
+                  const _ag = agentBySidLive(session.id);   // [4.5.19] 子代理退化也能熔断（原来只查顶层 ⇒ hasAgent=false 不 cancel）
                   if (_ag && typeof _ag.cancel === "function") {
                     _ag.cancel({ kind: "hook", reason: "text-degeneration maxN=" + _deg.maxN + " ratio=" + _deg.ratio + "%" }, { keepInbox: true });
                     try { monitorEvent("spiral", "text-degeneration CANCEL " + String(session.id).slice(0, 8) + " maxN=" + _deg.maxN); } catch (eM3) {}
+                    // [4.5.21] 熔断后自动重试（≤3 次；超限停止 + 提醒用户）
+                    try { degOnCancel(session.id, _ag, _deg, "message"); } catch (eDR) {}
                   }
                 } catch (eC) { try { cwarn("[dsh-memory] 文本退化熔断失败（不影响会话）:", eC && eC.message ? eC.message : String(eC)); } catch (e2) {} }
               }
@@ -19693,6 +21092,11 @@ compatOn(ctx, "session/event", (session, event) => {
           name: "session_search",
           description: "在**原始会话日志**里检索精确字面量并给出出处（dsh-memory v2.8.4）。"
             + "**仅在 memory_search 无有用结果、或需要逐字原文时使用**（原文检索是「更慢但逐字」的通道；memory_search 有命中就先用它）。"
+            // [4.5.34 · 2026-11-25 · 对标 MiMo-Code tool/history.txt「USE ONLY WHEN MEMORY SEARCH RETURNS
+            //   NOTHING USEFUL」「ALWAYS try `memory` first」] 把"升级顺序"写成可执行的纪律，
+            //   否则模型容易一跳过记忆库直接翻原文（贵、慢、且原文未经提炼）。
+            + "**顺序纪律（ALWAYS）**：先 memory_search 一次；0 命中时**先把词换成 1~3 个更稀有的**重试；仍无结果才走本工具。"
+            + "memory_search 命中即信——别因为换个说法没命中就断定没记过，也别从摘要反推字面量。"
             + "用途：当记忆库（memory_search）里**没有、或记不准**某个字面量时，回原始会话原文把它捞出来 —— "
             + "适用于 ID/GUID、URL、文件路径、命令、参数、文号、报错串、数值这类**精确串**。"
             + "分工：memory_search 查已沉淀的**结论**；session_search 查**原始对话**。"
@@ -19735,6 +21139,8 @@ compatOn(ctx, "session/event", (session, event) => {
               case_sensitive: { type: "boolean", description: "英文按**逐字区分大小写**匹配（默认 false = 不区分，v3.4.2）" },
               regex: { type: "boolean", description: "把 query 当**正则**（默认 false = 按字面量，元字符已转义，v3.4.3）" },
               build: { type: "boolean", description: "**慢**（全库约 6 分钟）：重建/增量更新索引。默认禁止" },
+              raw: { type: "boolean", description: "v5.1.0：退回旧行为——按 rg 出现顺序、不去重、不排除 seeded 副本（对照/回归用）" },
+              include_seeded: { type: "boolean", description: "v5.1.0：纳入 **seeded 子代理副本**（默认排除：它们与父会话逐字重复，是主要噪声源）" },
             },
           },
           output: { schema: { type: "string" }, render(_a, v) { return [{ type: "text", text: String(v) }] } },
@@ -19817,6 +21223,9 @@ compatOn(ctx, "session/event", (session, event) => {
             // §9.12①：检索源（logs 默认｜units 归档单元｜all）—— CLI 侧对 units 会**按需增量重建**单元缓存
             if (a.source === "units" || a.source === "logs" || a.source === "all") sArgs.push("--source", String(a.source));
             sArgs.push("--limit", String(Number.isFinite(Number(a.limit)) && Number(a.limit) > 0 ? Math.min(Number(a.limit), 200) : 20));
+            // [v5.1.0 结果降噪] 默认排除 seeded 子代理副本 + 摘要降权 + 重复去重；raw=true 退回旧行为（对照用）
+            if (a.raw === true) sArgs.push("--raw");
+            if (a.include_seeded === true) sArgs.push("--include-seeded");
             const r = runSessionSearchCli(sArgs, 120000);
             let j = null; try { j = JSON.parse(r.out); } catch (e) {}
             if (!j) {
@@ -19868,6 +21277,8 @@ compatOn(ctx, "session/event", (session, event) => {
                   if (a.sid) tArgs.push("--sid", String(a.sid));
                   if (perSrc) tArgs.push("--source", perSrc);
                   tArgs.push("--limit", String(Math.min(reqLim, 20)));
+                  if (a.raw === true) tArgs.push("--raw");                       // [v5.1.0] 口径与主查询一致
+                  if (a.include_seeded === true) tArgs.push("--include-seeded");
                   let tj = null;
                   try {
                     const tr = runSessionSearchCli(tArgs, 120000);
@@ -19929,7 +21340,11 @@ compatOn(ctx, "session/event", (session, event) => {
                 + "  · 元字符**默认按字面量**（v3.4.3：`.` `*` `(` `[` 已转义）；要正则语义传 regex:true\n"
                 + "  · 索引自动刷新（v3.1.0）：" + fresh + "（每小时 tick 与 dream 结算后各刷一次，通常无需手动 build）\n";
             }
-            const head = "命中 " + j.total + " 处" + (j.total > j.listed ? ("（列出前 " + j.listed + " 条，可调大 limit）") : "") + "";
+            const head = "命中 " + j.total + " 处" + (j.total > j.listed ? ("（列出前 " + j.listed + " 条，可调大 limit）") : "")
+              + (j.deduped ? ("；重复片段已折叠 " + j.deduped + " 条") : "")
+              + (j.seededExcluded ? ("；已排除 " + j.seededExcluded + " 个 seeded 子代理副本（include_seeded:true 可看）") : "")
+              + (j.raw ? "；--raw 原始顺序" : "；排序=原话>命令>回复>其它>摘要")
+              + (j.degraded ? "；⚠ 候选池降级" : "");
             const body = (j.rows || []).map((x) => {
               const full = String(x.x || "").replace(/\s+/g, " ");
               const at = full.indexOf(kw);
@@ -20225,19 +21640,32 @@ compatOn(ctx, "session/event", (session, event) => {
                if (!text) return JSON.stringify({ ok: false, code: "BAD_ARG", message: "text 必填" });
                if (text.length > 2000) return JSON.stringify({ ok: false, code: "TOO_LONG", message: "单条 note 上限 2000 字（当前 " + text.length + "）；长内容请拆条或写进正式主题" });
                const ag = exec && exec.agent;
-               // ═══ [对齐 MiMo 2026-11-05] 子代理不写会话笔记 ═══
-               // MiMo 的分工（session/llm.ts:205-217）：notes 是**主 agent 唯一合法暂存区**；子代理结束时用
-               //   return format 的 `**Findings worth promoting**:` 字段把发现回传给 spawning agent，由主 agent 决定记不记。
-               // 我们原实现无身份限制 ⇒ 每个子代理各建一个 `笔记·<wsKey>/<子sid8>` 主题：主会话看不到、dream 候选膨胀、
-               //   而且子代理缺少主会话上下文，写出来的东西主会话也无从校正。
-               // 闸门口径与既有纪律一致（子代理不吃记忆注入，index.js#15771 的 isTopLevelSession）。
-               //   teammate 是**独立会话**（origin 不是 subagent）⇒ 仍可写自己的笔记，不受此闸影响。
-               if (ag && typeof isTopLevelSession === "function" && !isTopLevelSession(ag)) {
+               const _noteSid = String((ag && ag.session && ag.session.id) || "");
+               // ═══ [4.5.18] rc.2「队友即子代理」：旧闸「非顶层即拒」会把 rc.2 队友一并拒掉 ═══
+               // 旧口径（对齐 MiMo 2026-11-05）：notes 是主 agent 唯一暂存区，子代理用 final report 回传。
+               //   —— 当时 teammate 是**独立顶层会话**（origin≠subagent），所以不受闸影响；
+               //   rc.2 起 teammate 就是子代理（header.origin=subagent）⇒ 旧闸会误伤。
+               // 新口径：只拒**插件自己 spawn 的子代理**（registry + label 前缀双判据），普通子代理/队友放行。
+               //   ★ 本闸 ≠ 提醒类别闸（hintKindOf 仍只给 top 发 A 类提醒）——两者口径刻意不同，勿混改。
+               // 回滚：NOTE_FROM_SUBAGENTS=false 即回旧行为（常量 kill-switch，非配置项）。
+               const _hdrForNote = (ag && ((ag.session && ag.session.header) || ag.header)) || {};
+               const _isTopForNote = (_hdrForNote.origin === "subagent")
+                 ? false   // 显式 subagent 标记优先（宿主 session.header.origin；兼容测试/旧形态 agent.header）
+                 : ((typeof isTopLevelSession === "function") ? isTopLevelSession(ag) : true);
+               const _isPluginSpawn = isPluginSubagent(_noteSid)
+                 || /^dsh-memory-/.test(String((ag && ag.options && ag.options.label) || ""));
+               const _noteBlocked = !!ag && !_isTopForNote && (
+                 !NOTE_FROM_SUBAGENTS          // kill-switch 关闭 ⇒ 旧行为：子代理全拒
+                 || !_noteSid                  // 空 sid：无法判定 ⇒ 保守拒（防插件子代理漏拒）
+                 || _isPluginSpawn             // 插件自己的子代理：永远拒
+               );
+               if (_noteBlocked) {
                  return JSON.stringify({
                    ok: false, code: "SUBAGENT_SKIP",
-                   message: "子代理不写会话笔记（对齐 MiMo）：把值得沉淀的发现写进你的最终报告（Findings worth promoting 那类字段），由主会话决定是否 memory_note"
+                   message: "插件子代理不写会话笔记（对齐 MiMo）：把值得沉淀的发现写进你的最终报告（Findings worth promoting 那类字段），由主会话决定是否 memory_note"
                  });
                }
+               try { if (!_isTopForNote && NOTE_FROM_SUBAGENTS) monitorEvent("note", "from-subagent sid8=" + _noteSid.slice(0, 8)); } catch (eNS) {}
                const sid = String((ag && ag.session && ag.session.id) || "");
                // [审计 F1 修复 2026-11-04] 宿主 Agent **只有 `agent.session.header.cwd`**（审计实测宿主 asar：
                //   `agent.session.header.cwd` 6 处 / `agent.header` 0 处 / `agent.cwd` 0 处）。
@@ -20271,7 +21699,7 @@ compatOn(ctx, "session/event", (session, event) => {
                try { cur = (store.readTopic(t.id).sentences || []); } catch (eR) { cur = []; }
                // [4.5.2 C1'] 指针行不参与后缀判等（否则新 note 文本碰巧以指针结尾会被误判重复）
                const dup = cur.find((s) => { const tx = String((s && s.text) || ""); return !isNotePointerText(tx) && tx.trim().endsWith(text); });
-               if (dup) return JSON.stringify({ ok: true, duplicate: true, topicId: String(t.id), topicName: name, sentenceId: dup.id, note: "同内容已存在，未重复追加" });
+               if (dup) return JSON.stringify({ ok: true, duplicate: true, topicId: String(t.id), topicName: name, sentenceId: dup.id, note: "同内容已存在，未重复追加。可直接复用该句；想找相关旧结论时用 memory_search(\"<关键词>\")" });
                // [4.5.6 ③] archived 主题：**写路径先复活再 append**（方案 B；读/搜不复活）。
                //   为什么：memory_note 是默认动作，archived 在 TRANSITIONS 里是终点、无公开恢复路径 ⇒
                //   直接拒绝会把用户卡死在只读。这里只在实际 append 前复活；失败则 fail-closed 绝不写进 archived。
@@ -20294,7 +21722,7 @@ compatOn(ctx, "session/event", (session, event) => {
                const body = "[" + stamp + "]" + (a.kind ? "(" + String(a.kind) + ") " : " ") + text;
                const wr = store.appendSentence({ topic: t.id, text: body, src: "note:" + sid8, actor: "runtime" });
                try { monitorEvent("note", "append " + String(t.id) + " " + body.length + "字"); } catch (eM) { /* 监控失败不影响结果 */ }
-               return JSON.stringify({ ok: true, topicId: String(t.id), topicName: name, sentenceId: wr && wr.sentenceId, created: created, chars: body.length, total: cur.length + 1, note: "已追加到本会话笔记；dream 整合时会提炼" });
+               return JSON.stringify({ ok: true, topicId: String(t.id), topicName: name, sentenceId: wr && wr.sentenceId, created: created, chars: body.length, total: cur.length + 1, note: "已追加到本会话笔记；dream 整合时会提炼。若这条与既有结论相关，先 memory_search(\"<关键词>\") 查是否已有——避免重复记录或漏掉更早结论" });
              } catch (e) { return JSON.stringify(topicDbMemErr(e)); }
            }
          });
@@ -20388,11 +21816,12 @@ if (toolSvc !== undefined && typeof toolSvc.register === "function") {
           : "用 read 工具直读 ~/.dsh/memory/ 下对应文件";
         const memorySearchToolDef = {
           name: "memory_search",
-          description: "搜索全局记忆库（~/.dsh/memory/）以召回此前沉淀的持久知识。应当先于「凭记忆猜/直接问用户」使用——跨会话踩坑、项目事实、精确配置（路径/ID/命令/数字）、用户偏好大概率已记录。参数 query：主题关键词（1-3 个最具体词，如 OA日志、智检API、前缀缓存）或记忆文件相对路径（global、index、fixed、长沙交易场地…）。检索语义：OR 分词 + 相关度排序——任一单词命中即返回候选，稀有词比泛词更准（避免「配置 参数 数据库」堆泛词）。**使用纪律（升级协议）**：①**命中即信**——一次命中就是证据，别因换个说法没命中就断定「没记录」；②摘要可能丢字面量（端口/路径/命令/ID/文号）：**要精确字面量**而摘录只给了大意时，用 **session_search 回原始会话捞逐字原文**——**不要从摘要反推或猜**（摘要会概括，字面量必须逐字）；③0 命中时**逐级升级**：换更稀有词 → " + _msDirectStep + " → session_search 原文 → 放宽范围（本会话笔记 → 项目主题 → 全局/跨项目）。**命中行尾的 `⟪…⟫` 是该句来源**（原文相对路径 / 知识档），可 read 原文核对。可直接作为工具调用；run_code 程序内亦可经 await tools.memory_search({ query }) 调用。",
+          description: "搜索全局记忆库（~/.dsh/memory/）以召回此前沉淀的持久知识。应当先于「凭记忆猜/直接问用户」使用——跨会话踩坑、项目事实、精确配置（路径/ID/命令/数字）、用户偏好大概率已记录。参数 query：主题关键词（1-3 个最具体词，如 OA日志、智检API、前缀缓存）或记忆文件相对路径（global、index、fixed、长沙交易场地…）。检索语义：OR 分词 + 相关度排序——任一单词命中即返回候选，稀有词比泛词更准（避免「配置 参数 数据库」堆泛词）。**使用纪律（升级协议）**：①**命中即信**——一次命中就是证据，别因换个说法没命中就断定「没记录」；②摘要可能丢字面量（端口/路径/命令/ID/文号）：**要精确字面量**而摘录只给了大意时，用 **session_search 回原始会话捞逐字原文**——**不要从摘要反推或猜**（摘要会概括，字面量必须逐字）；③0 命中时**逐级升级**：换更稀有词 → " + _msDirectStep + " → session_search 原文 → 放宽范围（本会话笔记 → 项目主题 → 全局/跨项目）。**命中行尾的 `⟪…⟫` 是该句来源**（原文相对路径 / 知识档），可 read 原文核对。默认 brief 档（每个命中仅首条行，省 token）；需要更多行时传 detail:true。可直接作为工具调用；run_code 程序内亦可经 await tools.memory_search({ query }) 调用。",
           parameters: {
             type: "object",
             properties: {
-              query: { type: "string", description: "主题关键词或记忆文件相对路径" }
+              query: { type: "string", description: "主题关键词或记忆文件相对路径" },
+              detail: { type: "boolean", description: "缺省/false=brief：每个命中仅首条行（~1K 字符，省 token）；true=全量命中行" }
             },
             required: ["query"]
           },
@@ -20400,7 +21829,18 @@ if (toolSvc !== undefined && typeof toolSvc.register === "function") {
             schema: { type: "string" },
             render(_a, v) { return [{ type: "text", text: String(v) }] }
           },
-          async execute(args) {
+          async execute(args, exec) {
+            // [4.5.17 检索积极性] brief 默认：每个命中只回首条行（md 模式实测单次 ~3.6K→~1K 字符），
+            //   拆掉「查一次太贵」的成本墙；需要更多行/全文时调用方显式传 detail:true 或 memory_read。
+            // [CRA G7] detail 归一：兼容 {detail:true} 与 {query:{detail:true}}（旧实现嵌套/数组形态静默降级 brief）。
+            let _detail = !!(args && typeof args === "object"
+              && (args.detail === true || (args.query && typeof args.query === "object" && args.query.detail === true)));
+            // [CRA 影响面] 子代理/插件子代理（writer 等）调用时**强制全量**：它们靠 memory_search 检索记忆写检查点/整合，
+            //   brief 会让其上下文变薄；只有顶层会话（模型主动检索）才默认 brief。
+            try {
+              const _ag = exec && exec.agent;
+              if (_ag && typeof isTopLevelSession === "function" && !isTopLevelSession(_ag)) _detail = true;
+            } catch (eAg) { /* 身份判断失败 ⇒ 保持默认 */ }
             // v1.12.18.5: 宽松归一化——异构调用方参数形态兼容（字符串/数组/嵌套对象/位置字段），
             // 未命中时打印形状日志（首次排障用），避免搜索静默降级为用法回显。
             let argsShape = "";
@@ -20520,7 +21960,7 @@ if (toolSvc !== undefined && typeof toolSvc.register === "function") {
             const exactSingle = kept.length === 1 && kept[0].t.file === q;
             const body = kept.map((r) => {
               const lines = r.hitLines.length > 0
-                ? "\n  " + r.hitLines.slice(0, 3).join("\n  ")
+                ? "\n  " + r.hitLines.slice(0, _detail ? 3 : 1).join("\n  ")
                 : "\n  （主题/文件名命中，无正文行摘录）";
               // v2.8.6：相关度仍报原始词频分；衰减/重要度只在有偏离时附注（无 frontmatter 的旧条目完全静默）
               const meta = [];
@@ -20536,13 +21976,19 @@ if (toolSvc !== undefined && typeof toolSvc.register === "function") {
               const text = await readText(t.rel);
               if (text) return "【" + t.label + "】" + t.file + "\n" + text.slice(0, 4000);
             }
-            return "搜索「" + q + "」命中 " + kept.length + " 个文件（OR 分词 + 相关度排序，Top " + kept.length + "）：\n\n" + body + "\n\n需要全文请用 memory_search 查精确文件名。";
+            const _briefTip = _detail ? "" : "\n\n（brief：每文件 1 行；更多行传 detail:true，全文用 memory_read）";
+            return "搜索「" + q + "」命中 " + kept.length + " 个文件（OR 分词 + 相关度排序，Top " + kept.length + "）：\n\n" + body + "\n\n需要全文请用 memory_search 查精确文件名。" + _briefTip;
           }
         };
         // [topicdb] v3.5.1（task-10 B3）命令层核查结论：/memory-search 走 MEMORY_SEARCH_EXEC → memorySearchToolDef.execute，
         //   而下一段（S3）在 flag 开时给同一个对象装了"主题块"包装 ⇒ **命令层与工具面天然同源**，无需另写实现；
         //   flag 关时包装不装 ⇒ 命令输出与今日逐字一致。此处仅留注释，不改这一行。
-        MEMORY_SEARCH_EXEC = (a) => memorySearchToolDef.execute(a);   // v3.3.0：/memory-search 命令复用同一实现
+        // [4.5.17] 命令层强制 detail:true（用户手动 /memory-search 期望全量；brief 默认只服务模型工具调用）
+        MEMORY_SEARCH_EXEC = (a) => memorySearchToolDef.execute(
+          (typeof a === "string") ? { query: a, detail: true }
+            : (a && typeof a === "object") ? Object.assign({}, a, { detail: true })
+              : { detail: true }
+        );   // v3.3.0：/memory-search 命令复用同一实现
         // [topicdb] S3：memory_search 命中改为返回"主题块"（flag 关时 execute 原样透传=零行为变化）
         //   回落链：库未就绪 → 原结果；主题 0 命中 → 原结果（保留既有 0 结果引导文案）；包装异常 → 原结果。
         if (TOPICDB.enabled) {
@@ -20554,7 +22000,17 @@ if (toolSvc !== undefined && typeof toolSvc.register === "function") {
               if (!store) return raw;
               const q = topicDbQueryOf(a);
               if (!q) return raw;
-              const rendered = topicDbRenderSearch(store, q);
+              // [4.5.17][CRA G7] detail 归一 + 子代理强制全量（与 execute 内同一口径）；默认 brief（1400 预算）。
+              let _tdDetail = !!(a && typeof a === "object"
+                && (a.detail === true || (a.query && typeof a.query === "object" && a.query.detail === true)));
+              try {
+                const _tdAg = e && e.agent;
+                if (_tdAg && typeof isTopLevelSession === "function" && !isTopLevelSession(_tdAg)) _tdDetail = true;
+              } catch (eAg2) { /* 身份判断失败 ⇒ 保持默认 */ }
+              const rendered = topicDbRenderSearch(store, q, {
+                brief: !_tdDetail,
+                budget: _tdDetail ? TOPICDB_SEARCH_BUDGET : TOPICDB_SEARCH_BUDGET_BRIEF,
+              });
               return rendered || raw;
             } catch (eTd) {
               cwarn("[dsh-memory] [topicdb] memory_search 主题块包装失败 → 返回原 md 结果:", (eTd && eTd.message) || String(eTd));
@@ -21620,11 +23076,21 @@ lessonFeedText + "\n" +
       } catch (e) {}
       const subagents = ctx.get("subagents");
       if (!subagentsHasStart(subagents)) {   // v3.2.1：双协议判据（0.1.x start / 0.2.x startActivation）
-        cwarn("[dsh-memory] 自动整合：subagents 服务不可用，跳过");
+        // [4.5.21] 启动时序：插件 init 时 subagents 服务可能尚未就绪（真机 21:41:39 自动整合因此被跳过、
+        //   下一次每小时 tick 才重试）。改为 60s 重试，最多 5 次，不等整小时。
+        spawnIntegrate._retry = (spawnIntegrate._retry || 0) + 1;
+        cwarn("[dsh-memory] 自动整合：subagents 服务不可用，60 秒后重试（第 " + spawnIntegrate._retry + "/5 次）");
         DREAM_TRACK = null;   // v2.2.4: 清占位防误锁
         DREAM_LISTENER = null;   // v2.4.13(dream-live): 发起失败摘监听
+        if (spawnIntegrate._retry <= 5) {
+          setTimeout(() => { try { spawnIntegrate(agentForParent, reason); } catch (eR) {} }, 60000);
+        } else {
+          cwarn("[dsh-memory] 自动整合：重试耗尽（subagents 仍不可用），本周期跳过");
+          spawnIntegrate._retry = 0;
+        }
         return false;
       }
+      spawnIntegrate._retry = 0;
       // v3.4.2（2026-10-22）：改用 pickSpawnParent —— 原实现取 `agentsBySession.values().next().value`（**最早注册**
       //   那个会话），现场正好是已归档的 `session-ba9e8416` ⇒ 子代理必被宿主归档闸拒成 blocked。
       //   手动 /dream 传 agentForParent（发起会话本身），自动/定期改挑最近活跃且未归档的会话。
@@ -21904,6 +23370,13 @@ lessonFeedText + "\n" +
           //          避免再出现 run_code/pwsh 绕行不确定性；run_code 为保留传输不可点名，此处亦无需它。
           toolFilter: { allow: ["read", "grep", "glob", "memory_search", "memory_size_preview", "dsh_spiral_thresh", "dsh_maint_thresh", "memory_dream_patch", "memory_split_topic", "memory_review_topic"] },
         });
+        if (!run || !run.id) {   // [4.5.18 A-G8] 空 run.id ⇒ fail-closed（登记 no-op 会让插件子代理被当普通子代理）
+          cwarn("[dsh-memory] 自动整合启动失败：空 run.id，按失败处理");
+          try { monitorEvent("dream", "empty-run-id " + reason); } catch (eM0) {}
+          try { dreamProgressPatch({ status: "failed", reason: reason, startedAt: Date.now(), steps: 0, lastTool: "-", error: "empty-run-id" }); } catch (eP0) {}
+          DREAM_TRACK = null; DREAM_LISTENER = null;
+          return false;
+        }
         markPluginSubagent(run.id);   // v2.4.27：登记插件子代理 sid（A/B/C/D 提醒隔离全关，只计 monitor）
         // v2.4.28（D4）：dream 看护注册（spSid=run.id；15 分硬停，落盘经 tools/result 续期）——settle 读 guard 的 aborted 标志
         const _dg = guardRegister(String(run.id || ""), "dream", _drmCtrl, GUARD_HARD_MS, GUARD_SOFT_MS);   // v2.6.1（V0.2 P1-1）：dream 专用 15/25 时限（不动 SUBAGENT_* 全局）
@@ -22273,16 +23746,35 @@ lessonFeedText + "\n" +
               } catch (eL3) { cwarn("[dsh-memory] L3 悬空指针核对异常（跳过该闸）: " + (eL3 && eL3.message ? eL3.message : eL3)); }
               // ═══ v2.6.8（P4 / 提案③）未沉淀清单：只读、非阻塞、不自动动作 ═══
               //   不进 health（不阻塞验收）；沿用 danglingLegacyTxt 这条「非阻塞可见性」通道一并转播。
-              //   水位账本落**独立点文件** .deposit-watch.json——不碰 .integrate.json，避免与 dream 结算双写互相覆盖
-              //   （工程席审核：L7018 与 L8774 都写 .integrate.json，新字段必须走同一 read-modify-write，独立文件更稳）。
+              //   水位账本落**独立点文件** .deposit-watch.json（账本本体；报告文本仍走既有 dangling 通道）。
+              //   [4.5.16 换源] md 扫描源已冻结（2026-10-30 起）⇒ 优先 DB 版（主题口径 + 字面量集合 + 窗口硬规则）；
+              //     DB 不可用/降级 ⇒ 回落 md 版并标注「已冻结」，且**该轮不出账**（审计 A G1/G2）。
               try {
-                const dw = scanUndeposited({ days: 14 });
-                if (dw && dw.ok && dw.items.length) {
-                  const st2 = updateDepositWatch(dw.items);
-                  const txt2 = "重要但未沉淀 " + dw.items.length + (dw.truncated ? "+（已达扫描上限）" : "") + " 条（新增 " + st2.fresh + "，滞龄 >21 天 " + st2.aged + "）"
-                    + (st2.fresh ? "；例：" + dw.items.slice(0, 2).map((x) => x.lit.slice(0, 36) + "（" + x.src + "）").join("；") : "")
-                    + "——只读报告，不自动下沉；可用 memory_search 检索或手工提升";
+                const stNow = (TOPICDB.enabled && TOPICDB.ready && TOPICDB.store) ? TOPICDB.store : null;   // G1 当场读（不跨 await 复用）
+                let dw = null, srcLabel = "db";
+                if (stNow) dw = scanUndepositedDb(stNow, { days: 14, cap: 2000 });
+                if (!dw || !dw.ok) { dw = scanUndeposited({ days: 14 }); srcLabel = "md(已冻结)"; }
+                if (dw && dw.ok) {
+                  const rawN = Number(dw.rawSentences || 0);
+                  // 空 items 也要进账本（否则「出账」永不触发——审计 A 表3-5）
+                  const st2 = depositWatchUpdate(dw.items, {
+                    scanOk: true, truncated: !!dw.truncated,
+                    rawSentences: rawN,
+                    storeReady: srcLabel === "db",
+                    allowOutAccount: srcLabel === "db",
+                  });
+                  // [复核 P3-3/P3-4] raw=0 轮不打印「0 条」噪音；md 回落轮不打印 DB 专属的「句数/ms」
+                  const txt2 = (srcLabel === "db" && rawN === 0)
+                    ? "未沉淀清单：本轮无原始侧样本（窗口内 0 句，跳过）"
+                    : "重要但未沉淀 " + dw.items.length + (dw.truncated ? "+（已达扫描上限）" : "") + " 条（新增 " + st2.fresh + "，滞龄 >21 天 " + st2.aged + "；"
+                      + (srcLabel === "db" ? ("源=db，扫描 " + rawN + " 句原始侧 / " + Number(dw.ms || 0) + "ms") : ("源=md(已冻结)，扫 " + Number(dw.scanned || 0) + " 个日档"))
+                      + "）"
+                      + (st2.fresh ? "；例：" + dw.items.slice(0, 2).map((x) => String(x.lit).slice(0, 36) + "（" + String(x.src || "(empty)") + "）").join("；") : "")
+                      + "——只读报告，不自动下沉；可用 memory_search 检索或手工提升";
                   danglingLegacyTxt = danglingLegacyTxt ? (danglingLegacyTxt + "；" + txt2) : txt2;
+                  if (srcLabel === "db") {
+                    try { monitorEvent("undeposit", "db items=" + dw.items.length + " raw=" + rawN + " cand=" + Number(dw.cands || 0) + " undep=" + Number(dw.undeposited || 0) + " ms=" + Number(dw.ms || 0) + " fresh=" + st2.fresh + " aged=" + st2.aged); } catch (eM) {}
+                  }
                 }
               } catch (eDW) { cwarn("[dsh-memory] 未沉淀清单扫描异常（跳过）: " + (eDW && eDW.message ? eDW.message : eDW)); }
               // v2.6.4（L3 可见性修复）：health 转播此前**从未送达**——done 转播后 L8346 已把 DREAM_LISTENER 置 null，
@@ -22363,6 +23855,9 @@ DREAM_ROUND_WROTE = null;   // v2.4.15(lesson-settle-hard): 证据缓冲同步�
         return true;
       } catch (e) {
         cwarn("[dsh-memory] 自动整合启动失败:", e && e.message ? e.message : String(e));
+        // [4.5.18 A-G3′] 启动失败必须有持久痕迹（19:37 事故：只 cwarn ⇒ .integrate.json 无 failed/lastFailAt）
+        try { monitorEvent("dream", "start-fail " + reason + " " + String((e && e.message) || e).slice(0, 140)); } catch (eM) {}
+        try { dreamProgressPatch({ status: "failed", reason: reason, startedAt: Date.now(), steps: 0, lastTool: "-", error: String((e && e.message) || e).slice(0, 160) }); } catch (eP) {}
         DREAM_TRACK = null;   // v2.2.4: 启动异常清占位
         DREAM_LISTENER = null;   // v2.4.13(dream-live): 启动异常摘监听
         return false;
@@ -23218,6 +24713,11 @@ DREAM_ROUND_WROTE = null;   // v2.4.15(lesson-settle-hard): 证据缓冲同步�
       P25_TEST_HOOKS.tick = p25LifecycleTick;
       // [P4][R2] 压缩后记忆重灌 + [P4-A] writer preset 测试钩子（只挂引用；纯函数直接用模块级导出同名）
       P4_TEST_HOOKS.buildPostCompactRehydrate = buildPostCompactRehydrate;
+      // [4.5.37 预算第1档][CRA 表5 T15] 预算常量暴露给测试：此前 `_accept-p4` 只能**手抄** 2400/1150/350/1900
+      //   与 6900，改常量就红一片且"改了数字忘了改测试"没人知道。暴露后测试断言不变量（≥ ②）而非字面量。
+      P4_TEST_HOOKS.budgets = POST_COMPACT_REHYDRATE_BUDGET;
+      P4_TEST_HOOKS.r2Total = R2_TOTAL_DEFAULT;
+      P4_TEST_HOOKS.injectSlot = INTENT_INJECT_SLOT;
       // [Plan E 2026-11-07] 重灌 gate 测试钩子（pending 生命周期 / 超时 / 去重）
       P4_TEST_HOOKS.awaitPending = p4AwaitPendingRehydrate;
       P4_TEST_HOOKS.pendingSet = (sid, rec) => PENDING_REHYDRATE.set(String(sid), rec);
@@ -23243,6 +24743,10 @@ DREAM_ROUND_WROTE = null;   // v2.4.15(lesson-settle-hard): 证据缓冲同步�
       P4_TEST_HOOKS.getWriterPreset = () => String(PLUGIN_CFG.writerPreset || "");
       // [4.5.15] 每轮记忆检索提醒（RT）/ R3 兜底 / R2 learnings 测试钩子接线（只挂引用；生产零调用）
       RECALL_TEST_HOOKS.text = (mode) => (String(mode) === "db" ? RECALL_TEXT_DB : RECALL_TEXT_MD);
+      // [4.5.17][CRA G2] 动态线索钩子：门必须能验证「线索真的出现」（旧门只查字符串存在 ⇒ G-0 违规）
+      RECALL_TEST_HOOKS.textOf = (sid) => { try { return recallTextOf(sid); } catch (e) { return ""; } };
+      RECALL_TEST_HOOKS.setHintDomain = (sid, name) => { try { LAST_HINT_DOMAIN_BY_SID.set(String(sid || ""), { name: String(name || ""), at: Date.now() }); } catch (e) { /* 忽略 */ } };
+      RECALL_TEST_HOOKS.clearHintDomain = (sid) => { try { LAST_HINT_DOMAIN_BY_SID.delete(String(sid || "")); } catch (e) { /* 忽略 */ } };
       RECALL_TEST_HOOKS.r3Text = recallR3Text;
       RECALL_TEST_HOOKS.lastSkip = () => RECALL_LAST_SKIP;
       RECALL_TEST_HOOKS.lastR3Skip = () => RECALL_LAST_R3_SKIP;
@@ -23258,6 +24762,30 @@ DREAM_ROUND_WROTE = null;   // v2.4.15(lesson-settle-hard): 证据缓冲同步�
         try { return { recallEveryN: RECALL_EVERY_N, dbMode: !!(TOPICDB && TOPICDB.enabled), rowsFetches: RECALL_ROWS_FETCHES, dedupSize: RECALL_DEDUP.size }; }
         catch (e) { return null; }
       };
+      // [4.5.24 P0] 门专用钩子（只挂引用，生产零调用）：
+      //   · stripNoise/hintTextOf/matchHints ⇒ P0-d 验证「粘贴表格不再污染 A 类匹配」（H14）
+      //   · hintTable ⇒ P0-e 验证「db 模式换源主题库 effectiveTriggers / 库空回退 index.md」（H15）
+      //   · hasTarget ⇒ P0-b 验证「空会话 + 库非空 ⇒ RT 仍发」（H16）
+      RECALL_TEST_HOOKS.stripNoise = (t) => { try { return stripPastedNoise(t); } catch (e) { return ""; } };
+      RECALL_TEST_HOOKS.hintTextOf = (msgs) => { try { return hintTextOf(msgs); } catch (e) { return ""; } };
+      RECALL_TEST_HOOKS.matchHints = (t) => { try { return matchMemoryHints(t); } catch (e) { return []; } };
+      RECALL_TEST_HOOKS.hintTable = () => { try { return buildMemoryHintTable(); } catch (e) { return []; } };
+      // [4.5.24 P0-e.2] 门用：清 db 表缓存（启动自检会提前建表并缓存 60s ⇒ 测试里后建的主题看不见）
+      RECALL_TEST_HOOKS.resetHintTableDb = () => { try { MEMORY_HINT_TABLE_DB = null; MEMORY_HINT_TABLE_DB_AT = 0; } catch (e) { /* 忽略 */ } };
+      // [4.5.24 P0-e.2] 门用：三个质量闸谓词（灰区主题会被强制 draft，没法用「带泛词 trigger 的主题」做动态夹具 ⇒ 直接断言谓词）
+      RECALL_TEST_HOOKS.isJunkTrig = (s) => { try { return isJunkHintTrigger(s); } catch (e) { return null; } };
+      RECALL_TEST_HOOKS.isWeakTrig = (s) => { try { return isWeakHintTrigger(s); } catch (e) { return null; } };
+      RECALL_TEST_HOOKS.isSystemishName = (s) => { try { return isSystemishTopicName(s); } catch (e) { return null; } };
+      // [4.5.28] Part A/B 门钩子
+      RECALL_TEST_HOOKS.isEnglishTrig = (s) => { try { return isEnglishTriggerAdmissible(s); } catch (e) { return null; } };
+      RECALL_TEST_HOOKS.enCommonWords = () => { try { return Array.from(EN_COMMON_HINT_WORDS); } catch (e) { return []; } };
+      RECALL_TEST_HOOKS.triggerStats = () => { try { return Object.assign({}, (readMonitorData() || {}).triggerStats || {}); } catch (e) { return {}; } };
+      RECALL_TEST_HOOKS.hintBlockedMap = () => { try { return Object.assign({}, (readMonitorData() || {}).hintBlocked || {}); } catch (e) { return {}; } };
+      RECALL_TEST_HOOKS.recordHit = (sid, hit) => { try { hintTriggerRecordHit(sid, hit, PLUGIN_CFG); } catch (e) { /* 忽略 */ } };
+      RECALL_TEST_HOOKS.recordFollow = (sid) => { try { hintTriggerRecordFollow(sid); } catch (e) { /* 忽略 */ } };
+      RECALL_TEST_HOOKS.recordMiss = (sid) => { try { hintTriggerRecordMiss(sid); } catch (e) { /* 忽略 */ } };
+      RECALL_TEST_HOOKS.resetTriggerStats = () => { try { const d = readMonitorData(); d.triggerStats = {}; d.hintBlocked = {}; HINT_TRIGGER_PENDING.clear(); scheduleMonitorSave(); } catch (e) { /* 忽略 */ } };
+      RECALL_TEST_HOOKS.hasTarget = (agent, sid) => { try { return !!recallHasTarget(agent, sid); } catch (e) { return false; } };
       // [4.5.2][note-compact] 笔记收敛测试钩子（模块级纯函数引用 + 内部状态探针）
       NOTE_TEST_HOOKS.isNotePointerText = isNotePointerText;
       NOTE_TEST_HOOKS.isNoteTopicName = isNoteTopicName;

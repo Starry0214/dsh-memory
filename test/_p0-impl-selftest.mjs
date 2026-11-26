@@ -261,8 +261,8 @@ if (store) {
     try { const j = JSON.parse(fs.readFileSync(integPath, "utf8")); return Array.isArray(j.intentRetry) ? j.intentRetry : []; } catch (e) { return []; }
   };
   const VALID = "## 本次目标\n- 补火成功 " + "P0-RETRY-OK-2b9c" + "\n\n## 下一步行动\n- 无\n\n## 关键结论\n- 无";
-  const failStart = async () => ({ result: { output: [], stopReason: "completed" } });
-  const okStart = async () => ({ result: { output: [{ type: "text", text: VALID }], stopReason: "completed" } });
+  const failStart = async () => ({ id: "stub-fail-" + Date.now(), result: { output: [], stopReason: "completed" } });
+  const okStart = async () => ({ id: "stub-ok-" + Date.now(), result: { output: [{ type: "text", text: VALID }], stopReason: "completed" } });
   const origStart = fx.subagents.start;
 
   // C1：失败 ⇒ 入队 + 未进去重集

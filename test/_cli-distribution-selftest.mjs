@@ -17,7 +17,23 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN = path.resolve(here, "..");
 const REPO_CLI = path.join(PLUGIN, "tools", "session-search.mjs");
 const MANIFEST = path.join(PLUGIN, "install-manifest.json");
-const ZIP = path.join(PLUGIN, "payload", "dsh-memory-4.5.3.zip");
+// [4.5.31] ZIP 与期望版本**不再硬编码**：原先把 `payload/dsh-memory-4.5.3.zip` 与 `"5.0.0"` 写死，
+//   于是每次发版都会让 C 组整体误红（旧 zip 的 sha 与新 manifest 对不上 ⇒ 安装器正确拒装 ⇒ exit=1）。
+//   正确口径：**从 install-manifest.json 读它自己记录的 zip 名**，期望版本从 repo 的 CLI 现读。
+//   ⇒ 门锁的是"manifest 与产物自洽、安装器按 manifest 校验"，而不是某个具体版本号。
+function manifestZipPath() {
+  try {
+    const m = JSON.parse(fs.readFileSync(MANIFEST, "utf8"));
+    if (m && m.zip && m.zip.name) return path.join(PLUGIN, "payload", m.zip.name);
+  } catch (e) {}
+  return path.join(PLUGIN, "payload", "dsh-memory-4.5.3.zip");   // 兜底：manifest 缺失时的历史行为
+}
+const ZIP = manifestZipPath();
+const EXPECT_CLI_VERSION = (() => {
+  try { const m = /const CLI_VERSION = "([^"]+)"/.exec(fs.readFileSync(path.join(PLUGIN, "tools", "session-search.mjs"), "utf8")); return m ? m[1] : ""; }
+  catch (e) { return ""; }
+})();
+const EXPECT_PLUGIN_VERSION = (() => { try { return fs.readFileSync(path.join(PLUGIN, "version.txt"), "utf8").trim(); } catch (e) { return ""; } })();
 const INSTALL_PS1 = path.join(PLUGIN, "install.ps1");
 let pass = 0;
 const fails = [];
@@ -63,14 +79,19 @@ const writeCli = (p, ver, valid) => {
 // ── A. payload 清单含 CLI ─────────────────────────────────────────────
 try {
   ok(fs.existsSync(REPO_CLI), "A1 repo 内置副本存在：tools/session-search.mjs", (fs.statSync(REPO_CLI).size) + "B");
-  ok(cliVersionOf(REPO_CLI) === "5.0.0", "A2 内置副本带 CLI_VERSION=5.0.0（安装器/插件据此比较）", cliVersionOf(REPO_CLI));
+  ok(cliVersionOf(REPO_CLI) === EXPECT_CLI_VERSION && !!EXPECT_CLI_VERSION, "A2 内置副本带 CLI_VERSION=" + EXPECT_CLI_VERSION + "（安装器/插件据此比较）", cliVersionOf(REPO_CLI));
   execFileSync(process.execPath, ["--check", REPO_CLI], { stdio: "ignore" });
   ok(true, "A3 内置副本 node --check 通过");
   const listOut = execFileSync(process.execPath, [path.join(PLUGIN, "tools", "sync-payload.mjs"), "--list"], { encoding: "utf8" });
-  ok(/tools\/session-search\.mjs/.test(listOut) && /---- 21 files/.test(listOut), "A4 payload 清单含 CLI 且 20 → 21 文件", (listOut.match(/---- .* files/) || [""])[0]);
-  const man = JSON.parse(fs.readFileSync(MANIFEST, "utf8"));
+  // [4.5.31] 文件数不再硬编码（原写死"21 files"）：改为「清单里确实有 CLI，且文件数 == manifest 里的条目数」——
+  //   后者才是真正要锁的不变量（payload 清单与 manifest 必须同口径），硬编码数字只会随每次加文件误红。
+  const listFiles = (() => { const m = /---- (\d+) files/.exec(listOut); return m ? Number(m[1]) : 0; })();
+  const manForCount = JSON.parse(fs.readFileSync(MANIFEST, "utf8"));
+  ok(/tools\/session-search\.mjs/.test(listOut) && listFiles > 0 && listFiles === (manForCount.files || []).length,
+    "A4 payload 清单含 CLI，且清单文件数与 manifest 一致", "清单 " + listFiles + " / manifest " + (manForCount.files || []).length);
+  const man = manForCount;
   const cliEntry = (man.files || []).find((f) => f.path === "tools/session-search.mjs");
-  ok(!!cliEntry && cliEntry.bytes === fs.statSync(REPO_CLI).size && cliEntry.version === "5.0.0", "A5 manifest 含 CLI 条目（bytes/version 正确）", JSON.stringify(cliEntry));
+  ok(!!cliEntry && cliEntry.bytes === fs.statSync(REPO_CLI).size && cliEntry.version === EXPECT_CLI_VERSION, "A5 manifest 含 CLI 条目（bytes/version=" + EXPECT_CLI_VERSION + " 正确）", JSON.stringify(cliEntry));
   const crypto = await import("node:crypto");
   const sha = crypto.createHash("sha256").update(fs.readFileSync(REPO_CLI)).digest("hex");
   ok(cliEntry && cliEntry.sha256 === sha, "A6 manifest CLI sha256 与 repo 副本一致");
@@ -138,7 +159,7 @@ try {
     const entry = (man.files || []).find((f) => f.path === "tools/session-search.mjs");
     const crypto2 = await import("node:crypto");
     const freshSha = fs.existsSync(freshCli) ? crypto2.createHash("sha256").update(fs.readFileSync(freshCli)).digest("hex") : "";
-    ok(!!entry && freshSha === entry.sha256 && cliVersionOf(freshCli) === "5.0.0", "C2c 新装 CLI sha256 与 manifest 一致且 v5.0.0", cliVersionOf(freshCli));
+    ok(!!entry && freshSha === entry.sha256 && cliVersionOf(freshCli) === EXPECT_CLI_VERSION, "C2c 新装 CLI sha256 与 manifest 一致且 v" + EXPECT_CLI_VERSION, cliVersionOf(freshCli));
     ok(/session-search CLI/.test(rf.out), "C2d 安装器输出报 session-search CLI 就位行");
     // C3 CheckOnly 显式检查项
     const rc = spawnSync("pwsh", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", INSTALL_PS1, "-CheckOnly", "-LocalPayload", ZIP, "-ProfileName", "web"], { encoding: "utf8", timeout: 180000, env: Object.assign({}, process.env, { DSH_HOME: homeFresh }) });

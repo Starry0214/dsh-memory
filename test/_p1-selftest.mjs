@@ -306,6 +306,14 @@ if (store) {
   ok(/EXTERNAL_FACT_IDS\.has\(String\(compactionId\)\)/.test(src) && /p1NoteExternalFactId\(compactionId\)/.test(src), "E3 接线：同 compactionId 幂等（Set 判定 + 记录）");
   // [P4-R2] 压缩事件回调改为 async（要 await 记忆重灌取数），仍在 setTimeout(0) 内且事实包构建在回调体前段。
   ok(/setTimeout\(async \(\) => \{[\s\S]{0,1600}collectExternalFacts/.test(src), "E4 接线：外部事实包构建/注入在 setTimeout(0) 内（P4：async 回调）");
+  // [4.5.34 · 2026-11-25 · 对标 MiMo-Code] 事实包头部必须写明"已在上下文里、别整文件重读、用精确定位"与 verify-before-act
+  ok(/const header = "【外部事实包/.test(src) && src.indexOf("这些内容已经在你上下文里") >= 0 && src.indexOf("不要整文件重读") >= 0,
+    "E5 事实包头含「已在上下文里 / 不要整文件重读 / 用 grep·memory_search 精确定位」（MiMo Active recall 对齐）");
+  ok(src.indexOf("写入那一刻") >= 0 && src.indexOf("动手前先核实") >= 0,
+    "E6 事实包头含 verify-before-act（记忆条目是写入时刻的说法）");
+  // [4.5.34] session_search 描述必须有"先记忆、0 命中换稀有词重试、仍无才翻原文"的顺序纪律
+  ok(src.indexOf("顺序纪律（ALWAYS）") >= 0 && src.indexOf("00 命中") < 0 && src.indexOf("仍无结果才走本工具") >= 0,
+    "E7 session_search 描述含升级顺序纪律（ALWAYS 先 memory_search）");
 }
 
 // ── 收尾 ──

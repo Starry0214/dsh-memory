@@ -45,8 +45,10 @@ try { process.setMaxListeners(0); } catch (e) { }
 const LEARN_HEAD = "【累积学习";
 const CP_HEAD = "【检查点续接";
 const SEG_MAX = 900;
-const R2_TOTAL = 6900;
-const CP_BODY_MAX = 2400;
+// [4.5.37 预算第1档] 不再手抄 6900 / 2400：从**源码**里解析单一真源，档位升级时自动跟随
+//   （CRA 表5 T13：手抄的字面量让本门在"调预算"时必然腐烂，且腐烂方式是"看似绿、其实没测饱和点"）。
+const R2_TOTAL = Number((SRC.match(/const R2_TOTAL_DEFAULT = (\d+);/) || [])[1] || 6900);
+const CP_BODY_MAX = Number((SRC.match(/const INTENT_INJECT_SLOT = (\d+);/) || [])[1] || 2400);
 
 const TITLES = ["本次目标", "当前状态", "下一步行动", "关键结论", "文件与代码", "错误与修复", "任务与待办", "未决问题"];
 /** 造 8 节合法检查点（mark 打在各节首行；size 控制每节填充量） */
@@ -210,7 +212,7 @@ const { agent } = mkAgent("session-" + OWN_S8, { cwd: "C:\\r415\\ws" });
     //   对照（rebuildLearnings=false）用于量四段块并证明各段卡满 cap。
     const MAX_WS = WS, MAX_OWN = "a1111111";
     const seedMax = (h) => {
-      fs.writeFileSync(path.join(h.mem, "sessions", todayStr() + ".md"), "C".repeat(2400), "utf8");
+      fs.writeFileSync(path.join(h.mem, "sessions", todayStr() + ".md"), "C".repeat(CP_BODY_MAX), "utf8");
       const pdir = path.join(h.mem, "projects");
       const display = "长沙交易场地智能化系统升级改造（大模型应用）项目";   // 24 字（真实长项目名量级；段头随之变长）
       fs.writeFileSync(path.join(pdir, "_index.json"), JSON.stringify({
@@ -254,12 +256,12 @@ const { agent } = mkAgent("session-" + OWN_S8, { cwd: "C:\\r415\\ws" });
     if (C.ready) { seedMax(C.h); seedMaxTopics(C); ctl = await C.mod.__p4Hooks.buildPostCompactRehydrate(maxAgent); }
     const ctlText = (ctl && ctl.text) || "";
     const ctlCp = segBody(ctlText, CP_HEAD), ctlPj = segBody(ctlText, "【项目记忆"), ctlPf = segBody(ctlText, "【用户画像"), ctlNote = segBody(ctlText, "【会话笔记");
-    R.ok(ctlCp.length === 2400, "L4a 真饱和对照：检查点段体卡满 2400（cap）", "len=" + ctlCp.length);
+    R.ok(ctlCp.length === CP_BODY_MAX, "L4a 真饱和对照：检查点段体卡满注入槽（cap）", "len=" + ctlCp.length + " slot=" + CP_BODY_MAX);
     R.ok(ctlPj.length === 1150, "L4b 真饱和对照：项目段体卡满 1150（cap）", "len=" + ctlPj.length);
     R.ok(ctlPf.length === 350, "L4c 真饱和对照：画像段体卡满 350（cap）", "len=" + ctlPf.length);
     R.ok(ctlNote.length > 1800 && ctlNote.length <= 1900, "L4d 真饱和对照：笔记段体 ≤1900 cap（实测 1899，尾部优先单长句）", "len=" + ctlNote.length);
     R.ok(ctlText.length < R2_TOTAL && ctlText.length + 2 + SEG_MAX > R2_TOTAL,
-      "L4e 真饱和对照：四段块 <6900，但 +learnings（≤900）必然 >6900（即饱和窗口真实存在）", "four=" + ctlText.length);
+      "L4e 真饱和对照：四段块 < R2_TOTAL，但 +learnings（≤900）必然 > R2_TOTAL（即饱和窗口真实存在）", "four=" + ctlText.length + " r2=" + R2_TOTAL);
     // 真饱和：learnings 开、**不传 budget** ⇒ 总长 >6900 ⇒ 第一刀砍 learnings
     const M = await bootDb("maxsat", {}, seedMax);
     R.ok(M.ready, "L4-1 前置：真饱和实例主题库就绪", M.ready ? "ready" : "not-ready");
@@ -268,12 +270,12 @@ const { agent } = mkAgent("session-" + OWN_S8, { cwd: "C:\\r415\\ws" });
     const text2 = (r2 && r2.text) || "";
     const dropped2 = (r2 && r2.dropped) || [];
     R.ok(!threw2 && !!r2, "L4f 真饱和 build 不抛（无 opts.budget）", threw2 ? "threw=" + threw2.message : "chars=" + (r2 && r2.chars));
-    R.ok(dropped2.indexOf("learnings") >= 0, "L4g ★ 真饱和（四段满+learnings>6900）⇒ dropped 含 \"learnings\"（第一刀）", JSON.stringify(dropped2));
+    R.ok(dropped2.indexOf("learnings") >= 0, "L4g ★ 真饱和（四段满 + learnings 超 R2_TOTAL）⇒ dropped 含 \"learnings\"（第一刀）", JSON.stringify(dropped2));
     R.ok(dropped2.indexOf("profile") < 0 && dropped2.indexOf("project") < 0 && dropped2.indexOf("checkpoint") < 0,
       "L4h 砍 learnings 后不再砍 profile/project/checkpoint（四段原样保留）", JSON.stringify(dropped2));
     R.ok(text2.indexOf(LEARN_HEAD) < 0 && Number(r2 && r2.learnings) === 0, "L4i 真饱和后 learnings 段整段移除（learnings=0）", "learnings=" + (r2 && r2.learnings));
     R.ok(text2.length <= R2_TOTAL && Math.abs(text2.length - ctlText.length) <= 2,
-      "L4j 真饱和后总长 ≤6900 且等于四段块（砍掉 learnings 即回落）", "total=" + text2.length + " four=" + ctlText.length);
+      "L4j 真饱和后总长 ≤ R2_TOTAL 且等于四段块（砍掉 learnings 即回落）", "total=" + text2.length + " four=" + ctlText.length + " r2=" + R2_TOTAL);
   }
 }
 
@@ -319,8 +321,15 @@ const { agent } = mkAgent("session-" + OWN_S8, { cwd: "C:\\r415\\ws" });
 // L9：静态（预算常量 + 砍序）
 // ═══════════════════════════════════════════════════════════════════════════
 {
-  R.ok(/Math\.min\(6900, Math\.floor\(_budgetRaw\)\)/.test(SRC) && /: 6900;/.test(SRC),
-    "L9a 静态：R2_TOTAL 收口 6100→6900（clamp + 默认两处字面量）", "");
+  // [4.5.37] 原断言是硬编码 6900 的静态正则（"防两处不同步"）。现在两处已收敛成常量，
+  //   断言升级为「**单一真源 + 无残留内联字面量**」——这个性质比具体数字更耐腐烂（CRA 表5 T14）。
+  //   ⚠ 负例必须在**剥掉行注释**的源码上做：否则会误命中"历史说明性注释"（如 `Math.min(6900,…)` 写在注释里），
+  //     本门第一次跑就是这么误红的。
+  const SRC_NOCOMMENT = SRC.replace(/^[ \t]*\/\/.*$/gm, "");
+  R.ok(/const R2_TOTAL_DEFAULT = \d+;/.test(SRC) && (SRC.match(/R2_TOTAL_DEFAULT/g) || []).length >= 4
+    && !/Math\.min\(6900,/.test(SRC_NOCOMMENT) && !/:\s*6900;/.test(SRC_NOCOMMENT),
+    "L9a 静态：R2_TOTAL 收口收敛为 R2_TOTAL_DEFAULT 单一真源（clamp/默认/hook/export 引用，代码里无残留 6900 字面量）",
+    "refs=" + (SRC.match(/R2_TOTAL_DEFAULT/g) || []).length);
   R.ok(/const R2_LEARN_SEG_MAX = 900;/.test(SRC) && /const R2_LEARN_MAX_CP = 2;/.test(SRC) && /const R2_LEARN_ITEM_CHARS = 100;/.test(SRC),
     "L9b 静态：learnings 预算常量（段 ≤900 / ≤2 检查点 / 每条 ≤100）", "");
   const iL = SRC.indexOf('s.key === "learnings"');

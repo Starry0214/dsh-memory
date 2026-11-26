@@ -189,7 +189,9 @@ const SEG_TITLES = [
   R.ok(all.includes(MARKS.goal), "C3 goal 段：注入含 goal 唯一标记（goal/change 折叠）", MARKS.goal);
   R.ok(all.includes(MARKS.mem), "C4 记忆命中段：注入含记忆库唯一标记（内部 topicDbSearchTopics 命中）", MARKS.mem);
   R.ok(all.includes(MARKS.file), "C5 改动文件清单段：注入含 tool/call write/edit 路径标记", MARKS.file);
-  R.ok(all.length <= 3600, "B1 预算（黑盒）：合并后单条注入 ≤3600 字符（事实包 3000 + 刷新提示/头容差）", "len=" + all.length);
+  // [4.5.34 2026-11-25] 黑盒上限 3600 → 3700：事实包头按 MiMo Active-recall 口径补了「已在上下文里 / 别整文件重读 /
+  //   写入那一刻需核实」两条纪律（约 +95 字，头部仍计入事实包 3000 预算）。纯函数侧上限（H1/H4 ≤3000）不变。
+  R.ok(all.length <= 3700, "B1 预算（黑盒）：合并后单条注入 ≤3700 字符（事实包 3000 + 刷新提示/头容差）", "len=" + all.length);
   const hooks = sc.mod.__p1Hooks || {};
   if (typeof hooks.getLastInjection === "function" && typeof hooks.hasExternalFactsInjected === "function") {
     const last = hooks.getLastInjection();
@@ -218,7 +220,7 @@ const SEG_TITLES = [
   const delta = await fireAndCollect(sc, CID, 900);
   const all = delta.join("\n");
   R.ok(delta.length >= 1, "B2 超大造数：仍注入（不因超限整体丢弃）", "新增=" + delta.length);
-  R.ok(all.length <= 3600, "B3 预算（黑盒）：超大造数下整条注入仍 ≤3600 字符", "len=" + all.length);
+  R.ok(all.length <= 3700, "B3 预算（黑盒）：超大造数下整条注入仍 ≤3700 字符", "len=" + all.length);
   R.ok(all.includes(quoteMarkB), "B4 砍序：用户原话（第 1 段）保留到最后一档", "quoteMarker=" + all.includes(quoteMarkB));
   R.ok(!all.includes(fileMarkB), "B5 砍序：文件清单（第 5 段）先被砍掉", "fileMarker=" + all.includes(fileMarkB));
   R.ok(!hasPartialLiteral(all, MARKS.guid) && !hasPartialLiteral(all, fileMarkB), "B6 字面量不截断：标记要么完整要么完全不在（无半截）", "fileMarkerLen=" + fileMarkB.length);

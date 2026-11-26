@@ -133,6 +133,14 @@ async function boot(tag, cfg, seed) {
     "H8f 两模式都含【记忆检索】与 S-2 原句「不要问用户记忆里已记过的事」", "");
   R.ok(dbT.indexOf("命中即信") >= 0 && dbT.indexOf("session_search") >= 0 && dbT.indexOf("放宽范围") >= 0,
     "H8g 文本含三段纪律（命中即信 / session_search / 放宽范围）", "");
+  // [4.5.24 P0-a] 文案从「说明书」改「行动指令 + 显式弃权」——防以后被改回零信息钩子（"本会话有记忆"）
+  R.ok(dbT.indexOf("先查再答") >= 0 && mdT.indexOf("先查再答") >= 0
+    && dbT.indexOf("判定无关") >= 0 && mdT.indexOf("判定无关") >= 0,
+    "H8k [4.5.24 P0-a] 两模式均含行动指令「先查再答」+ 显式弃权「判定无关」", "");
+  // [4.5.24 P0-c] A 类不得再有旧豁免句（静态守卫；动态注入断言见 _test-p0-recall-reach H17）
+  //   注意：只查「纯读零成本；若无关可忽略本条」这个**完整旧串**——「可忽略本条」在 E 类批量推进复核文案里另有正当用法。
+  R.ok(SRC.indexOf("纯读零成本；若无关可忽略本条") < 0 && SRC.indexOf("判定无关则先说明再作答") >= 0,
+    "H8l [4.5.24 P0-c] A 类文案无旧豁免句，改显式弃权", "");
   const r3 = String(RH.r3Text() || "");
   R.ok(r3.length > 0 && r3.length <= 200 && r3.indexOf(R3_MARK) >= 0, "H6a R3 兜底文本可复用（≤200 字）", "len=" + r3.length);
   const nRecall = (SRC.match(/recallPerTurn/g) || []).length;
@@ -148,6 +156,31 @@ async function boot(tag, cfg, seed) {
   R.ok(SRC.indexOf("要精确字面量") >= 0 && SRC.indexOf("session_search 回原始会话捞逐字原文") >= 0
     && SRC.indexOf("不要从摘要反推或猜") >= 0 && SRC.indexOf("命中行尾的 `⟪…⟫` 是该句来源") >= 0,
     "H9d 对齐纪律四短语逐字保留（_alignment-discipline-selftest B1-B4）", "");
+  // [4.5.17 检索积极性] P0 四条静态护栏
+  R.ok(SRC.indexOf("LAST_HINT_DOMAIN") >= 0 && SRC.indexOf("（相关领域：") >= 0,
+    "H12a RT 文案具体化：A 类领域名进 recall 文本（LAST_HINT_DOMAIN → 相关领域：X）", "");
+  R.ok(SRC.indexOf("过期→先验证") >= 0, "H12b RT 含「过期→先验证」（Verify-before-act 进 RT）", "");
+  R.ok(SRC.indexOf("_verifyNote") >= 0 && SRC.indexOf("PLUGIN_CFG.verifyBeforeAct") >= 0 && SRC.indexOf("记忆可能过期：动手前用 memory_search/memory_read 验证相关结论") >= 0,
+    "H12c R2 重灌 head 含 Verify-before-act（独立 flag verifyBeforeAct 控制，双 flag 关 sha16 基线不变）", "");
+  // [4.5.17][CRA G2] 线索动态可达门：旧实现 md base 179 + 最小后缀 7 = 186 > 180 ⇒ 恒不可达，而旧门只查字符串存在（G-0 违规）。
+  //   这里用动态钩子验证「设置领域 ⇒ RT 真的含线索且 ≤180」，并验证 TTL/清理路径不误加。
+  R.ok(typeof RH.textOf === "function" && typeof RH.setHintDomain === "function" && typeof RH.clearHintDomain === "function",
+    "H13a 线索动态钩子可用（textOf/setHintDomain/clearHintDomain）", "");
+  try {
+    RH.setHintDomain("session-clue-md", "REST API/推送");
+    const tClue = String(RH.textOf("session-clue-md") || "");
+    R.ok(tClue.indexOf("相关领域") >= 0 && [...tClue].length <= 180,
+      "H13b md 模式：A 命中领域 ⇒ RT 含「相关领域」且 ≤180（CRA G2：旧实现恒 186 不可达）", "len=" + [...tClue].length);
+    // [4.5.24 P0-a] 线索锚点从「本会话有记忆」迁到「库内有沉淀」——锚点丢了 clue 就永不出现（H13b 会跟着挂）
+    R.ok(String(RH.text("db")).indexOf("库内有沉淀") >= 0 && String(RH.text("md")).indexOf("库内有沉淀") >= 0
+      && String(RH.text("db")).indexOf("本会话有记忆") < 0,
+      "H13e [4.5.24 P0-a] 线索锚点 = 「库内有沉淀」（旧「本会话有记忆」已迁走）", "");
+    const tOther = String(RH.textOf("session-clue-other") || "");
+    R.ok(tOther.indexOf("相关领域") < 0, "H13c 其它会话无领域 ⇒ RT 不带线索（per-sid 隔离）", "len=" + [...tOther].length);
+    RH.clearHintDomain("session-clue-md");
+    const tCleared = String(RH.textOf("session-clue-md") || "");
+    R.ok(tCleared.indexOf("相关领域") < 0, "H13d clearHintDomain 后不带线索（清理路径有效）", "");
+  } catch (e13) { R.ok(false, "H13b/c/d 动态线索断言执行", String((e13 && e13.message) || e13)); }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -336,7 +369,7 @@ async function boot(tag, cfg, seed) {
   fs.writeFileSync(path.join(h.mem, "global.md"), "# 全局记忆\n- R2SHA-PROF 画像\n- 中文优先\n", "utf8");
   const mod = await freshPlugin();
   const { ctx } = makeCtx({ subagents: null });
-  applyPlugin(mod, { memoryTopicDbEnabled: false, rebuildLearnings: false }, ctx);
+  applyPlugin(mod, { memoryTopicDbEnabled: false, rebuildLearnings: false, verifyBeforeAct: false }, ctx);
   await sleep(300);
   const { agent } = mkAgent("session-a4444444", { cwd: "C:\\r415\\ws" });
   const H4 = mod.__p4Hooks || {};
@@ -346,7 +379,7 @@ async function boot(tag, cfg, seed) {
     .replace(/\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2})?/g, "<TS>")
     .replace(/\d{4}-\d{2}-\d{2}/g, "<DATE>");
   const got = (!threw && r) ? sha16(norm(r.text)) : "ERR";
-  R.ok(!threw && got === R2_GOLDEN_SHA16, "H10 flag 关（rebuildLearnings=false）⇒ R2 文本 sha16 == 4.5.14 冻结基线", "got=" + got + " want=" + R2_GOLDEN_SHA16 + (threw ? " threw=" + threw.message : ""));
+  R.ok(!threw && got === R2_GOLDEN_SHA16, "H10 双 flag 关（rebuildLearnings=false + verifyBeforeAct=false）⇒ R2 文本 sha16 == 4.5.14 冻结基线", "got=" + got + " want=" + R2_GOLDEN_SHA16 + (threw ? " threw=" + threw.message : ""));
   R.ok(!threw && r && r.text.indexOf("【累积学习") < 0, "H10b flag 关时 R2 文本无【累积学习】段（字节级回退）", "");
 }
 

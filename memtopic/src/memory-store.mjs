@@ -500,6 +500,17 @@ export class MemoryStore {
     return map;
   }
   /**
+   * [4.5.16] 全库活句摊平（**只读**；已扣墓碑，与 readTopic 同源）。
+   *   供插件侧只读扫描用（未沉淀清单换源）。**薄包装**：不新造过滤逻辑，
+   *   sqlite/ledger 两种后端都经 _liveSentencesByTopic 统一墓碑语义。
+   *   @returns {Array<{id:number,topicId:string,ord:number,sha:string,text:string,chars:number,src:string,createdAt:number,updatedAt:number}>}
+   */
+  allSentences() {
+    const out = [];
+    for (const rows of this._liveSentencesByTopic().values()) for (const r of rows) out.push(r);
+    return out;
+  }
+  /**
    * [perf 2026-11-09] 每主题「活句数/活字数和」批量 Map（topics() 只用到计数 ⇒ 不必拉 33k 行对象）。
    *   语义与 _liveSentences(t.id).length / chars 之和**完全等价**：
    *   · 后端聚合 SQL 出物理 count/chars → 扣掉 sentenceId 墓碑（按 id 反查归属主题）；

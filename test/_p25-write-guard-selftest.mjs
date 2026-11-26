@@ -86,13 +86,13 @@ if (mw) {
   R.ok(l1 && /memory_note/.test(String(l1.message || "")), "B8 拒写文案指向 memory_note（可自助）", String((l1 && l1.message) || "").slice(0, 60));
   const pn0 = (store.readTopic(plain && plain.id).sentences || []).length;
   R.ok(pn0 === 0, "B9 主代理被拒后普通主题句数未变（0 句）", "n=" + pn0);
-  // [CRA 2026-11-06] 拒写文案必须按会话类别分流：普通子代理的 memory_note 也是关的（SUBAGENT_SKIP），
-  //   若还叫它「请用 memory_note」就是把模型推向另一条死路 ⇒ 来回重试（正好喂给 D/E 打转检测）。
+  // [4.5.18] 口径更新：rc.2「队友即子代理」+ note 闸放开后，普通子代理**可以**用 memory_note 记会话笔记
+  //   ⇒ normal 的拒写文案应指向 memory_note（活路），不再说「两条通道都关 / SUBAGENT_SKIP」。
   const execNormal = { agent: { session: { id: "normal-sub-not-registered", header: { origin: "subagent" } } } };
   const ln = JSON.parse(await mw.execute({ topic: plain && plain.name, op: "append", text: "子代理直写测试" }, execNormal));
   R.ok(ln && ln.ok === false && ln.code === "WRITE_DREAM_ONLY" && ln.kind === "normal", "B10 普通子代理 ⇒ WRITE_DREAM_ONLY + kind=normal", JSON.stringify(ln).slice(0, 120));
-  R.ok(ln && /SUBAGENT_SKIP/.test(String(ln.message || "")) && !/请用 memory_note/.test(String(ln.message || "")),
-    "B11 子代理文案不再误导去用 memory_note（指出 SUBAGENT_SKIP + 写报告）", String((ln && ln.message) || "").slice(0, 60));
+  R.ok(ln && /memory_note/.test(String(ln.message || "")) && !/SUBAGENT_SKIP/.test(String(ln.message || "")),
+    "B11 普通子代理文案指向 memory_note 活路（4.5.18 口径：子代理可写会话笔记）", String((ln && ln.message) || "").slice(0, 60));
   R.ok(ln && ln.nextAction === "report-only", "B12 子代理 nextAction=report-only（可执行的下一步）", String(ln && ln.nextAction));
   R.ok(l1 && l1.nextAction === "use-memory_note" && /请用 memory_note/.test(String(l1.message || "")),
     "B13 顶层会话文案仍指向 memory_note（有活路才指）", String((l1 && l1.nextAction) || ""));

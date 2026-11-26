@@ -132,31 +132,59 @@ const fxFile = path.join(TMP, "fx.db");
 {
   const { be, store } = openDb(fxFile);
   const tokensOf = mod.__topicdbTokens || null;
-  // 参考实现：完全复刻优化前逻辑（store.topics() + 每主题 readTopic）
+  // 参考实现：**不走批量预过滤**（逐主题 readTopic），但打分公式与实现一致（4.5.32 BM25）。
+  //   D1 的语义是"快路径与回落路径逐字节等价"，所以公式必须两边同步；公式本身另由
+  //   test/_search-bm25-selftest.mjs 用构造语料断言（IDF 让稀有词主导 / 长度归一 / 相对地板）。
+  const BM25_K1 = 1.2, BM25_B = 0.75, HW_NAME = 3, HW_TRIG = 1, FLOOR = 0.15;
+  const NOTE_PENALTY = 0.6;   // [4.5.33] 与线上同口径：会话笔记主题检索降权
+  const isNoteName = (n) => /^笔记·/.test(String(n || ""));
   function refSearch(q, maxTopics) {
     const tokens = String(q || "").toLowerCase().split(/[\s,，、;；:：|/\\()（）\[\]【】"']+/).filter(Boolean);
     const uniq = [...new Set(tokens)];
     if (!uniq.length) return { hits: [], conflicts: [] };
     const all = store.topics();
-    const scored = [];
+    const live = [];
+    const dfMap = new Map();
     for (const t of all) {
       if (t.state === "archived") continue;
       const trig = Array.isArray(t.effectiveTriggers) ? t.effectiveTriggers.map(String) : (Array.isArray(t.activeTriggers) ? t.activeTriggers.map(String) : []);
-      const head = [t.name, ...(t.aliases || []), ...trig].join(" ").toLowerCase();
-      let score = 0;
-      for (const tk of uniq) if (head.includes(tk)) score += 3;
+      const nameHead = [t.name, ...(t.aliases || [])].join(" ").toLowerCase();
+      const trigHead = trig.join(" ").toLowerCase();
+      const nameHits = uniq.filter((tk) => nameHead.includes(tk));
+      const trigHits = uniq.filter((tk) => !nameHead.includes(tk) && trigHead.includes(tk));
+      const headHits = nameHits.concat(trigHits);
       const rows = t.sentences > 0 ? store.readTopic(t.id).sentences : [];
-      const hits = [];
+      const rowHits = [];
+      const seen = new Set(headHits);
       for (const r of rows) {
         const low = String(r.text).toLowerCase();
-        let n = 0;
-        for (const tk of uniq) if (low.includes(tk)) n += 1;
-        if (n > 0) { score += n; if (hits.length < 3) hits.push({ text: r.text, src: r.src || "" }); }
+        const hit = uniq.filter((tk) => low.includes(tk));
+        if (!hit.length) continue;
+        rowHits.push({ text: r.text, src: r.src || "", hit });
+        for (const tk of hit) seen.add(tk);
       }
-      if (score > 0) scored.push({ topic: t, score, hits });
+      for (const tk of seen) dfMap.set(tk, (dfMap.get(tk) || 0) + 1);
+      live.push({ t, nameHits, trigHits, rowHits, dl: Math.max(1, Number(t.chars) || 0) });
+    }
+    const N = live.length || 1;
+    const avgdl = live.length ? (live.reduce((a, x) => a + x.dl, 0) / live.length) : 1;
+    const idfOf = (tk) => { const df = dfMap.get(tk) || 0; if (!df) return 0; return Math.log(1 + (N - df + 0.5) / (df + 0.5)); };
+    const scored = [];
+    for (const item of live) {
+      const norm = BM25_K1 * (1 - BM25_B + BM25_B * (item.dl / (avgdl || 1)));
+      const tfMap = new Map();
+      for (const x of item.rowHits) for (const tk of x.hit) tfMap.set(tk, (tfMap.get(tk) || 0) + 1);
+      let score = 0;
+      for (const [tk, tf] of tfMap) score += idfOf(tk) * ((tf * (BM25_K1 + 1)) / (tf + norm));
+      for (const tk of item.nameHits) score += HW_NAME * idfOf(tk);
+      for (const tk of item.trigHits) score += HW_TRIG * idfOf(tk);
+      if (score > 0 && isNoteName(item.t.name)) score *= NOTE_PENALTY;
+      if (score > 0) scored.push({ topic: item.t, score: Math.round(score * 100) / 100, hits: item.rowHits.slice(0, 3).map((x) => ({ text: x.text, src: x.src })) });
     }
     scored.sort((a, b) => b.score - a.score || (b.topic.updatedAt || 0) - (a.topic.updatedAt || 0));
-    return { hits: scored.slice(0, maxTopics), conflicts: [] };
+    const topScore = scored.length ? scored[0].score : 0;
+    const cutoff = topScore > 0 ? topScore * FLOOR : 0;
+    return { hits: scored.filter((x, i) => i === 0 || x.score >= cutoff).slice(0, maxTopics), conflicts: [] };
   }
   const norm = (r) => JSON.stringify((r.hits || []).map((h) => ({ id: h.topic.id, name: h.topic.name, score: h.score, hits: h.hits })));
   const queries = ["缓存", "性能", "索引 刷新", "归档", "合并", "墓碑", "主主题", "0.1 元", "不存在的词zzz", "缓存 归档 索引"];

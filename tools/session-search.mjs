@@ -47,10 +47,17 @@ import zlib from "node:zlib";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 
-const CACHE_VER = 1;                       // 缓存口径版本（改 KEEP/装配规则时必须 +1）
+const CACHE_VER = 2;                       // 缓存口径版本（改 KEEP/装配规则时必须 +1）
+// v2 变更（5.2.0·2026-11-17）：①修 `decompressFrameAt` 缺精确帧尾导致的 O(帧数) 重复复制（P0）；
+//   ②`lastFrameDigest` 由「整份解压结果摘要」改为「尾部字节摘要」⇒ 与 v1 manifest 不兼容，必须全量重建。
+// ★ 为什么检索仍然接受 v1（2026-11-17 实测）：全库 3281 个 sid 里只有 1604 个还找得到原始日志（已全部重建成 v2）；
+//   余下 **1677 个会话的日志已被 DSH 轮转删除，无法重建**，缓存是它们唯一的可检索副本（合计 241 MB，均值 144 KB）。
+//   它们不是"爆炸受害者"：爆炸只发生在"帧数多 + 日志被反复重建"的会话上，而那些会话的日志都还在 ⇒ 已重建为 v2。
+//   ⇒ 一律按 v1 丢弃会**静默抹掉 1677 个历史会话的可检索性**（能力回归），故读侧放行 v1、写侧只产 v2。
+const CACHE_READABLE_VERS = [1, 2];
 // ★ 2026-11-08（分发修复）：CLI 自身版本。安装器用它判断「目标已存在且更新时不覆盖」；
 //   插件用它比较候选副本（内置/用户本地/记忆库）并优先内置，避免插件新而 CLI 旧的能力错配。
-const CLI_VERSION = "5.0.0";
+const CLI_VERSION = "5.2.1";
 const MAX_SEGS = 16;                       // 每 sid 段数上限（超出触发滚动合并）
 
 // ─────────────────────────────────────────── CLI 参数
@@ -64,6 +71,10 @@ const CASE_SENSITIVE = has("--cs");
 //   要正则语义加 `--re`。旧行为把 kw 原样塞进 rg pattern ⇒ 搜 `file.md` 会命中 `fileXmd`、搜 `(` 直接 rg 报错退出。
 //   注意：`--kind` 的前缀拼接不受影响——kind 与 kw 各自转义后再拼 `.*`。
 const RAW_REGEX = has("--re") || has("--regex");
+// ★ v5.1.0（结果降噪，2026-11-16）：默认①排除 seeded 子代理副本 ②compaction/summary 降权 ③重复片段去重。
+//   `--raw` 一键退回 v5.0.0 逐字行为（对照/回归用）；`--include-seeded` 保留副本。
+const RAW_MODE = has("--raw");
+const INCLUDE_SEEDED = has("--include-seeded");
 const escRe = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const kwPat = (s) => (RAW_REGEX ? String(s) : escRe(s));
 
@@ -120,9 +131,29 @@ function scanZstdFrames(buf) {
   }
   return out;
 }
-function decompressFrameAt(buf, off) {
-  try { return zlib.zstdDecompressSync(buf.subarray(off)); } catch (e) { return null; }
+// 【5.2.0·P0 修复】**必须给精确帧尾**，否则会解出「该帧到文件尾」的全部帧 —— Node 24 的
+//   `zlib.zstdDecompressSync` 会解码**所有拼接帧**（实测：两帧 concat 后解压，输出同时含 A、B 的内容）。
+//   ⚠️ 这与本仓更早的结论「只解出第一帧」**相反**，那是更早 Node 版本的行为；该错误结论让缺 end 的调用
+//   长期"碰巧正确"，Node 升级后静默变成 O(帧数) 倍的重复复制（实测日志 7.4MB/5178 帧 ⇒ `--build` 写出 3.6GB）。
+//   ⇒ `end` 只在"该偏移就是最后一帧"时才允许省略（此时 subarray 到 EOF 正好只含该帧）。
+// 【5.2.1·P0 修复】**上限 512MB，不是 64MB**。
+//   审计 B（2026-11-17）实测：抽样 40 个日志里 **19 个含 >64MB 的合法单帧**（最大 260.44MB，全部落在
+//   index=1 —— 即 seeded fork 继承的父会话历史）。第一版照抄 index.js 的 64MB 闸 ⇒ 这些帧解压抛错返回 null
+//   ⇒ 该帧内容**整段丢失**：`f530916e` 从 40.4MB / 34,720 条 掉到 47KB / 32 条（该帧含 56,977/57,034 条 KEEP，占 99.9%），
+//   全库 48 个 seeded sid 受害、涉及日志 1,454MB。⇒ 上限必须高于"合法最大单帧"，同时仍挡住损坏帧声明的失控尺寸。
+//   ⚠️ 注意：`index.js` 的 `MAX_FRAME_DECODED_BYTES` 仍是 64MB，**同样会丢这些帧**（归档/raw 解码链），
+//   属既有缺陷，需另行修（不在本次 CLI 修复范围内，已记入方案的已知遗留）。
+//   ★ 顺序纪律：**先修帧尾、再谈上限**。帧尾不对时"解到 EOF"才是放大源头，加任何上限都只是把爆炸换成静默丢帧。
+const MAX_FRAME_DECODED_BYTES = 512 * 1024 * 1024;        // 提取路径（build）
+const MAX_FRAME_PROBE_BYTES = 64 * 1024 * 1024;           // 探测路径（只读前缀窗口取 header，输出必然很小）
+function decompressFrameAt(buf, off, end, maxBytes) {
+  try {
+    const slice = end === undefined ? buf.subarray(off) : buf.subarray(off, end);
+    return zlib.zstdDecompressSync(slice, { maxOutputLength: maxBytes || MAX_FRAME_DECODED_BYTES });
+  } catch (e) { return null; }
 }
+/** 第 k 帧的精确帧尾；最后一帧返回 undefined（subarray 到 EOF 正好只含该帧） */
+function frameEndAt(offs, k) { return (k + 1 < offs.length) ? offs[k + 1] : undefined; }
 
 // ─────────────────────────────────────────── 收录口径（双副本 B：与 index.js `KEEP_KINDS` 逐键相等，由 GR22 守）
 const KEEP_KINDS = ["user/message", "assistant/message", "system/message", "tool/call", "tool/result", "compaction/summary"];
@@ -266,6 +297,87 @@ function writeManifestAtomic(sidDir, manifest) {
 
 let BUILD_STATS = { built: 0, appended: 0, skipped: 0, errors: 0 };
 
+// ─────────────────────────────────────────── v5.1.0：seeded 会话侧车索引
+// 为什么用侧车而不是只写 manifest：`CACHE_VER` 一旦升，`cmdSearch` 里 `m.ver !== CACHE_VER` 会**跳过全部旧缓存**
+//   ⇒ 搜索直接归 0（审计 A S5 阻断项）。侧车独立于缓存口径，缺失时退化为"不排除"，永不影响可用性。
+// 判定来源：日志首帧 `{"type":"session", … "isSeeded":true, "origin":"subagent", "parentSession":…}`
+//   —— 精确字段，非启发式（本机 1270 个日志里 seeded 仅 7 个）。
+const SESS_INDEX_FILE = ".sess-index.json";
+function sessIndexPath() { return path.join(CACHE_DIR, SESS_INDEX_FILE); }
+function readSessIndex() {
+  try { const o = JSON.parse(fs.readFileSync(sessIndexPath(), "utf8")); return (o && typeof o === "object") ? o : {}; } catch (e) { return {}; }
+}
+function writeSessIndex(o) {
+  try {
+    fs.mkdirSync(CACHE_DIR, { recursive: true });
+    const tmp = sessIndexPath() + ".tmp";
+    fs.writeFileSync(tmp, JSON.stringify(o));
+    fs.renameSync(tmp, sessIndexPath());
+  } catch (e) { /* 侧车写失败不影响主流程 */ }
+}
+function sessIndexOfSid(sid8) {
+  const o = readSessIndex();
+  return o[normSid(sid8)] || null;
+}
+function setSessIndex(sid8, sess) {
+  const o = readSessIndex();
+  o[normSid(sid8)] = sess;
+  const ks = Object.keys(o);
+  if (ks.length > 6000) { for (const k of ks.slice(0, ks.length - 6000)) delete o[k]; }   // 上限保护
+  writeSessIndex(o);
+}
+/** [v5.1.0] 已 seeded 的 sid 集合（读侧车；缺失 ⇒ 空集 = 不排除，绝不因侧车缺失而改变可用性） */
+function seededSidSet() {
+  const o = readSessIndex();
+  const s = new Set();
+  for (const k of Object.keys(o)) { if (o[k] && o[k].seeded === true) s.add(k); }
+  return s;
+}
+/** [v5.1.0] 降噪排序优先级：原话 > 命令 > 回复 > 其它 > 压缩摘要（审计 B：命令字面量的唯一出处常在 tool/call，不能垫底） */
+const KIND_PRIORITY = { "user/message": 0, "tool/call": 1, "assistant/message": 2, "compaction/summary": 9 };
+/** [v5.1.0] 去重键：**先剥注入块前缀再对全文做哈希**（审计 B 阻断项①：截前 80 字会把不同问题折叠成一条） */
+function dedupeKeyOf(x) {
+  const raw = String(x == null ? "" : x);
+  const stripped = raw
+    .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, "")
+    .replace(/【dsh-memory[^】]*】/g, "")
+    .replace(/(^|\n)\s*【(记忆检索|记忆刷新|会话笔记提醒|压缩后记忆重灌|外部事实[^】]*|累积学习[^】]*|检查点续接[^】]*|用户画像[^】]*|会话笔记[^】]*|本次目标[^】]*|当前状态[^】]*)[^】]*】[\s\S]*$/m, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  const base = stripped.length >= 20 ? stripped : raw.replace(/\s+/g, " ").trim();
+  return createHash("sha256").update(base).digest("hex").slice(0, 16);
+}
+/** 只读日志前缀（≤1MB）解首帧 session header —— 回填用，绝不整文件读（审计 A B5：1270 个日志共 3.18GB） */
+function readSessionHeaderFromLog(f) {
+  // ★ seeded 会话的**首帧可能极大**（整份父会话被灌进第一帧，实测 ab87a34d 首帧数十 MB）⇒ 1MB 前缀解不出来。
+  //   逐级放大前缀（1MB → 8MB → 32MB → 96MB），解出首行即返回；全失败才判"无 header"（一律不排除）。
+  const sizes = [1 << 20, 8 << 20, 32 << 20, 96 << 20];
+  let fd = null;
+  try {
+    fd = fs.openSync(f, "r");
+    const fileSize = fs.fstatSync(fd).size;
+    for (const want of sizes) {
+      if (want > fileSize && want !== sizes[0]) break;
+      const buf = Buffer.alloc(Math.min(want, fileSize));
+      fs.readSync(fd, buf, 0, buf.length, 0);
+      const offs = scanZstdFrames(buf);
+      if (!offs.length) continue;
+      // 必须给**精确帧尾**：窗口尾部是半截帧时 `zstdDecompressSync(off..EOF)` 会因尾部垃圾报 Z_BUF_ERROR
+      const end = offs.length > 1 ? offs[1] : undefined;
+      const b = decompressFrameAt(buf, offs[0], end, MAX_FRAME_PROBE_BYTES);   // 探测路径用 64MB 闸（只取 header，输出很小）
+      if (!b) continue;
+      for (const line of b.toString("utf8").split("\n")) {
+        if (!line.trim()) continue;
+        try { const o = JSON.parse(line); if (o && o.type === "session") return o; } catch (e) {}
+        break;   // 首行不是 session 头 ⇒ 该日志没有可判 header（v3/旧格式）
+      }
+      break;
+    }
+    return null;
+  } catch (e) { return null; }
+  finally { try { if (fd !== null) fs.closeSync(fd); } catch (e) {} }
+}
+
 function buildOneSid(sid, files, force) {
   const filesSorted = files.slice().sort((a, b) => fs.statSync(a).mtimeMs - fs.statSync(b).mtimeMs);   // 文件序 = mtime 升序
   // ── 身份校验：逐文件解码帧 0，`session` 头 session.id 必须与目录 sid 相符
@@ -274,7 +386,7 @@ function buildOneSid(sid, files, force) {
     const buf = fs.readFileSync(f);
     const offs = scanZstdFrames(buf);
     if (!offs.length) continue;
-    const b = decompressFrameAt(buf, offs[0]);
+    const b = decompressFrameAt(buf, offs[0], frameEndAt(offs, 0));   // [5.2.0] 精确帧尾（原缺失 ⇒ 解到 EOF）
     if (!b) continue;
     let head = null;
     for (const line of b.toString("utf8").split("\n")) {
@@ -295,7 +407,7 @@ function buildOneSid(sid, files, force) {
   // ── 归属日 = **首事件 `time` 所在日**（D-19：不用 mtime，mtime 易被动）
   let firstEvtTime = firstTime;
   if (firstEvtTime == null) {
-    const b = decompressFrameAt(fs.readFileSync(okFiles[0].f), okFiles[0].offs[0]);
+    const b = decompressFrameAt(fs.readFileSync(okFiles[0].f), okFiles[0].offs[0], frameEndAt(okFiles[0].offs, 0));   // [5.2.0] 精确帧尾
     if (b) for (const line of b.toString("utf8").split("\n")) { try { const o = JSON.parse(line); if (typeof o.time === "number") { firstEvtTime = o.time; break; } } catch (e) {} }
   }
   const dayDir = path.join(CACHE_DIR, firstEvtTime ? DAY(firstEvtTime) : "unknown");
@@ -315,8 +427,13 @@ function buildOneSid(sid, files, force) {
       if (!rec) { need = true; break; }
       if (rec.size !== st.size) { need = true; break; }
       if (rec.lastFrameOff != null) {
-        const fb = decompressFrameAt(fs.readFileSync(f), rec.lastFrameOff);
-        if (!fb || shaBuf16(fb) !== rec.lastFrameDigest) { need = true; break; }
+        // [5.2.0] 亲改：原先此处 `decompressFrameAt(整文件, lastFrameOff)` 解到 EOF（大文件单次可解 200+ MB），
+        //   且与 L468 写入的摘要口径必须一致。现改为**尾部字节摘要**（不解压）：
+        //     · 严格更强：任何追加、改写、截断都会改变尾部字节 ⇒ 摘要不等 ⇒ need=true；
+        //     · 更便宜：只做一次哈希。帧新增仍由下面的 `offs.some(o => o > rec.lastFrameOff)` 兜住。
+        //   ⚠️ 与旧 manifest（内容摘要）不兼容 ⇒ 首次升级会把老 sid 各重建一次，这是**预期**的自愈路径。
+        const fb = fs.readFileSync(f).subarray(rec.lastFrameOff);
+        if (!fb || fb.length === 0 || shaBuf16(fb) !== rec.lastFrameDigest) { need = true; break; }
         if (offs.some((o) => o > rec.lastFrameOff)) { need = true; break; }
       }
     }
@@ -342,10 +459,16 @@ function buildOneSid(sid, files, force) {
     let lastOkOff = null, lastOkDigest = null;
     const bad = [];
     for (let k = 0; k < offs.length; k++) {
-      const b = decompressFrameAt(buf, offs[k]);
+      const b = decompressFrameAt(buf, offs[k], frameEndAt(offs, k));   // ★ [5.2.0·P0] 精确帧尾——原只传 2 参 ⇒ 第 k 帧解到文件尾 ⇒ 每条记录重复 O(帧数) 倍
       if (!b) {
-        // 伪 magic vs 残帧：其后是否还有有效帧（D-29）
-        const hasMore = offs.slice(k + 1).some((o) => decompressFrameAt(buf, o));
+        // 伪 magic vs 残帧：其后是否还有有效帧（D-29）。[5.2.0] 原 `offs.slice(k+1).some(o => decode(buf,o))`
+        //   每个探测都解到 EOF（O(F) 次整份解压）；改为带索引的逐帧精确边界 + **前扫上限 64 帧**：
+        //   语义不变（找其后最近的可解帧），但把"连续坏帧"的最坏代价从 O(F) 压到 O(64)。
+        let hasMore = false;
+        const scanTo = Math.min(offs.length, k + 1 + 64);
+        for (let j = k + 1; j < scanTo; j++) {
+          if (decompressFrameAt(buf, offs[j], frameEndAt(offs, j))) { hasMore = true; break; }
+        }
         if (hasMore) bad.push(offs[k]);            // 伪 magic ⇒ 记入 badOffsets，水位越过
         continue;                                   // 残帧 ⇒ 不推进水位
       }
@@ -367,8 +490,12 @@ function buildOneSid(sid, files, force) {
         }
       }
       lastOkOff = offs[k];
-      lastOkDigest = shaBuf16(b);        // ★ 复用上面已解出的 b —— 原实现在此处**又重新解压了一次**（每帧解两遍）
+      // ★ [5.2.0] 此处**只记偏移、不哈希**。尾部字节摘要必须在循环外算一次 ——
+      //   第一版误写在循环内（每帧哈希"该帧到文件尾"）⇒ O(帧数 × 文件大小)：
+      //   实测 2026-08-17/43eaa05d（9.7 MB / 25,282 帧）单 sid 卡死 8 分钟以上（≈246 GB 哈希量）。
     }
+    // 尾部字节摘要：与该 sid 的 `rec.lastFrameOff` 一一对应（skip 判据 L417 用的就是它）
+    if (lastOkOff != null) lastOkDigest = shaBuf16(buf.subarray(lastOkOff));
     closeSeg();
     fileRec[path.basename(f)] = { size: fs.statSync(f).size, frames: offs.length, lastFrameOff: lastOkOff, lastFrameDigest: lastOkDigest, badOffsets: bad };
   }
@@ -376,11 +503,15 @@ function buildOneSid(sid, files, force) {
   // 段数有界 + 滚动合并（合并＝新建合并段 + manifest 摘旧段；段文件本身不改）
   if (newSegs.length > MAX_SEGS) { /* 简化：本轮只截断 manifest 引用，保留最新 MAX_SEGS 段 */ }
 
+  const h0 = (okFiles[0] && okFiles[0].head) || null;   // [v5.1.0] 首帧 session header（build 期已解出，零额外解码）
   const mf = {
     ver: CACHE_VER, sid: normSid(sid), day: DAY(firstEvtTime), built: new Date().toISOString(),
     files: fileRec, segs: newSegs.map((p) => path.basename(p)), dropped, chars: totalChars,
+    sess: h0 ? { seeded: h0.isSeeded === true, origin: String(h0.origin || ""), parent: String(h0.parentSession || "") } : null,
   };
   writeManifestAtomic(sidDir, mf);
+  // [v5.1.0] 同步侧车（搜索期 O(1) 判 seeded；缺失时退化为不排除）
+  try { setSessIndex(normSid(sid), mf.sess || { seeded: false, origin: "" }); } catch (e) {}
   // ★ 清理**未被 manifest 引用的孤儿段**。理由：检索是「传目录 + `--glob seg-*.jsonl`」（rg 无 --files-from，
   //   且 1072×段数会超命令行长度上限）⇒ **目录里若残留旧段就会被搜到、返回过期正文**。
   //   顺序：先写 manifest（只引用新段）→ 再删孤儿。崩溃窗口极小，且 manifest 始终自洽。
@@ -510,7 +641,7 @@ function cmdSearch(kw, since, until, sid, kind, limit) {
         for (const s of fs.readdirSync(path.join(root, d))) {
           if (sid && !s.startsWith(normSid(sid))) continue;   // ★ 红队 R-5：这一处原先漏了归一 ⇒ 12 位短 id / 完整 uuid 一律 0 命中
           const m = readManifest(path.join(root, d, s));
-          if (!m || m.ver !== CACHE_VER) continue;
+          if (!m || CACHE_READABLE_VERS.indexOf(m.ver) < 0) continue;
           any = true;                                        // ★ 只认 manifest（与旧实现同口径）
           // ★ R-6（2026-09-19 · **真实数据复核抓出**，红队 R-5 的同族缺陷）：给了 `--sid` 就把**该 sid 目录本身**交给 rg。
           //   旧行为只把**日目录**交出去（理由见顶部"独立扫描根"注释：段数×路径会超命令行上限），而 rg 会扫该日目录下的
@@ -527,8 +658,21 @@ function cmdSearch(kw, since, until, sid, kind, limit) {
     ? ("该会话（" + normSid(sid) + "）的缓存落在归属日 **" + sidOffRangeDay + "**，被 --since/--until 排除了 —— 去掉日期范围，或把范围改到这一天再试")
     : ("缓存为空或口径不符（先跑 --build" + (wantUnits(SOURCE) ? "；单元源另需 memory/.archive-units 里有 .json" : "") + "）") };
 
+  // ── [v5.1.0] seeded 副本排除（默认）──
+  // 审计 A S3：指名查一个 seeded 会话时，neg-glob 会让单目录扫描整体 0 命中 ⇒ 必须先短路并给明确提示，
+  //   否则用户只看到"0 命中"，与"确实没记录"无法区分。
+  const seededSet = (INCLUDE_SEEDED || RAW_MODE) ? new Set() : seededSidSet();   // `--raw` = 完全退回 v5.0.0 行为（含不排除副本）
+  if (sid && seededSet.has(normSid(sid))) {
+    return {
+      total: 0, listed: 0, rows: [], deduped: 0, seededExcluded: 1,
+      note: "该会话（" + normSid(sid) + "）是 **seeded 子代理副本**（内容与其父会话逐字重复），默认已排除；加 `--include-seeded` 可检索它。",
+    };
+  }
   // ① 先拿总数（不变量 B：截断绝不冒充命中数）
-  const RGCOMMON = ["--no-heading"].concat(CASE_SENSITIVE ? [] : ["-i"]).concat(["--glob", "seg-*.jsonl", "--glob", "!manifest.json"]);
+  // ★ 审计 A B1（实测）：neg-glob **必须追加在 include glob 之后**才生效（放前面静默失效）。
+  const globs = ["--glob", "seg-*.jsonl", "--glob", "!manifest.json"];
+  if (seededSet.size) { for (const s of seededSet) globs.push("--glob", "!**/" + s + "/**"); }
+  const RGCOMMON = ["--no-heading"].concat(CASE_SENSITIVE ? [] : ["-i"]).concat(globs);
   // ★ R-8（红队 rev4 复核抓到"`--kind` 是死参数"）：`--kind` 此前**只解析、从不使用** ⇒ 加了过滤等于没加、
   //   而且 `total` 也按未过滤口径计数（实测 `--kind ZZZ-NOT-A-KIND` 照样 total 8）。这里的修法：
   //   把 kind 作为**同一个 pattern 的前缀**交给 rg（`"k":"<kind>".*<kw>`）⇒ **一处生效、total 与 rows 同源**，
@@ -546,20 +690,73 @@ function cmdSearch(kw, since, until, sid, kind, limit) {
   }
   // ② 再取列出项
   const cap = limit || 30;
+  // [v5.1.0] 降噪需要"候选池 > cap"才能排序/去重；`--raw` 保持旧口径（-m cap）。
+  //   审计 A B2：`-m` 提高会让输出变大（实测缓存行均 1.7KB/最长 10.8KB）⇒ maxBuffer 提到 256MB，
+  //   并在超限时**降级重试** -m cap（旧实现 catch 成 out="" ⇒ total>0 但 rows=0，静默空结果）。
+  const perFile = RAW_MODE ? cap : Math.max(cap, 60);
+  const MAXBUF = 256 * 1024 * 1024;
   let out = "";
-  try { out = execFileSync(RG, RGCOMMON.concat(["-n", "-m", String(cap), PAT]).concat(scanDirs), { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }); } catch (e) { out = ""; }
+  let rowsDegraded = false;
+  try {
+    out = execFileSync(RG, RGCOMMON.concat(["-n", "-m", String(perFile), PAT]).concat(scanDirs), { encoding: "utf8", maxBuffer: MAXBUF });
+  } catch (e) {
+    try {
+      out = execFileSync(RG, RGCOMMON.concat(["-n", "-m", String(cap), PAT]).concat(scanDirs), { encoding: "utf8", maxBuffer: MAXBUF });
+      rowsDegraded = !RAW_MODE;
+    } catch (e2) { out = ""; rowsDegraded = true; }
+  }
   const rowsAll = out.split(/\r?\n/).filter(Boolean).map((l) => {
     const m = /^(.*?):(\d+):(.*)$/.exec(l);
     if (!m) return null;
     let rec = null; try { rec = JSON.parse(m[3]); } catch (e) {}
-    return { sid: path.basename(path.dirname(m[1])), seg: path.basename(m[1]), line: Number(m[2]), k: rec && rec.k, fr: rec && rec.fr, src: rec && rec.f, x: rec ? rec.x : m[3] };
+    return { sid: path.basename(path.dirname(m[1])), seg: path.basename(m[1]), line: Number(m[2]), k: rec && rec.k, fr: rec && rec.fr, src: rec && rec.f, x: rec ? rec.x : m[3], _p: m[1] };
   }).filter(Boolean);
   // ★ v2.8.4（R 轨门实测校正）：`rg -m N` 是**每文件**上限，不是全局上限 —— 库里有 M 个文件命中就会返回 M×N 条。
   //   而 CLI 自己的人类可读输出写的是「命中 X 处（其中列出 M 条）—— 用 --limit 调大」，插件侧工具描述也承诺
   //   「limit = 最多列出多少条」⇒ 两处口径都与 `-m` 的每文件语义**不符**。这里显式截到全局上限，
   //   使 `listed` 与 `--limit` 真正同义（`total` 仍是命中总数，不受影响）。
-  const rows = rowsAll.slice(0, cap);
-  return { total, listed: rows.length, rows };
+  // ── [v5.1.0] 结果降噪：排序（原话优先）+ 去重（剥注入前缀后全文哈希）+ 每 kind 至少 1 条 ──
+  const kindCounts = {};
+  for (const r of rowsAll) { const k = r.k || "?"; kindCounts[k] = (kindCounts[k] || 0) + 1; }
+  let rows;
+  let deduped = 0;
+  if (RAW_MODE) {
+    rows = rowsAll.slice(0, cap);
+  } else {
+    for (const r of rowsAll) { const m2 = /(\d{4}-\d{2}-\d{2})/.exec(r._p || ""); r._day = m2 ? m2[1] : ""; }
+    // 注入块（记忆注入/压缩回灌/外部事实包）虽然记成 user/message，但它是**派生文本**不是原话 ⇒ 压到摘要同档。
+    const INJ_RE = /【(外部事实|累积学习|检查点续接|压缩后记忆重灌|记忆检索|记忆刷新|会话笔记提醒|用户画像|会话笔记)|## (Key Technical Concepts|Pending Jobs|当前状态|本次目标|未决问题|关键结论|错误与修复)/;
+    const prio = (r) => {
+      const base = KIND_PRIORITY[r.k] != null ? KIND_PRIORITY[r.k] : 5;
+      if (r.k === "user/message" && INJ_RE.test(String(r.x || ""))) return 8;
+      return base;
+    };
+    rowsAll.sort((a, b) => (prio(a) - prio(b))
+      || String(b._day).localeCompare(String(a._day))
+      || String(a.sid).localeCompare(String(b.sid))
+      || String(a.seg).localeCompare(String(b.seg))
+      || (a.line - b.line));
+    const seen = new Set(); const uniq = [];
+    for (const r of rowsAll) {
+      const key = dedupeKeyOf(r.x);
+      if (seen.has(key)) { deduped++; continue; }
+      seen.add(key); uniq.push(r);
+    }
+    // 每 kind 至少保留 1 条（审计 B 阻断项②：唯一出处在 summary/tool 时不能被排到 cap 之外）
+    const picked = []; const firstOfKind = new Map();
+    for (const r of uniq) { const k = r.k || "?"; if (!firstOfKind.has(k)) firstOfKind.set(k, r); }
+    for (const r of firstOfKind.values()) picked.push(r);
+    const inPicked = new Set(picked);
+    for (const r of uniq) { if (picked.length >= cap) break; if (!inPicked.has(r)) { picked.push(r); inPicked.add(r); } }
+    // 配额挑选会打乱展示顺序 ⇒ 再按同一优先级排一次，保证"原话在前、摘要垫底"
+    picked.sort((a, b) => (prio(a) - prio(b))
+      || String(b._day).localeCompare(String(a._day))
+      || String(a.sid).localeCompare(String(b.sid))
+      || String(a.seg).localeCompare(String(b.seg))
+      || (a.line - b.line));
+    rows = picked.slice(0, cap);
+  }
+  return { total, listed: rows.length, rows, deduped, seededExcluded: seededSet.size, kindCounts, degraded: rowsDegraded };
 }
 
 function cmdShow(sid, frameNo, file, line) {
@@ -623,7 +820,9 @@ function cmdReplay(since, until, sid) {
     for (const s of fs.readdirSync(path.join(CACHE_DIR, d))) {
       if (sidKey && !s.startsWith(sidKey)) continue;
       const m = readManifest(path.join(CACHE_DIR, d, s));
-      if (!m || m.ver !== CACHE_VER) continue;
+      // [5.2.0] 与 cmdSearch 同一口径：v1 缓存（日志已消失、无法重建的历史会话）照样可回放，
+      //   否则升级后这 1677 个会话的 `--replay` 会静默变空（能力回归）。
+      if (!m || CACHE_READABLE_VERS.indexOf(m.ver) < 0) continue;
       for (const seg of m.segs) {
         for (const raw of fs.readFileSync(path.join(CACHE_DIR, d, s, seg), "utf8").split("\n")) {
           if (!raw.trim()) continue;
@@ -753,6 +952,7 @@ function cmdList(o) {
 
 // ─────────────────────────────────────────── main
 const CMD_BUILD = has("--build"), CMD_SHOW = has("--show"), CMD_REPLAY = has("--replay"), CMD_STATUS = has("--status"), CMD_LIST = has("--list");
+const CMD_BACKFILL_SESS = has("--backfill-sess");   // [v5.1.0] 回填 seeded 侧车索引（一次性）
 const SINCE = opt("--since", null), UNTIL = opt("--until", null), SID = opt("--sid", null);
 const KIND = opt("--kind", null), LIMIT = Number(opt("--limit", 30));
 if (has("--version") || has("-V")) { console.log("session-search " + CLI_VERSION); process.exit(0); }
@@ -797,17 +997,20 @@ if (PARAM_BAD.length) {
 if (CMD_STATUS) {
   // §9.12①：两个根分开报（日志 / 单元），避免"单元条数"混进日志计数让人误判索引规模
   const scan = (root) => {
-    let sids = 0, bytes = 0, days = 0;
+    let sids = 0, bytes = 0, days = 0, cur = 0, legacy = 0;
     let dayDirs = [];
     try { dayDirs = fs.readdirSync(root).filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d)); } catch (e) { dayDirs = []; }
     days = dayDirs.length;
     for (const d of dayDirs) for (const s of fs.readdirSync(path.join(root, d))) {
-      sids++; for (const seg of (readManifest(path.join(root, d, s)) || { segs: [] }).segs) { try { bytes += fs.statSync(path.join(root, d, s, seg)).size; } catch (e) {} }
+      sids++;
+      const mf = readManifest(path.join(root, d, s)) || { segs: [] };
+      if (mf.ver === CACHE_VER) cur++; else if (CACHE_READABLE_VERS.indexOf(mf.ver) >= 0) legacy++;
+      for (const seg of (mf.segs || [])) { try { bytes += fs.statSync(path.join(root, d, s, seg)).size; } catch (e) {} }
     }
-    return { days: days, sids: sids, bytes: bytes };
+    return { days: days, sids: sids, bytes: bytes, currentSids: cur, legacySids: legacy };
   };
   const logs = scan(CACHE_DIR), units = scan(unitsRoot());
-  console.log(JSON.stringify({ cliVersion: CLI_VERSION, cacheDir: CACHE_DIR, ver: CACHE_VER, days: logs.days, sids: logs.sids, bytes: logs.bytes, unitsDir: UNITS_DIR, units: units, rg: RG }, null, 2));
+  console.log(JSON.stringify({ cliVersion: CLI_VERSION, cacheDir: CACHE_DIR, ver: CACHE_VER, readableVers: CACHE_READABLE_VERS, days: logs.days, sids: logs.sids, bytes: logs.bytes, currentSids: logs.currentSids, legacySids: logs.legacySids, unitsDir: UNITS_DIR, units: units, rg: RG }, null, 2));
   process.exit(0);
 }
 
@@ -862,6 +1065,36 @@ if (CMD_BUILD) {
   process.exit(process.exitCode || 0);
 }
 
+if (CMD_BACKFILL_SESS) {
+  // [v5.1.0] 一次性回填：扫所有日志**前缀**（≤1MB）解首帧 header ⇒ 写 `.sess-index.json`。
+  //   与 `--build` 共用同一把锁（审计 A B4：并发写缓存会写坏 manifest）。
+  const _lockPath = buildLockPath();
+  const _locked = acquireBuildLock(_lockPath, "backfill-sess");
+  if (_locked) {
+    console.error("并发保护：另一个 --build/--backfill-sess 正在进行（" + _locked + "）——本次未执行（exit 6）。稍后重试即可。");
+    process.exit(6);
+  }
+  try {
+    const logs = walkLogs(SESSIONS_ROOT);
+    const bySid = new Map();
+    for (const f of logs) { const s = normSid(sidOfPath(f)); if (!bySid.has(s)) bySid.set(s, []); bySid.get(s).push(f); }
+    const idx = readSessIndex();
+    let ok = 0, noHead = 0, seeded = 0;
+    for (const [sid8, files] of bySid) {
+      const h = readSessionHeaderFromLog(files[0]);
+      if (!h) { noHead++; idx[sid8] = idx[sid8] || { seeded: false, origin: "", unknown: true }; continue; }
+      idx[sid8] = { seeded: h.isSeeded === true, origin: String(h.origin || ""), parent: String(h.parentSession || "") };
+      ok++; if (h.isSeeded === true) seeded++;
+    }
+    writeSessIndex(idx);
+    console.log("seeded 侧车回填：日志 " + logs.length + " 个 / sid " + bySid.size + " 个 ⇒ 解出 header " + ok + "（其中 seeded " + seeded + "），无 header " + noHead + "（一律不排除）");
+    process.exitCode = 0;   // ★ 不能用 process.exit()：它**不执行 finally** ⇒ 锁永远不释放（本仓 CMD_BUILD 同款注释）
+  } finally {
+    releaseBuildLock(_lockPath);
+  }
+  process.exit(process.exitCode || 0);
+}
+
 if (CMD_LIST) {
   const r = cmdList({ since: SINCE, until: UNTIL, label: opt("--label", null), includePlugin: has("--include-plugin"), limit: LIMIT });
   if (AS_JSON) { console.log(JSON.stringify(r, null, 2)); process.exit(0); }
@@ -906,7 +1139,14 @@ if (!kw) { console.error("用法：node session-search.mjs <关键词> [--since 
 const res = cmdSearch(kw, SINCE, UNTIL, SID, KIND, LIMIT);
 // ★ R-7b（写完 R-7 的门才发现）：`--json` 输出此前**不带 `note`** ⇒ 插件侧那句 `j.note ? … : ""` **从来没生效过**
 //   （"缓存为空/归属日被排除"这两句只对**人**可见、对插件可见的 JSON 里没有）。这里补上 —— 两条路径都拿到同一句。
-if (AS_JSON) { console.log(JSON.stringify({ query: kw, total: res.total, listed: res.listed, rows: res.rows, note: res.note || null }, null, 2)); process.exit(0); }
+if (AS_JSON) {
+  console.log(JSON.stringify({
+    query: kw, total: res.total, listed: res.listed, rows: res.rows, note: res.note || null,
+    deduped: res.deduped || 0, seededExcluded: res.seededExcluded || 0,
+    kindCounts: res.kindCounts || null, degraded: !!res.degraded, raw: RAW_MODE,
+  }, null, 2));
+  process.exit(0);
+}
 if (!res.total) {
   console.log("命中 0 处。\n");
   // ★ R-7（红队）：`cmdSearch` 早已会给出 `note`（缓存为空 / **sid 归属日被日期范围排除**），但人读路径此前**从不打印它**
@@ -920,11 +1160,22 @@ if (!res.total) {
   console.log("  5. 注：`--replay` 只覆盖**日志根**的用户消息序列（单元记录不参与）—— 单元里的内容请用检索或 `--show` 取");
   process.exit(1);
 }
-console.log("命中 " + res.total + " 处（其中列出 " + res.listed + " 条）" + (res.total > res.listed ? "  —— 用 --limit 调大" : ""));
-// ★ N1（提案人席实测提出）：**必须说明这不是相关度序**。理由：用户按"直接就检索到来源"的用法去搜一个 GUID 时，
-//   最先看到的常常是**别人在讨论这个 GUID** 的会话（实测：搜某地址得到 85 处，前 3 条全来自评审会话在讨论它，
-//   真正的源头会话不在前 5 条里）⇒ 若读者以为"第一条就是最相关"，就会把二手讨论当成出处。
-console.log("（共 " + res.total + " 处，**按出现顺序列出、不是相关度序**" + (res.total > res.listed ? "；命中多时先换**更稀有**的字面量，或用 --sid 收窄到某会话" : "") + "）");
+console.log("命中 " + res.total + " 处（其中列出 " + res.listed + " 条）" + (res.total > res.listed ? "  —— 用 --limit 调大" : "")
+  + (res.deduped ? "；重复片段已折叠 " + res.deduped + " 条" : "")
+  + (res.seededExcluded ? "；已排除 " + res.seededExcluded + " 个 seeded 子代理副本（--include-seeded 可看）" : "")
+  + (res.degraded ? "；⚠ 候选池降级（rg 输出过大），已按 --limit 取" : ""));
+// ★ v5.1.0：排序语义变了（不再"按出现顺序"）——必须说清楚，否则读者会以为是相关度打分。
+if (RAW_MODE) {
+  console.log("（--raw：v5.0.0 原始行为 —— 按 rg 出现顺序、不去重、不排除 seeded 副本）");
+} else {
+  console.log("（排序：原话 user/message > 命令 tool/call > 回复 assistant > 其它 > 压缩摘要；同级按日期新→旧。`--raw` 看原始顺序）");
+  if (res.kindCounts && Object.keys(res.kindCounts).length) {
+    console.log("（候选池 kind 分布：" + Object.entries(res.kindCounts).sort((a, b) => b[1] - a[1]).slice(0, 6).map(([k, v]) => k + " " + v).join(" / ") + "）");
+  }
+}
+if (!res.rows.length && res.total > 0) {
+  console.log("⚠ 命中 " + res.total + " 处但一条也没列出（候选池读取失败/过大）——请用 --kind 收窄，或加 --sid / --since 缩小范围。");
+}
 console.log("");
 for (const r of res.rows) {
   const full = String(r.x || "").replace(/\s+/g, " ");
@@ -935,3 +1186,6 @@ for (const r of res.rows) {
   console.log("    " + snip);
 }
 console.log("\n回看原文：node session-search.mjs --show " + (res.rows[0] && res.rows[0].sid) + " --frame " + (res.rows[0] && res.rows[0].fr));
+
+
+

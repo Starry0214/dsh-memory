@@ -28,6 +28,7 @@ _spec-*.json
 
 # 根目录一次性临时脚本 / 探针（_xxx.mjs、_base-*.txt、_f-_test-*.txt 等）
 /_*.mjs
+/_*.cjs
 /_*.txt
 /_*.json
 /_*.md

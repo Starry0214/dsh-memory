@@ -1,16 +1,16 @@
 {
-  "version": "4.5.15",
-  "generatedAt": "2026-11-11T09:29:08.588Z",
+  "version": "4.5.31",
+  "generatedAt": "2026-11-17T14:44:20.588Z",
   "files": [
     {
       "path": "AGENTS.template.md",
-      "bytes": 9018,
-      "sha256": "ef2516ef0263c6980a01a887a896e969d2cc1505e2fbee7553980c736113122f"
+      "bytes": 9575,
+      "sha256": "96f499e028c2aaea3e27a1bef68ce3df9e87f948a0760b04befc8444f3c53359"
     },
     {
       "path": "client/lib/client.js",
-      "bytes": 51714,
-      "sha256": "d4cfaa9a576dc2fde0457bf3ca5f5d2b4514650c56d2204d2ae24995391372f2"
+      "bytes": 51931,
+      "sha256": "65f2287435223d197b2613391c8fe877886b2e8de7fa8f0220b8ccecc78a7671"
     },
     {
       "path": "client/lib/index.js",
@@ -24,8 +24,8 @@
     },
     {
       "path": "index.js",
-      "bytes": 1671548,
-      "sha256": "071c7c90a4665306fb30715678f34adbf008cbc93af07f6f7bb9ab8eeffae8eb"
+      "bytes": 1760736,
+      "sha256": "befe74936d3dc60bcfc278e757ddedfe65c582cae1877d5070b71387874973bc"
     },
     {
       "path": "memtopic/src/backend-ledger.mjs",
@@ -69,8 +69,8 @@
     },
     {
       "path": "memtopic/src/memory-store.mjs",
-      "bytes": 146674,
-      "sha256": "de2e7b94bc5fa6dfa27a35297afff24fa2df363317d829451aaaf5813c728d86"
+      "bytes": 147265,
+      "sha256": "8b5ee7206c61e40a5d2309ea334be621f5aeadb8012e90779c727758fbc91cd2"
     },
     {
       "path": "memtopic/src/migrate.mjs",
@@ -115,13 +115,13 @@
     {
       "path": "package.json",
       "bytes": 628,
-      "sha256": "a92e074434e4ff56c6f4e20e4f733d744023c70df947234aa8b1c11d08468420"
+      "sha256": "8b468dd1af4caa6e60e7b51d300c9d0f9f1387cb10a1a89f0bb7180ef616d121"
     },
     {
       "path": "tools/session-search.mjs",
-      "bytes": 63364,
-      "sha256": "9fb79a6ed3e5188df340c5c319187dc37bc6fb0bc7744dd7d2eaa7794716712b",
-      "version": "5.0.0"
+      "bytes": 80877,
+      "sha256": "2ac00676cb0d88e67c54b2d9e5c56f76fffe1dae017f5c68db1880e22536d1e4",
+      "version": "5.2.1"
     },
     {
       "path": "vendor/3d-force-graph.min.js",
@@ -141,12 +141,12 @@
     {
       "path": "version.txt",
       "bytes": 6,
-      "sha256": "9f8495edb5029bc1a15003b971739dab7feb220924177f6542cbf4b585a1a6b6"
+      "sha256": "5bcbaf9973e839c3128003080856a749be8744fee8acc192b0f2d737de19088e"
     }
   ],
   "zip": {
-    "name": "dsh-memory-4.5.15.zip",
-    "bytes": 1610482,
-    "sha256": "4073e40d7afcd9a9076d9a508f908e100fc1b7b4778f3186984bf9c6cd8cccaa"
+    "name": "dsh-memory-4.5.31.zip",
+    "bytes": 1650300,
+    "sha256": "9f820efa13fa670ee53f2badb89b43e8eb3839a894fcd7c4ae4943023d74dca8"
   }
 }

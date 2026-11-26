@@ -1,8 +1,675 @@
+## 核心补丁 L2（2026-11-13）：**子代理菜单懒加载（治 host main 5.4GB 峰值）**
+
+> 代码级定位：`dsh-client-ui-subagent` 的 `prepareCatalog()` 打开菜单时对**每个**子会话 `refreshProjections`
+> ⇒ 每个子会话全量解码日志；真机 3 个 seeded 子会话（各 39.3MB/解压 258MB/10 万事件）被逐个刷新 ⇒ main **5,405MB**。
+> 补丁：删除该预读循环（菜单列表用父会话投影；展开分支时 `prepareLevel` 按需刷新）。详见 `docs/核心补丁-L2-子代理菜单懒加载.md`。
+> 管理：`tools/dsh-asar-patch.mjs`（`--list/--apply/--stage/--swap/--revert`），已应用并备份，重启生效。
 # dsh-memory 变更日志与技术参考
 
 > 面向开发者/维护者。普通用户看 [README.md](../README.md) 即可。
 > 架构与设计决策另见 [设计文档.md](设计文档.md)。
 > （注：v2.4.1~v2.5.4 的逐版变更史记录于记忆库 knowledge/MEMORY-dsh-memory-v2.5.x-合并维护与dream修复.md 及 tools/记忆插件.md，本文件自 v2.5.5 起恢复同步。）
+
+## v4.5.37（2026-11-25）：**检查点预算提升（第 1 档）——只提「关键结论 / 下一步行动」+ 预算链单一真源**
+
+> 起因：用户「提升预算吧」。对照 MiMo-Code（`§2 Next concrete action` 预算 1000 tokens ≈ 4000 字，我们 200 字，差 20 倍）后决定提。
+> 独立 CRA 审计：`docs/audit/检查点预算提升_AUDIT_20261125.md`（390 行），**推翻了我拟案里的 4 个数字**（见下）。
+
+### 关键认知修正（CRA 推翻 Lead 的部分）
+
+| 我原以为 | 审计实测 | 后果 |
+|---|---|---|
+| 「② 总预算 3000 导致裁剪」 | **错**。裁量 100% 来自 ① 分节 cap；stored p50=1311 / p95=1967 / max=2162 ⇒ **③2400 / ④3000 从未绑定** | 「只提注入槽」是零效果，白付成本 |
+| 「② 提到 3900 就够」 | **错**。Σcap3800+82=3882，余 18 < 指针最短 32 ⇒ 8 节填满时 `pointer=""`、`residual=true`，**G8 留痕失效** | ② 必须 ≥3970 |
+| 「③b 取 8400」 | **错**。算式漏了两项：四段要加段头，且装配头实测 **225**（不是 300） | 按 ③=3900 应为 7700，8400 多出 747 字空转并掩盖饱和点 |
+| 「④ 不需要约束」 | **错，且是最危险的一条**。④ 的库渠道 `dbCheckpointSlice` 是**整句让位**（`:11187`），而 P2.5 检查点恒 1 句 ⇒ **② > ④ 时整份检查点消失**（不是截断），提示语还误报成"项目隔离" | `④ ≥ ②` 是硬约束 |
+| 「关键结论提到 700 就够」 | **不够**：实测原写 p50=815 > 700 ⇒ 裁剪率仍有 78.6% | 取 900 |
+
+### 本档数字（第 1 档 = 只提被裁最多的两节）
+
+| 层 | 常量 | 4.5.36 | **4.5.37** | 等式 |
+|---|---|---|---|---|
+| ① | `INTENT_SECTIONS_8` | 关键结论 400 / 下一步行动 200 | **900 / 450**（其余不动，Σ 2200→**2950**） | 关键结论 900 ≥ 原写 p50 815；下一步 450 ≥ 441 |
+| ② | `INTENT_TOTAL_BUDGET` | 3000 | **3150** | E1 `2950+82=3032 ≤ 3150` ✅（余 118）；E2 `余 118 ≥ 2+88` ✅ |
+| ③ | `POST_COMPACT_REHYDRATE_BUDGET.checkpoint` | 2400 | **3200**（`= INTENT_INJECT_SLOT`） | E4 `3200 ≥ 3150` ✅ |
+| ③b | `R2_TOTAL_DEFAULT`（新，单一真源） | 6900（两处内联） | **7000** | E3 `3200+120+1150+350+1900+225+8 = 6953 ≤ 7000` ✅ |
+| ④ | `SUMMARY_SLOT_BUDGET.checkpoint` | 3000 | **3200**（`= INTENT_INJECT_SLOT`） | E4 `≥ ②` ✅ |
+| ⑥ | `p4cRememberCheckpoint` 增量基线 | `slice(0,2000)` | `slice(0, INTENT_INJECT_SLOT)` | E5 `⑥ ≥ ②` ✅（否则基线 head 截断 ⇒ 跨轮自我膨胀） |
+| ⑤ | `INTENT_INSTRUCTION` 的 cap/删序 | **手写两份** | **由 ①/②/`INTENT_DELETE_ORDER` 拼接生成** | G1 静态断言 |
+
+### 顺带修掉的两个既有缺陷
+
+1. **⑤ 双份真源**（= 原 ①d 的真身）：prompt 里手写「本次目标≤200字…总预算3000」，与 `INTENT_SECTIONS_8` / `INTENT_TOTAL_BUDGET` 各写一遍。**改了 cap 不改 prompt ⇒ 模型仍按旧 cap 写 = 白提。**
+2. **⑤ 删序文案与代码相反**（F5）：文案写「未决问题→任务与待办→错误与修复→文件与代码」，而 `INTENT_DELETE_ORDER`（v4.5.4 反转后）**恰好反向** ⇒ 模型以为「未决问题」最先被删、于是主动写短它。这与「下一步行动 29.4% 空白」可能同源，先消掉这一处。
+
+### 新增门 `_checkpoint-budget-chain.mjs`（21 断言，已登记 `_run-suite.mjs`）
+
+本次要同时改 **7 处数字**，漏改任一处的事故形态都不同（白提 / 截尾 / **整份消失** / 自我膨胀 / 删节循环复活），而既有门各测各的领域、**没有一条把它们联立**。四组：
+
+- **G1 单一真源**：prompt 的 cap/删序必须来自常量；负例断言旧手写串已彻底消失
+- **G2 算术自洽**：E1/E2/E3/E4/E5 五条等式（**唯一能拦住"只改了一半"的**）
+- **G3 观测面契约**：monitor 的 `normalize … trimmed= … empty-body=` 行格式不变（防 `_checkpoint-trim-stats.mjs` 静默失配 = 假绿）
+- **G4 饱和态端到端**：8 节各 cap+300 ⇒ 总长 ≤ 预算、**指针非空**、`residual=false`、无空壳
+
+### 预期效果与**判决规则（改后必须按此判，避免事后找理由）**
+
+- 推导：裁量 p50 `972 → ~316`（−67%）；裁剪率 `100% → ≥57%`（残余主要是「当前状态」706 > 400）；stored p50 `1311 → ~1967`（+656 字 = **+164 token**/次会话开始、/次压缩）
+- **关键未知：模型是「内容驱动」还是「cap 驱动」** —— 观测 `monitor` 的 `normalize <before>→<after>` 的 **before 左值**（= 模型原始输出字数，基线 p50=2283 / p95=3400 / max=3729，n=14）：
+  - 改后 n≥30，`before` p50 落在 **[2050, 2550]（±12%）** ⇒ **内容驱动** ⇒ 可上第 2 档（档 A′：Σcap 4150 / ②4400 / ③④4500 / ③b8300）
+  - `before` p50 **> 2900（+27%）** ⇒ **cap 驱动** ⇒ **停止加码**，改走 MiMo 式「超预算让模型自压缩」单独立项
+  - **一票否决**：出现 `empty-body=` 或「裁剪致空 ≥1」⇒ 立即回滚（4.5.36 回归）
+- 回滚：纯常量，`git revert` 单 commit 即可；**已落盘的长检查点不需迁移**（读取端只按槽截、不校验长度）
+
+## v4.5.36（2026-11-25）：**空壳修复——裁剪不得把节正文清零**
+
+> 起因：4.5.35 上线后首批真机数据（`.monitor.json` 的 `intent.normalize`）**直接暴露一个比「整节删」更严重的缺陷**。
+
+### 真机证据（4 条 normalize，14:06~14:43，来自不同会话）
+
+| 时间 | 输入→输出 | 裁掉 | `empty-body` |
+|---|---|---|---|
+| 14:06:12 | 3729 → 1803 | 2010（54%） | **下一步行动** |
+| 14:36:16 | 3003 → 1769 | 1319（44%） | **下一步行动** |
+| 14:39:16 | 2075 → 1514 | 630（30%） | **本次目标** |
+| 14:43:14 | 2011 → 1125 | 955（47%） | **当前状态** |
+
+- **好消息**：`dropped=` 一条都没有（P-A 生效，不再整节删）；G8/G9 两个埋点都正常出数。
+- **坏消息**：`empty-body` **4/4 命中，且全是核心节**——正是 CRA 认定「永不整节删」的那四节。
+- **活证据**：本会话检查点 T-0736（1865 字）里 `## 下一步行动` 正文**为空**，续接时最该看的那节消失了。
+
+### 机制
+
+`p2TrimSectionLines` 只按**整行**删、绝不切半行（「宁缺毋断」的原始设计）。而模型常把一节写成**一整行**：
+
+```
+下一步行动 cap=200，被裁 270 字 ⇒ 原正文是 270 字的一整行 ⇒ 删掉这行 = 删光，剩 0
+本次目标   cap=200，被裁 280 字 ⇒ 同上
+当前状态   cap=400，被裁 626 字 ⇒ 同上
+```
+
+### 修复
+
+`p2TrimSectionLines` 两条纪律：
+
+1. **第一条非空行（锚点）永不删**——删到尾只剩锚点行就停手（不再逐行删到空）。
+2. 若只剩锚点行仍超 cap（单行超长），破例做**字符级硬切**并标 `…[裁剪]`：`宁可半句，不留空壳`。
+
+非「单行超长」场景**行为完全不变**（仍逐行删、绝不切半行、无标记）——自测 A12/A12b 锁住这一点。
+
+### 配套
+
+- `emptiedSections`（G9 留痕）保留作兜底，但**预期恒空**（自测 A9/N15 已改为断言「不再出现」）。
+- 自测 `_checkpoint-normalize-selftest` 27 断言（新增 A11/A11b/A11c/A12/A12b/A13/A14）。
+
+### 待观察（不属本版）
+
+- 裁量仍偏大（p50 ≈ 1142 字、占输入 30~54%）⇒ 说明模型**完全没按 cap 写**（prompt 里明说「无需自行数数字符」）。根因是 cap 数字没进 prompt（①d，需单独一轮 CRA）与 cap 值是否需要重估（存储 3000 / 注入槽 2400 双约束）。**先修空壳，再论提 cap。**
+
+### 真机验证（2026-11-25 19:18:31，重启后第一次压缩 · compaction `eb12f908`）
+
+monitor 行（`empty-body=` **消失**）：
+
+```
+normalize eb12f908 3328→2048 trimmed=1366(当前状态-67/关键结论-314/文件与代码-475/错误与修复-295/任务与待办-37/未决问题-178) pointer=84
+```
+
+全库 17 条 `normalize` 统计：**9 条带 `empty-body` 全在 17:05:53 之前**（旧码在位、进程未重启）⇒ 19:18:31 为 4.5.36 首个真实样本，0 命中。
+
+本次被裁 6 节里有 **3 节是「单行 + 超 cap」**——按旧码逐行删必清空，实测**全部保住正文**：
+
+| 节 | cap | 裁掉 | 原字数 | 旧码预测 | 实测 |
+|---|---|---|---|---|---|
+| 文件与代码 | 300 | 475 | 775（单行） | 空壳 | ✅ 300 字正文 |
+| 错误与修复 | 300 | 295 | 595（单行） | 空壳 | ✅ 300 字正文 |
+| 任务与待办 | 200 | 37 | 237（单行） | 空壳 | ✅ 末尾有 `⑤…[裁剪]` |
+
+`…[裁剪]` 标记出现在线上正文里 ⇒ **字符级硬切路径确实被执行**（不只是「碰巧没触发删除」）。存储侧 T-0736（2110 字）八节齐备，`validateMdStructure` 通过。
+
+附带取证：同次 `rehydrate note=1813` 的注入头出现「此处只注最近 4 条，另有 15 条超单条预算已跳过」⇒ ③ F1（`break`→`continue`）同样生效。
+
+**结论**：本版两个修复均已在真实压缩中生效。剩余问题不是空壳，而是「模型无视 caps ⇒ 30~54% 内容被裁」= ①d。
+
+## v4.5.35（2026-11-25）：**检查点裁剪可观测性——cap 先行 + 裁剪留痕 + 两个门腐烂修复**
+
+> 起因：查「检查点子代理已经写出来的『文件与代码』被插件自己丢掉」。CRA 独立审计（`docs/audit/检查点溢出_AUDIT_20261125.md`，329 行）+ MiMo 源码事实复核（`docs/audit/MiMo对照复核_20261125.md`，282 行）后，**原计划的方案②（溢写转存）被否决**，改为本版方案。
+
+### ① P-A：`normalizeCheckpoint` 分节 cap **先行**（原：先整节删、后裁 cap）
+
+- 算术依据：`Σcap 2200 + 8 个 "## " 标题行 68 + 节间 "\n\n"×7 = 14` ⇒ 填满上界 **2282 < 总预算 3000**
+  ⇒ 整节删除循环 `out.length <= totalBudget` **首次即真、循环体永不执行**（生产路径被上游格式门 `^##\s*本次目标` 保证前言为空，撑不爆）。
+- 真机证据（`.monitor.json` 最近 3 条 normalize 全是整节删除）：`c65a8f58 3110→1516 dropped=文件与代码`、`p3t1-439 3144→1385`、`bef02356 3025→1349`；204 个会话检查点主题里 8 个（3.9%）最新版带 `已删` 指针。
+- 改后同一输入：文件与代码**不再整节消失**，只被裁到 cap（每节开头保留）。
+- ① 的循环体**保留**作兜底（前言 / cap=0 的 legacy 三节 / 未来预算收紧仍可达，函数级实测前言 2400 字 ⇒ `dropped=4`）。
+
+### ② G8/G9：裁剪必须留痕（P-A 的配套，不是可选）
+
+- CRA 判词：改前「整节删 + 指针」是**可回溯**的丢失，改后「逐节裁尾」是**无痕**的丢失（`dropped` 恒空 ⇒ 不加指针）⇒ 不补留痕等于**用看不见的截断替换看得见的删除**。
+- 新增返回字段（只增不改）：`trimmedSections / trimmedChars / emptiedSections`。
+- 指针触发条件扩为 `dropped.length || trimmedChars > 0`，措辞区分：删节 `> 预算压缩：已删「X」…`（原措辞逐字保留）、裁尾 `> 预算压缩：已裁「X -N字」，原文用 session_search sid8=… 回溯`。
+- **标签紧凑化**：注入端 checkpoint 槽只有 **2400**（`POST_COMPACT_REHYDRATE_BUDGET`）< 存储 3000 ⇒ 指针可用余量约 118 字。只列**裁剪最多的 ≤3 节** + 「等N节」（初版逐节点名实测 128 字 ⇒ 2282+128=2410 > 2400，指针会被注入端裁掉，正好踩中「指针最先被裁」的失效路径）。
+- G9：某节被裁到正文为空（单行超长会整行删空）⇒ monitor 记 `empty-body=<节名>`。
+- monitor/clog/`P2_STATS.lastNormalize` 同步增 `trimmed=` / `empty-body=`。
+
+### ③ F1（独立 bug）：压缩后重灌的笔记段累加 `break` → `continue`
+
+- `index.js` 重灌笔记段：`used + ln.length + 3 > 1900` 时**直接 break** ⇒ 一条超预算句让 `picked` 为空 ⇒ **整段笔记注入消失**（连主 agent 更早自己记的都看不到），只留一条 `note:over-budget` 线索。
+- 改 `continue`：跳过该条、继续累加更早的句子，跳过数在段头如实披露（「另有 N 条超单条预算已跳过」）。与 P-A 无关，同版修复。
+
+### ④ G15：两个「门腐烂」修复
+
+- `test/_p2-selftest.mjs`（N1/N4/N5/N9-N12）与 `test/_accept-p2.mjs`（B4/B4c/B9/B12/B13b）断言的正是**旧契约**「超限 ⇒ 整节删 + 指针」，P-A 后必红；而这两个文件**不在** `_run-suite.mjs` 的 `TEST_DIR_GATES` 里 ⇒「48 门不新增红」照样通过，红也没人知道。
+- 修法：断言改为「cap 裁尾 + `dropped` 恒空 + 出现裁剪指针」，并把这两个文件与新门 `_checkpoint-normalize-selftest` **一起登记进套件**（行为门 48 → 51）。
+
+### ⑤ 新增门 `test/_checkpoint-normalize-selftest.mjs`（20 断言）
+
+- A 组：cap 先行行为契约（八节各 900 ⇒ 全在 + 各自 ≤cap + `trimmedChars>0` + 指针）；上界 **2282**；未裁剪 ⇒ 无指针（G8 不误报）；含指针 < 2400 注入槽；G9 空壳留痕；空输入结构完整。
+- B 组：**等价比对**——内嵌「改前算法」冻结参考实现（`refOld`，旧序 ①删节→②裁cap）做差分，500 组随机输入违例 0。
+  等价边界经实测修正为 **`新 text === 旧 text` ⟺ 旧「未删节 且 未裁字」**（CRA 原先写的「⟺ 旧 dropped 为空」漏了 G8 指针本身新增字节：输入八节各 300、总 2482<3000 时旧 `dropped=[]` 但新文本因裁剪指针而变）。
+- C 组：F1 回归闸（源码必须含 `skipped++; continue;`、不含 `…note) break;`、段头含跳过数披露）。
+
+### ⑥ **撤销**：原方案②「检查点溢写转存进会话笔记」
+
+三条否决理由（全部有代码证据）：
+1. P-A 合入后 `droppedBodies` 在生产**恒为空**（见 ① 的算术）⇒ 照原样实现等于上线一段永不执行的代码。
+2. 真正在丢的是 **cap 裁尾**，判据必须是 `trimmedBodies` 而不是 `droppedBodies`。
+3. 写进笔记主题有 4 条实测杀伤：单条 >1900 会让整段笔记注入消失（F1）／前缀带 cid 使 `memory_note` 的 `endsWith` 去重 100% 失效／下一轮 dream 收敛会把它当旧句删成指针（二次丢失）／让 dream 空轮闸恒失效且七类映射无对应类别（可能污染长期主题）。
+
+改为**后置观察**：部署 2 周后看真实 `trimmedChars` 分布（monitor 已埋点）再决定；若重启只做「≤200 字纯指针句」降级版。
+
+### 已知限制 / 待观察
+
+- **指针触发率会从 3.9% 升到「几乎每次」**：模型普遍写超 cap，而 MiMo 的 `§6 Files` 额度是 **1500 tokens ≈ 6000 字符**（单位 `chars/4`），我们只有 **300 字符**，紧 20 倍。观察 p50 裁剪量后再定：p50 很小 ⇒ cap 太紧（提 cap 或学 MiMo「稳定索引」）；p50 几百字 ⇒ 改「稳定索引」不逐次记账。
+- F1 只有静态断言（那段逻辑在内联闭包里未导出），无真机 e2e。
+- 本版不改 `NOTE_TOPIC_SEARCH_PENALTY ×0.6`、不改总预算 3000、不引入 `checkpoint.invalid.md` 式失败留档（该做法在 MiMo 里是**死代码**：`checkpoint-retry.ts:124-131` 只定义、全仓无调用 —— v1 设计稿引用错了，已撤回）。
+- ①d「分节预算由代码注入 prompt」留 W6 单独审计（属 prompt 行为改动，CRA G-5 一次只装一个）。
+
+门套件：**9 处不达标 = 基线 8 处 + `_gate-freeze-sync`**（后者比对「工作副本 vs 已部署 profile」，本次部署后转绿）。
+
+## v4.5.34（2026-11-25）：**对标 MiMo-Code 的「查记忆时机」——事实包头补两条纪律 + session_search 升级顺序**
+
+> 来源：用户让我把 MiMo-Code 里"提醒 Agent 查记忆"的所有时机列全（6 类 20 处），再补我们的缺口。
+> 复核结论：**我们的覆盖度已经很高**（每轮 RT 提醒 / 0 命中三步升级 / 命中即信 / 压缩后重灌头的 verify-before-act 都在），真缺口只有两处。
+
+### 1. 压缩后「外部事实包」头部补两条使用纪律
+
+原头部只说「与摘要冲突时以外部事实为准」，没说"这些已经在上下文里、不要整文件重读"，也没说"记忆条目是写入时刻的说法"。
+依据 MiMo-Code：`session/llm.ts:225-248`（Active recall protocol：after a checkpoint rebuild… do NOT Read them again as whole files… use Grep）+
+`session/checkpoint.ts:1364-1366`（auto-loaded header）+ `checkpoint.ts:481-498`（Verify-before-act）。
+
+新增：`**这些内容已经在你上下文里**：不要整文件重读，要具体某一条用 grep / memory_search 精确定位；记忆类条目的路径/ID/函数名是**写入那一刻**的说法，动手前先核实。`
+
+成本：头部 +95 字，**仍计入事实包 3000 预算**（`budget = 3000 - header.length - 1`），纯函数侧上限不变；
+黑盒合并注入上限（`test/_accept-p1.mjs` B1/B3）3600 → **3700**，口径写在断言旁。
+
+### 2. `session_search` 描述补「升级顺序」纪律
+
+依据 MiMo-Code `tool/history.txt`：「**USE ONLY WHEN MEMORY SEARCH RETURNS NOTHING USEFUL**」「memory is your curated notebook…… **ALWAYS try `memory` first**」。
+原来只写"仅在 memory_search 无有用结果时使用"，缺可执行的升级链。新增：
+`**顺序纪律（ALWAYS）**：先 memory_search 一次；0 命中时**先把词换成 1~3 个更稀有的**重试；仍无结果才走本工具。memory_search 命中即信——别因为换个说法没命中就断定没记过，也别从摘要反推字面量。`
+
+### 3. 「verify-before-act」复核结果：**原本就有，不用加**
+
+`index.js` 压缩后重灌头（`【压缩后记忆重灌（dsh-memory）】`）早就带 `PLUGIN_CFG.verifyBeforeAct` 控制的
+「记忆可能过期：动手前用 memory_search/memory_read 验证相关结论……」+「勿全文重读」。此前我在对照表里标成"部分缺口"是**看漏了**，
+`test/_test-recall-reminder.mjs` H12c 一直在锁它。本次不动。
+
+### 测试
+
+- `test/_p1-selftest.mjs` 新增 E5/E6/E7（事实包头两条纪律 + session_search 顺序纪律）→ **53/53**
+- `test/_accept-p1.mjs` B1/B3 上限 3700（口径注释同处）→ **49/49**
+- `_accept-p4.mjs` 仍 85/12（12 条全是 `agentPreset`/`toolFilter` 透传的既有红，用 4.5.33 运行处对照**同数值**，与本次无关；且不在 48 门套件内）
+
+### 4. 附带修正：`test/_accept-p4.mjs` 12 条假红（**测试自腐，非产品缺陷**）
+
+上一轮我说"看起来是 0.2.x `startActivation.request.agentPreset` 没被透传"——**判断错了**。查下来：
+`buildActivationSpec()` 对 0.2.2-rc.2 输出的是 **flat** spec（`agentPreset`/`toolFilter`/`prompt`/`parent` 都在**顶层**，
+`spec.request` 根本不存在），这与 `SUBAGENT_SPEC_SHAPE` 的 flat 优先逻辑一致、**产品侧是对的**。
+而 `_accept-p4` 的 P4/P5/P10/P11/P15/P16/P17/P20/P23/P29/P31 全是按 **0.2.1 的 nested 形状**断言 `spec.request.*`
+⇒ 拿到的永远是 `undefined` ⇒ 12 条假红（用 4.5.33 运行处对照：**同数值 85/12**，与当日改动无关）。
+
+修法：门里加 `channelOf(spec)` / `isFlatSpec(spec)` 两个形状无关读取器，11 条断言改用它。
+
+另修正一条**断言与契约相反**的：P28 原写「失败路径仍遵守 preset 两次尝试」，但 `compactOnce` 的 A-G9 明确
+「**只有 preset 相关错误**才回落重起」，而该用例的桩抛的是通用错误（"spawn failed by fake"）⇒ **只起 1 次才是对的**。
+改为 `P28 非 preset 原因失败 ⇒ 只起 1 次（A-G9：不盲目二次 spawn）`。
+
+结果：`_accept-p4` **85/12 → 97/0**。**只改测试、index.js 未动**，故 4.5.34 版本号与部署不变。
+
+
+
+> 触发：4.5.32 重启上线后做验收，发现 BM25 把「会话笔记」主题系统性抬到了检索首位。用户拍板「固定降权 ×0.6」。
+
+### 现象（同一 20 条真实 query 对照旧公式）
+
+| 指标 | 4.5.31 平权计数 | 4.5.32 BM25 | 4.5.33 加降权 |
+|---|---|---|---|
+| top-1 是「笔记·…」主题 | 1 | **8** | **0** |
+| top-3 含笔记主题 | 4 | **14** | **10** |
+
+笔记主题只占主题库 **16%**（114/712），却拿下 40% 的 top-1。结构性原因：
+
+```
+笔记主题   平均   402 字 /  1.7 句   ← 短，满篇稀有词 / 路径 / ID
+其余主题   平均  7,864 字 / 52.7 句  ← 长，论证链
+```
+
+BM25 的**长度归一 + IDF** 天然偏向"短文档 + 稀有词"，而笔记是**未提炼的会话流水**（且随会话数持续增长），按设计应被 dream 提炼进长期主题后收敛；不压它就会把沉淀好的结论挤下去。
+
+### 改法
+
+`topicDbSearchTopics` 打分末端：`if (isNoteTopicName(item.t.name)) score *= NOTE_TOPIC_SEARCH_PENALTY`（0.6），**只影响排序、不影响召回**（笔记仍可被搜到，只是不再轻易占第一；把常量改成 1 即可关闭）。笔记判定复用既有 `NOTE_TOPIC_PREFIX_RE = /^笔记·/`。
+
+### 测试
+
+- `_search-bm25-selftest` 新增 A8（笔记排在同内容普通主题之后）/ A9（降权比 ≈0.6），13/13。
+- `_search-perf-selftest` 参考实现同步该乘子，快慢路径等价 12/12。
+
+
+
+> 来源：starry《dsh-memory_dream问题清单_20261124.md》（08_工具资源）。6 条里 **P1/P2/P6 经真机数据复核为误判/口径误读，不改代码**；**P3/P4/P5 为真问题**，按 MiMo-Code 对照实现。
+> 复核依据：`T-0282` 实读 10 句 chars 合计 2712（与 `memory_read` 一致，不存在"字数不更新"）；`meta level=detail/parent=T-0388`（dormant 是族级分层的**结构态**，非 bug）。
+
+### P3（必须修）检索打分改 BM25 —— 治「写进去了但搜不到」
+
+- **根因**：旧公式是**平权计数**（head 名字/别名/triggers 每 token +3；正文每命中一行 +该行 token 数），**无 IDF、无长度归一**。实测 query「kbguid 新平台 接口 匿名检索」全库 **129 个主题命中**，`T-0282`（正文里确有 kbguid/新平台/接口）只得 **7 分排第 14**，被 `maxTopics=8` 硬截断 ⇒ 0 召回。
+- **修法**（`topicDbSearchTopics`）：`idf(tk)=ln(1+(N-df+0.5)/(df+0.5))`（df=含该 token 的**主题数**）+ 正文 `Σ idf×tf(k1+1)/(tf+k1×(1-b+b×dl/avgdl))` + head 权重 `3×Σ idf`；`maxTopics` 8→**10**；新增**相对分数地板 0.15×top**（#1 恒保留）。
+- **依据（MiMo-Code）**：`packages/opencode/src/memory/service.ts` 用 SQLite FTS5 `bm25()` 排序、**完全不维护关键词表**，over-fetch 3× 后按 `top×0.15` 相对地板去噪、`limit` 默认 10。本插件是 JS 侧自研打分，按同一精神实现。
+- **真机验证**：同一 query 下 `T-0282` 从第 14 名（7 分）→ **第 2 名（19.27）**，`T-0230` 第 3（12.33）。性能不变（renderSearch 实测 167~244ms）。
+
+### P3 档 1（用户 2026-11-24 选定）：head 拆两字段，**名字/别名 ×3 + triggers ×1**
+
+- 动因：用户问「是不是也可以去掉触发词？」。先量了真实库：731 主题 / 1949 个不同 trigger，**1600 个（82%）只挂 1 个主题**、单主题中位数 2 个；挂载最多的 5 个（`C-desktop-agent周事项`×55、`C-1_长沙-1…`×43、`E-工具-插件开发调整`×27、`E-工具-徕卡一瞬`×27、`C-0_省本级-2…`×14）**全是工作区 key 自动生成、且已被泛化机制判 ignored** ⇒ triggers 事实上已不是"共享词表"，而是每主题两个私有标签。
+- A/B（`monitor.recentQueries` 的 19 条真实检索词）：**清空 triggers** ⇒ 12/19 结果变化、8/19 top3 变化、0 变空（双向，有变好也有变差）⇒ 不能直接删。
+- 第一次尝试「统一 head 权重 3→1」被数据否掉：它把**名字命中**一起降权了 —— 「长沙 知识库 录入」原本 T-0282 第 1，降权后掉出 top3。**名字/别名是主题身份，不能和 triggers 一起降**。
+- 最终实现：`nameHead = name + aliases`（`HEAD_WEIGHT_NAME=3`）、`trigHits = 仅 triggers 命中且名字未命中`（`HEAD_WEIGHT_TRIGGER=1`），两者各乘 idf。
+- 回归（同 19 条 query，对基线）：**完全相同 10/19、top1 变化仅 2/19、top3 变化 5/19、0 空结果**（对比"统一降到 1"的 14/6/10 大幅收敛）；关键用例「长沙 知识库 录入」→ T-0282 保持第 1，「kbguid 新平台 接口 匿名检索」→ T-0732/T-0282/T-0230 不变。
+- 新增门：`A7 名字/别名命中（×3）压过仅 triggers 命中（×1）`（防以后又把两者合回一个字段）。
+
+### P3 写侧自动并入 triggers —— **已实现后又撤销（保留记录，别再重复这个错）**
+
+- 初版做法：`extractTriggerCandidates()` + `autoAddTriggersForWrites()`，dream 写成功后从新增正文抽候选词并按四道闸并入 triggers。
+- **复审后撤销**（2026-11-24 当天，用户拍板），六条实测理由：
+  1. **结构上冗余**：候选词只从**新增正文**抽 ⇒ 必然已在正文里 ⇒ BM25 正文打分已覆盖 ⇒ 唯一增量是同一句话被算两遍（正文一次 + triggers ×1×idf）。它不可能带来正文里没有的词。
+  2. **检索增益 ≈ 0**：把 T-0282 会抽中的 6 个词真加进去，19 条真实 query **只有 1 条**排名变化（`kbguid 14个知识库…` 第 4→第 2）。
+  3. **抽出来的全是垃圾**：真机跑出 `add|edit`、`hitquery_pagesize$text`、`cutentry_pagesize$text`、`hitquery_resultsize$text`、`kg_thread_max_count$text`、`kg_default_vector_dim$text`；而 `kbguid`/`EpointFrame`/`aibottest.ebpu.com`/`uploadragfile` 一个没进——因为按「df 升序 = 越稀有越优先」排序，配置项键名 df=1~2 比 kbguid(df=14) 更"稀有"，把 6 个名额全占了。81 个候选里 13 个含非法字符（`{params:...}`、`https:`、`add|edit`）也没过滤。
+  4. **代价 3.0 秒/次**：40 个候选 × 一次 LIKE 全表扫 = 3020ms，dream 每次 patch 都阻塞。
+  5. **回滚不一致**：patch 冲突回滚时 `wroteTexts` 不清空 ⇒ 基于已回滚内容抽的 trigger 照样写进去。
+  6. **污染治理**：triggers 参与「禁建区/近重复」判定，塞进 `hitquery_pagesize$text` 这种词会让以后新建主题时误判近重复。
+- 结论：**P3 只靠 BM25 收口**，写侧不做任何自动 trigger 维护。`extractTriggerCandidates` / `autoAddTriggersForWrites` 及对应测试已整体删除。
+
+### P4 写入位置：先做语义匹配（提示词）
+
+- 真机案例：dream 把「知识库新平台·地址/接口/14 个 kbguid 台账」全部追加进 `T-0282`「长沙项目-知识库录入」（语义=上传哪个文件/点哪个确认框），而更贴切的 `T-0230`「长沙场地 · NexBot 平台技术事实」本轮零更新。
+- **约束发现**：`memory_dream_patch` 只能寻址**既有**主题（`resolveTopicRefByStore`），**dream 没有建主题权限** ⇒ 旧建议里的"新建主题"不可执行。故任务书改为：写入前用 2~3 个核心词 `memory_search` 确认承载主题；按"事实台账 / 操作过程 / 决策"三类语义找主题；**找不到合适承载者就不写**，改在 Output 输出「建议新建主题：<名字>（依据）」交人工。
+
+### P5 超限队列：每轮 1→2 + 状态标注 + 候选拆分点
+
+- 旧行为：`renderOverLimitTopicsForPrompt` 硬编码"本轮只处理字符最大的 **1** 个，其余下轮" ⇒ 实测 13 个主题 >40000 长期挂着（T-0560 553740 / T-0475 200014 / T-0474 199955 / T-0653 66864 / T-0267 60904 / T-0279 53619 …）。
+- 改为**每轮 2 个**、每个各给一段分流建议；超限行标注 `state/tier`，**dormant 明细**标「不进注入面，可延后」（催它处理是不可执行建议，同 P0-2 笔记教训）。
+- 新增 `suggestSplitPoints()`：主题内按**共享稀有词**聚类（df∈[2, min(40, 40%×句数)]），给「候选词 + 句数 + 字符数」，直接可喂 `memory_split_topic`；带噪音闸（路径片段/文件格式/代码常用词/哈希 id 全过滤，真机 T-0279 输出 nexbot/ecloud/nginx，T-0653 输出 float/ainr/engine）。**只建议不自动切**（自动切会切断论证链，2026-11-04 教训）。
+
+### P6 报告口径（提示词）
+
+- 「沉淀 0 · 拒绝 2」统计的是**漏网 lesson 候选**的 L1/L2 表态（`parseLessonDealt`），与"往主题写了多少句"是**两套账** ⇒ 与「合并 32 条」并不矛盾，只是没标口径。Output 段改为标签化固定格式：`新建主题 N（恒 0）· 追加既有主题 M · 写入句子 K · 替换 R · 删除 D` + `漏网候选：沉淀 X · 拒绝 Y` + `未命中回滚重喂 Z` + 每个写入主题附「为什么写它」。
+
+### 复核结论：三条不改代码
+
+- **P1 字数不更新 = 误判**：`topics` 表**没有 chars 列**，字数永远由 `readTopic()` 对活句实时求和。用户比对的 772/714/1410/1588 是**会话笔记原文**（`T-0594` ord74-77），dream 已提炼压缩成 1960 字写进 `T-0282`（ord7-10）⇒ 2712 = 10 句真实合计。
+- **P2 dormant 不激活 = 设计如此**：`T-0282` 是 `level=detail/parent=T-0388` 的明细子主题；全库 308 个 dormant 几乎全是项目线下明细（族级分层：每族 1 主主题 active + 其余 dormant 明细）。检索只跳过 `archived`，**dormant 不降权不排除**；写入改 active 会破坏层级。
+- **P6 = 口径误读**（见上）。
+
+### 测试
+
+- 新增 `test/_search-bm25-selftest.mjs`（25 项：IDF 主导 / 长度归一 / 相对地板 / maxTopics / trigger 抽取 / df 闸 / 归属闸 / 上限 / 幂等 / 拆分点与噪音闸）。
+- `test/_search-perf-selftest.mjs` 参考实现同步新公式（D1/E3 快慢路径等价 12/12）。
+- `test/_test-dream-prescreen.mjs` G4g golden sha 重定（`6171d4fbb8d7d158`，因任务书 P4/P6 文本为有意变更）。
+- 门套件：48 文件复跑，**不达标项与改前完全一致（10 处，全部为既有红）**，无新增回归。
+
+
+## v4.5.29（2026-11-16）：**会话原文检索结果降噪（CLI v5.1.0）——seeded 副本排除 / 摘要降权 / 重复去重**
+
+> 用户：「最近会话原文检索功能是不是不正常啊」→ 诊断：工具没坏，是**索引滞后 6h**（`IDX_REFRESH_MIN_GAP_MS`）+ **结果噪声**（搜 `就先这样吧` 命中 4349 处：user/message 2886 / tool/call 1424 / summary 26，绝大多数是重复注入块与 seeded 副本）。
+> 用户选定方案 C（结果降噪），流程：设计 → **A/B 双审**（5 阻断项）→ 修订实施 → 验收。
+
+### 新增（`tools/session-search.mjs` CLI v5.1.0）
+
+- **默认排除 seeded 子代理副本**：build 期把日志首帧 `{"type":"session",…,"isSeeded":true}` 写入 `manifest.sess` + 侧车 `session-text/.sess-index.json`；检索时对 seeded sid 追加 **neg-glob（必须在 include glob 之后）**；`--sid` 指名 seeded 会话时**入口短路**并给明确提示。`--include-seeded` 可纳入。
+- **摘要降权 + 排序**：`user/message > tool/call > assistant/message > 其它 > compaction/summary`；注入块（`【外部事实…】`/`## 当前状态`）压到 8 档；同级按日期新→旧。`--raw` 完全退回 v5.0.0 行为。
+- **重复去重**：剥注入前缀后**对全文哈希**（不截断，审计 B 阻断项），只折叠列出项，`total` 仍是原始命中数。
+- **每 kind 至少 1 条配额**（唯一出处在 summary 时不会被排到 cap 之外）+ 候选池 kind 分布打印。
+- `--backfill-sess`：一次性回填侧车（只读日志**前缀**、共用 `.build.lock`、不用 `process.exit` 以免锁泄漏）。
+
+### 关键修复
+
+- CLI 的 `decompressFrameAt(buf, off)` **只有两个参数**（忽略帧尾）⇒ 读前缀时尾部半截帧 `Z_BUF_ERROR` ⇒ 解不出 header 被误判"无 header"：**seeded 数被低估成 7，实际 81**。已加 `end` 参数（与 index.js 同签名）。
+- `-m` 提高后 64MB `maxBuffer` 会 ENOBUFS 静默空结果 ⇒ 提到 256MB + 失败降级重试 + 提示。
+
+### 真机验收
+
+| 指标 | v5.0.0 | v5.1.0 默认 |
+|---|---|---|
+| `就先这样吧` total | 4349 | **4283**（差额=81 个副本的命中） |
+| 重复片段 | 全量 | 折叠 **1251** 条 |
+| 前 5 条 | 摘要/注入/副本混杂 | **4 条真原话 + 1 条命令** |
+
+门：`_gate-session-search-denoise` **15/15**、`_gate-freeze-sync` **20/0**（补登一处既有假阳性 `triggers: eff.map(String).slice(0, 12)`）。
+
+**生效**：CLI 每次调用独立子进程 ⇒ 降噪**即时生效**；插件侧 `raw`/`include_seeded` 入参与结果头文案需重启。
+
+## v4.5.28（2026-11-15）：**A 类英文 trigger 准入 + per-trigger 影子统计（治「新增坏词」）**
+
+> 依据：离线回放（`tools/eval-a-class-replay.mjs`，571 条真实用户消息）——4.5.27 的 A 类 48 次命中里 **90% 由纯英文 token 触发**，其中 `vendor×5 / index×2 / connect / value / pattern / enable / width / version` 全是通用词误命中（29%）；而 `genericTriggersOf` 的泛化阈值是「覆盖 >5 个主题」，这些词只覆盖 1~4 个主题 ⇒ 拦不住。
+> 流程：设计（`docs/方案-4.5.28-英文trigger准入与自动退役.md`）→ **A/B 双审**（3 阻断项 + 9 建议项）→ 修订实施。
+
+### 新增
+
+- **Part A 英文 trigger 准入**（`isEnglishTriggerAdmissible` + `EN_COMMON_HINT_WORDS`）：**veto 优先**（通用词表 / 含空白 / 6 位以上纯 hex 一律拒），再三条放行判据（含大写 / 含 `_-./\` / 去符号长度 ≥8）。非 ASCII 直接放行（交回中文闸）。词表含通用词 + 通用技术缩写（GUID/POST/JSON…），**`camera` 按审计意见移出**（避免误杀相机领域）。
+- **Part B per-trigger 影子统计**（默认**只记录不退役**）：`.monitor.json` 新增 `triggerStats` / `hintBlocked`；A 类命中记 `hit` + per-sid pending（**不复用全局 `hintOpen`**——审计 A 阻断项：W/BC/D/E 都会覆盖它），`tools/result` 记 `followed`（信号集含 `memory_read`/`session_search`/`memory_topics`，**不含 skill**），新用户回合记 `miss`；`hit≥10 且 follow<15%` 产候选，`triggerAutoRetire=true` 才写 `hintBlocked`（`until` 30 天后自动恢复 = 天然 revive）。**不写 mem.db 的 `triggers.retired`**（审计 B：它被 `activeTriggersOf` 全局消费，会连带削弱 memory_search）。
+
+### 回放验证
+
+| | 4.5.27 | 4.5.28 |
+|---|---|---|
+| 表 A 主题 / 命中 | 65 / 48（8.1%） | **21 / 27（5.1%）** |
+| 英文触发 Top | NexBot×29 + vendor×5 + index×2 + … | **NexBot×22（独占）** |
+| 中文触发 | 5 | 5（全保留） |
+
+### 门
+
+`_test-p0-recall-reach` **37/37**（+A42、H19a-d、H20a-b、H21、H22a-c）、`_test-recall-reminder` 81/81、`_gate-trigger-channel` 14/0、`_test-fixed-removed` 68/1（R16 既有红）。
+
+### 实施踩坑（已修，写进注释）
+
+① 过滤写成 `!isEnglishTriggerAdmissible(s)`（反向）⇒ 只保留坏词（H19c 抓到）；② 谓词对非 ASCII 返回 false 会砍光所有中文 trigger（H15c/d/g/j 全红）⇒ 必须返回 true；③ per-trigger 统计判"纯英文"不能复用该谓词（对中文也返回 true）⇒ 单独用 `/^[\x20-\x7e]+$/`。
+
+## v4.5.27（2026-11-14）：**退化熔断重试三修（一次退化被计两次 / wake 静默失败 / sid 不可辨识）**
+
+> 用户问「最近的几次退化卡死有熔断了，但是重试机制正常吗？」⇒ 查 `.monitor.json` 真机数据（11-14）：
+> **主链路正常**——13:13/13:18/13:19 三次 `deg-retry n=1/2/3` 各有 `deg-retry-wake`（+1.2s），13:30 `deg-retry-stop streak=4` + Toast，
+> 13:33 用户消息 `deg-retry-reset why=user`，与 4.5.21 设计（≤3 次后停手提醒）一致。
+> 但暴露三个缺陷：当天 5 次 `deg-retry` 只对应 3 次 `wake`。
+
+### 修复
+
+- **① 一次退化被计两次**（真机 14:56:50.765 `deg-retry n=1` → .767 `text-degeneration CANCEL` + `deg-retry n=2`，同 2ms）：
+  流式尾重复（`index.js` 旧 `19465`）与 `assistant/message` 消息级（旧 `19992`）各调一次 `degOnCancel` ⇒ 一次退化吃 2 个名额，
+  「最多 3 次」实际只剩 ~1.5 次。改：`degOnCancel(sid, agent, info, src)` + **`DEG_DUP_WINDOW_MS=10000` 去重窗口**——
+  stream 路径记 `lastStreamAt`，message 路径窗口内见到即跳过计数，只留 `deg-retry-dup … since-stream=…ms` 痕便于对账。
+- **② wake 失败静默**：`ag.followup()` 抛错过去只进 `cwarn`（控制台），monitor 里既无 `deg-retry-wake` 也无 `deg-retry-no-followup`
+  ⇒ 事后无法区分「没重试」与「重试失败」（14:56 那次正是此形态）。改：followup 抛错 → `deg-retry-wake-fail … err=…`（monitor）+ cwarn；
+  非函数 → `deg-retry-no-followup … n=…`。
+- **③ sid 不可辨识**：`String(sid).slice(0,8)` 对 `session-<uuid>` 只留 `"session-"`（13:13~13:33 全不可定位）。新增 `degSid8()`
+  剥 `session-` 前缀（与 `recallSid8` 同口径），全部 deg 事件统一走它；`deg-retry-stop` 追加 `kind=`。
+- 复位时一并清 `lastStreamAt`。
+
+### 门
+
+- `_test-fixed-removed.mjs`：+**A35b**（去重窗口 / wake-fail / degSid8 静态）、+**B19**（stream→message 去重，streak 仍 1）、
+  +**B20**（message→stream 各自计数，streak=2）、+**B21**（短 sid 剥前缀）⇒ 该门 **68 PASS / 1 FAIL**（FAIL=R16，**改动前既有**，基线 4.5.23 同样红）。
+- 同步修订 A33/A35/A36 的签名正则（`degOnCancel` 增第 4 参）。
+- `_test-recall-reminder` 81/81、`_test-p0-recall-reach` 25/25、`_gate-trigger-channel` 14/0 不变。
+
+## v4.5.26（2026-11-13）：**P0-e.2 A 类精度三闸 + 冷却 2→5（换源后精度崩了的修复）**
+
+> 真机 6 小时数据（4.5.24 生效期间，基线 15:48）：RT 覆盖率 **86.7%**（旧 6~8%）、检索转化率 **30.6%**（旧 6.0%）——P0-a/b 成功；
+> 但 **A 类命中率 8.4% → 29.6%**，而跟进率仅 ~12%（Δfollowed 4 / 窗口 ~34）⇒ 提醒响得勤却指错地方。
+> 抽检命中的领域：`2026-09-03`（triggers=route/LLM/wait-float/Key）、`2026-10-02`（USB/connect/tcpip/端口/hello）、
+> `插件开发调整（工作区…）`（插件开发调整/ADB/knowledge/）、`agent周事项-冷节汇编`（MB/s/项目/\uXXXX）——**全是 dormant 会话残留 + 通用英文单词 + 2 字泛词**。
+
+### 修复（精度三闸，全部提到模块级纯函数便于门断言）
+
+- **① 只取 `state === "active"`**：噪声主题 308 个全是 `dormant`，而 dormant 的定义就是「长期没被召回」，拿它做「当下相关领域」提示本身错配。
+- **② `isSystemishTopicName`**：排除日期名（`^\d{4}-\d{2}-\d{2}$`）、`笔记·`/`会话摘要`/`会话检查点`/`精确字面量索引`/`漏网会话补档`/`会话主题`/`日记忆` 前缀、以及含「工作区」的主题名。
+- **③ `isJunkHintTrigger`（4.5.25 引入）+ `isWeakHintTrigger`**：弱 trigger = 中文 <3 字（项目/端口/字符，只有 1 个 bigram 无法加严）、纯英文/数字 <4 字符（USB/Key/LLM）；`route`（5 字符）按规则保留，属已知取舍。
+- **④ A 类冷却 2 → 5**（`inCooldown = (seq - lastSeq) < 5`）：配合三闸把 A 类拉回「偶发但准」；每轮保温已由 RT 负责，不靠 A 类喊话。
+- 实测全库过滤效果：参与匹配 **470 → 65 个主题 / 2175 → 149 个 trigger**（仍远大于旧 index.md 的 22 行）。
+
+### 门
+
+- `test/_test-p0-recall-reach.mjs`：+H15h（dormant 不参与）、+H15i（弱 trigger 谓词：2 字中文/3 字符英文=弱，长中文/≥4 字符英文/带数字=强）、+H15j（同主题长关键词仍命中）、+H18（冷却=5）⇒ **25/25 PASS**。
+- `_test-recall-reminder` 81/81、`_gate-trigger-channel` 14/0 不变。
+- 夹具踩坑（写进门注释）：① 同一 actor 连续建主题时 store 分档可能判灰区 ⇒ 强制 `draft`，测试里建完要 `setState(id,"active")`；② 启动自检会提前建表并缓存 60s ⇒ 测试必须先 `resetHintTableDb()` 再断言。
+
+## v4.5.25（2026-11-13）：**P0-e.1 trigger 质量闸（换源后真机抓到一次无关提醒）**
+
+> 真机（4.5.24 重启后 15:48）：A 类命中领域名 = `MEMORY-index-相机徕卡一瞬.md（2026-10-01 由 index.md 整节下沉）`。
+> 排查结论：**P0-e 换源是生效的**（该名字确为一条主题 T-0066，不是 index.md 行），但该主题的 triggers 是
+> `["index","相机徕卡一瞬.md","01 由 index.md 整节下沉",".trash-20261020/merged/","字符"]` —— 全是导入 index.md 时
+> 带进来的**文件名/描述句/回收站路径**，只有「字符」这类泛词能命中 ⇒ 一次与话题无关的提醒。
+> 全库实测：非归档主题 2335 个 trigger 里 **174 个（7.5%）** 是这类垃圾（`.md` 尾巴、`index.md` 描述句、`.trash` 路径、反斜杠路径、>20 字句子）。
+
+### 修复
+
+- **`buildMemoryHintTable` db 分支加 `isJunkTrig` 质量闸**（内联在函数内——`_gate-trigger-channel` 会把该函数源码抽到裸沙箱 eval，引用外部函数会 ReferenceError）：只杀「明显不是关键词」的 5 类，正常短词（`MB/s` / `107服务器` / `es_find`）全保留；过滤后仍有 trigger 的主题 463 个（仅 1 个主题因全垃圾被整体排除）。
+
+### 门
+
+- `test/_test-p0-recall-reach.mjs`：+H15f（垃圾 trigger 不参与匹配）、+H15g（同主题正常 trigger 仍命中，质量闸不误杀）⇒ **21/21 PASS**。
+- `_test-recall-reminder` 81/81、`_gate-trigger-channel` 14/0 不变。
+
+## v4.5.24（2026-11-13）：**P0 检索积极性——让提醒真正到达、且可执行**
+
+> 背景（用户体感 + 实测）：4.5.15 已做「每轮记忆检索提醒」（RT），但仍感觉 Agent 查询不积极。用 204 个会话日志 + monitor 环定位到 4 个断点，全部不是"提醒不够强"：①RT 门判「本会话有记忆」（新会话首轮恰不提醒——36c15752 实证 14:39:54 `skip reason=no-target`，写笔记后 14:55 才首次收到）；②文案是"说明书"（无祈使句，每轮同文 ⇒ 麻木）；③A 类表只 22 行且提示词在 db 模式查不到（实测 `memory_search "测试环境/格式"` → 0 条相关），且会被用户**粘贴的仪表盘表格**误命中（该轮命中 100% 由 1105 字粘贴表造成，真问句单独跑 0 命中）；④step>1 全关。
+> 方案与门：`docs/方案-4.5.24-P0检索积极性.md`。
+
+### 修复 / 新增
+
+- **P0-a RT 文案改「行动指令 + 显式弃权」**（`index.js` RECALL_TEXT_DB/MD）：`【记忆检索】先查再答：…判定无关先说明；库内有沉淀。…`（db=162/md=158 字符，≤180 门不变；线索锚点 `本会话有记忆` → `库内有沉淀`）。为守 180 预算去掉「摘要丢字面量→原文」（仍在 memory_search 工具描述，H9d 守着）。
+- **P0-b RT 门放宽**（`recallHasTarget` 第④条）：主题库非空即可召回 ⇒ 新会话首轮也发 RT（db 模式；md 模式行为逐字不变）。用户拍板「先按每轮发」，3 天后看转化率再定是否节流。
+- **P0-c A 类删豁免句**：`（纯读零成本；若无关可忽略本条）` → `（纯读零成本；判定无关则先说明再作答，不要静默跳过）`——把静默忽略变成可 grep 的显式弃权。
+- **P0-d `hintTextOf` 剥粘贴噪声**（新增 `stripPastedNoise`）：表格行（≥2 个 `\t` / 表头 / Markdown 表）整行丢弃；清洗后 >800 字符 ⇒ 只留「含疑问标记的行 + 末尾 600 字符」。修掉「粘贴仪表盘/日志 ⇒ A 类指错领域」。
+- **P0-e A 类表换源主题库**（`buildMemoryHintTable`）：db 模式用 `topics()` 的 **`effectiveTriggers`**（已剔除泛化 trigger）建表（`file=topic:<id>`，60s TTL），库空/md 模式回退 index.md；条目渲染对模型显示「主题库」而非内部 id。**单独提交、可单独回滚**。
+
+### 门
+
+- `test/_test-recall-reminder.mjs`：+H8k（行动指令/弃权）、+H8l（无旧豁免句）、+H13e（锚点已迁）；全套 **81/81 PASS**。
+- `test/_test-p0-recall-reach.mjs`（新增，已登记 `_run-suite.mjs`）：H14a-g 剥噪（含事故复现与正向不误杀）、H15a-e 换源/回退、H16a-e 门放宽/负向、H17a-b 弃权文案，**19/19 PASS**。
+- 回归：`_rehydrate-gate-selftest` 26/26、`_alignment-discipline-selftest` 28/28、`_p0-impl-selftest` 71/71、`_gate-trigger-channel` 14/0。
+- 坑：`buildMemoryHintTable` 会被 `_gate-trigger-channel` / `_test-index-compact` **抽源码在裸沙箱 eval** ⇒ 新代码必须写 `typeof TOPICDB !== "undefined"` 守卫，否则 ReferenceError。
+
+### 复核自动化（3 天后看转化率）
+
+- **`tools/p0-conversion.mjs`（新增）**：`--snapshot` 记基线（`.monitor.json` 的累计计数器 + 每会话 turn），默认模式出**差分报告**（RT 覆盖率 / 检索转化率 / 检索密度 / A 类命中率 + 领域增量 Top5），落 `docs/P0转化率复核-<日期>.md`。全部用累计计数器差分，**不依赖 2000 条事件环是否滚动**。
+- **Windows 计划任务 `DshReminder-P0Conversion-20261116`**（2026-11-13 建）：一次性 2026-11-16 10:00，`StartWhenAvailable=true`（错过会在下次可用时补跑），动作 `wscript.exe //nologo ~/.dsh/reminders/p0-conversion-check-20261116.vbs` ⇒ 跑报告并打开 Markdown。
+- 基线：`docs/p0-baseline.json`（2026-11-13T07:42Z，recallReminder=626 / memorySearch=657 / hintA=1037 / turnsTotal=2814）。**重启 4.5.24 后建议重跑 `--snapshot` 把窗口起点对齐到生效时刻**。
+
+## v4.5.23（2026-11-12）：**内存观测加 heap 上限 + 会话日志批量瘦身工具（含 tool-addition 引用保护）**
+
+> 背景：4.5.22 后重启实测打开 100MB 会话时 host main **5,405MB**（合计 7,023MB，未崩）。查明：该会话有 **3 个 seeded 子会话，每个 39.3MB / 解压 258.2MB / 10 万事件**（父会话也是 258MB）⇒ 同时加载 4 份全量历史 ≈ 1.03GB 文本 + 40 万事件对象。
+> 真机踩坑：第一版瘦身工具把「被 `developer/message` tool-addition 引用的历史 header」也裁了 ⇒ 加载报 `SessionFormatError: ... requires a complete tool definition in headerSeq 25775`（已恢复备份并修复）。
+
+### 修复 / 新增
+
+- **`tools/slim-session-log.mjs` 修复**：预扫描所有 `tool-addition` 引用的 `headerSeq`（真机 12 个）⇒ 这些 header 的 tools **保留完整定义**；写盘前新增「引用完整性校验」（343 条 tool-addition 必须都能找到完整定义，否则拒绝写盘）。
+- **`tools/slim-all-sessions.mjs`（新增）**：批量扫描 `~/.dsh/sessions/**/session.v4.jsonl.zstd`，对 >阈值（默认 30MB）且**空闲可写**的日志逐个瘦身（自动备份、失败跳过）。
+- **桌面「重启并瘦身DSH会话日志.cmd」（新增）**：等 DSH 退出 → 批量瘦身 >30MB 日志 → 以 `--js-flags=--max-old-space-size=6144` 重启 DSH（heap 4GB→6GB）。**不打断正在跑的任务**。
+- **内存观测加 `heapLimitMB`**：`__memHooks.agentRegistryStats()` 与 5 分钟 monitor `mem` 事件现在输出 `heap=已用/上限MB`，用于验证 `--js-flags` 是否生效。
+
+### 已知 / 说明
+
+- 正在写入的会话日志**不能**在线替换（会丢事件）⇒ 批量瘦身只在 DSH 退出后执行（脚本自动等待）。
+- 实测 4 个大会话日志压缩体积 95.7+39.3×3MB，解压后各 258MB（膨胀比 2.7–6.6×）；瘦身可省 ~75MB/个解压文本。
+
+## v4.5.22（2026-11-12）：**内存：不再持有 agent（删 agentsAnyBySid）+ disposed 清理 + 观测**
+
+> 动因：2026-11-12 22:02 实测 host **main 进程 1,969MB → 2,018MB（约 1MB/s 增长）**、9 进程合计 3,764→3,975MB（改前曾 3.28GB 崩溃）。
+> 方案 `docs/方案-4.5.22-内存增长与agent引用泄漏.md`；CRA 审计 A（`docs/audit/mem-retention_AUDIT-A_2026-11-12.md`）/ B（`..._AUDIT-B_...`）结论：**主嫌疑错位**（4.5.19 的 `agentsAnyBySid` 只是放大器，`agentsBySession` 顶层强引用 + DSH 自身会话状态才是大头）⇒ 推荐 **S3：不持有 agent，cancel 时宿主注册表现查**（比 WeakRef+prune 确定、零新状态、不依赖 GC）。
+
+### 修复
+
+- **删除 `agentsAnyBySid`**（4.5.19 引入的「强引用所有 agent 含子代理」）：`cancel` 两处（流式/消息级退化熔断）改 `agentBySidLive(sid)` —— 先查 `agentsBySession`（顶层），未命中再 `ctx.get("agents").get(sid)` 现查（宿主 `enter()` 强校验 `agent.id === session.id`，`get` 返回 live agent）。取不到 ⇒ 不 cancel + `monitor deg-agent-miss` 留痕（不再静默）。
+- **`agent/disposed` 清理**：宿主注销 agent 时删除 `agentsBySession` / `agentSeenAt` 条目、清 `LAST_TOP_AGENT`（审计 A M1 / B F3：顶层会话 agent 含整份 session log，100MB 会话解压后数百 MB，此前只 set 不 delete ⇒ 永不释放）。
+- **择父活性校验**（审计 A M7）：`pickSpawnParent.usable()` 增加 `hostLive()`（`ctx.get("agents").get(sid) === a`；服务不可用时放行旧宿主），避免 rc.2 下用死父 spawn 直接 `UNAUTHORIZED`。
+- **队列/缓冲上限**（审计 A M6/M-G5/M-G7）：`REGRESSION_QUEUE` per-sid 20 / 全局 500；`TEXT_STREAM_BUF` 加 `at` 时间戳 + 5 分钟惰性清理 + 上限 200（防 `end` 帧丢失的断流残留）。
+
+### 新增观测（审计 A M-G1/M-G2：先有数据再谈修复）
+
+- `__memHooks.agentRegistryStats()` → `{top,lastTop,seenAt,guards,regQ,streams,heapUsedMB,rssMB}`。
+- 每 5 分钟一条 monitor `mem` 事件：`registry top=… guards=… regQ=… streams=… heap=…MB rss=…MB`；`guards>50 / streams>50 / regQ>200` 时 cwarn。
+
+### 门
+
+- `_test-fixed-removed`：A33/A34 改为 4.5.22 语义（现查仍覆盖子代理 / any-map 无残留）、新增 A38–A40（不持有/disposed 清理/观测+上限+活性）⇒ **64 PASS / 1 基线 FAIL（R16）**。
+
+### 已知
+
+- 审计结论：**本版不保证 main 内存显著下降**（DSH 自身持有 100MB 会话解压态是主因）；本版目标是「消除插件侧的进程级持有 + 提供可归因观测」。验收看 monitor `mem` 与 `__memHooks` 是否回落，而非单看进程内存。
+- 4.5.23 计划：task-10（移除 used 闸旧迁移 + 漏网面板控件清理）。
+
+## v4.5.21（2026-11-12）：**同质化退化熔断后自动重试（≤3 次）+ dream 启动时序修复**
+
+> 用户口径（2026-11-12 逐字）：「对于对话的中断我们进行中断并提醒重试，最多3次后完全停下并提醒用户」；追问澄清：「我说的是我们的**同质化输出**的中断」。
+> 真机现象（21:49:45）：退化检测 → `stream-cancel` 熔断 → 界面显示「已停止」，但**没有继续**（4.5.19 只做到熔断，没做重试）。
+
+### 新增
+
+- **退化熔断后自动重试 ≤3 次**（`DEG_RETRY` 状态机，模块级）：
+  - 每次熔断后：排一条 pre-step 提醒（`degRetryNoticeText`）+ 1.2s 后 `agent.followup(makeMessage("（dsh-memory 自动重试）…"))` 唤醒下一轮；
+  - 连续第 4 次仍退化 ⇒ **停止自动重试**：monitor `deg-retry-stop` + 会话内 notice（`makeNoticeMessage`，落表前过 `canSurfaceAppend` 400guard）+ 客户端 Toast（ops 环 `tool="deg-stop"`，client 显示「⚠️ 同质化输出连续中断 3 次，已停止自动重试」）；
+  - 复位：`turn/end reason.kind=completed` 或用户真实消息 ⇒ 计数清零（用户接管即恢复额度）；
+  - 用户主动停止（cancel kind=user）**不触发**自动重试（本状态机只在退化 cancel 时调用）。
+- **dream 启动时序修复**：插件 init 时 `subagents` 服务可能未就绪（真机 21:41:39「自动整合：subagents 服务不可用，跳过」，要等整小时 tick）⇒ 改为 **60s 重试 ×5**，仍不可用才放弃。
+
+### 门
+
+- `_test-fixed-removed` 新增 A35–A37（状态机/两处接入/复位钩子/dream 重试）+ B16–B18（计数/复位/上限常量行为）⇒ 61 PASS / 1 基线 FAIL（R16）。
+- `_text-degeneration-selftest` 47/47 不变；`_gate-plugin-load` 仅基线 v2.6.7。
+- client：`opsBaseText` 识别 `tool="deg-stop"` 显示专用文案（payload 含 client）。
+
+### 已知 / 后续
+
+- **4.5.22 计划**：移除 `used` 闸旧迁移（`resolveInjectUsedOnce` + `sessionHasRealUserTurn`/`scanWindowForTurn` 死代码）+ 清理 client 设置面板「漏网会话检测天数/处置方式」控件（task-10）。
+
+## v4.5.20（2026-11-12）：**会话日志有界解码（治 100MB 会话整份解码致 host 3.28GB OOM）**
+
+> 转交件：`C:\Users\Starry\.dsh\patches\dsh-memory-4.5.19-bounded-decode.md`（原定 4.5.19，因 4.5.19 已被「子代理退化熔断」占用 ⇒ 顺延为 4.5.20）。
+> 崩溃实证：`crash-2026-11-12T13-02-57-808Z-host.log`，`exit 134`，GC `3282.7 (3366.0) -> 3278.7 MB`（只回收 4MB）。
+> 根因：`resolveInjectUsedOnce()` 只为判断「会话有没有真实用户回合」，却走 `decompressSessionLog → decodeSessionLog` 把 100MB 会话整份解压（100MB→297MB→concat→~600MB 字符串→split 10 万行，峰值 ≈1.5GB；叠加会话常驻 1.3–1.8GB = 3.28GB）。
+> 修法：**有界解码** —— 大文件只读尾部 8MB + 头部 1MB 窗口、逐帧精确边界解码、两端未见返回 `null`（未知，不判 false ⇒ 不误归档）。
+
+### 修复
+
+- 新增 `readWindow` / `scanWindowForTurn` / `sessionHasRealUserTurn` / `decodeFramesIn`（模块级，`ZSTD_MAGIC` 之后）；`sessionHasRealUserTurn`：≤8MB 整份（行为同旧版）/ >8MB 尾部 8MB + 头部 1MB / 两端未见 ⇒ **null**（调用方保守判「已用」）。
+- `decodeSessionLog` 改有界解码：>8MB 只解尾部窗口，返回新增 `partial` 字段（≤8MB 行为与旧版一致）。
+- `resolveInjectUsedOnce` 改调 `sessionHasRealUserTurn`（不再整份解压）。
+- **`decompressFrameAt` 加固**：`maxOutputLength=64MB`（伪 magic/垃圾字节声明超大解压尺寸 ⇒ 不再 ERR_MEMORY_ALLOCATION_FAILED/巨型字符串）；支持精确帧尾 `end`（窗口截断尾帧按边界解、避免 Z_BUF_ERROR 整帧丢弃）。
+- `_test-raw-decode` 前提断言环境自适应（Node 24.22 的 `zstdDecompressSync` 已能解多帧）。
+
+### 门
+
+- 新增 `test/_test-raw-decode-bounded.mjs`（13/13：a–g 七项 + 小文件回归 + RSS 增量 <80MB 实测 20.4MB），已登记 `_run-suite.mjs`。
+- `_test-raw-decode` 11/0（改后由 10/1 转绿）。
+
+### 验收（重启后）
+
+- 打开 `session-1b736c53`（100MB）后 host 工作集**不出现 >2GB 尖峰**（改前 3.28GB 崩）。
+- 该会话仍判「已用」，不误归档；检查点无 preset-fallback / 无 OOM。
+- **重启前先关掉 100MB 会话标签**，重启后再打开。
+
+## v4.5.19（2026-11-12）：**子代理输出退化熔断补位（真机 hasAgent=false 事故）**
+
+> 动因：真机 `20:44:39 stream-hit c08974d9 … hasAgent=false` —— 徕卡会话（100MB）里一个 **`isSeeded:true` 的宿主子代理**（会话日志 43MB、`agentPreset=standard`、`delegationDepth=1`）输出退化（`maxN=92 rows=222`），插件**检测到了却没能 cancel**：`agentsBySession` 按 v10.3 设计只记顶层会话，子代理 sid 查不到 agent ⇒ 只留痕不熔断，继续烧 token。主会话（顶层）一直正常熔断 ⇒ 用户观感「子代理不拦、主会话正常」。
+> 修复：新增 `agentsAnyBySid`（所有 agent 含子代理，LRU 1000）+ `rememberAnyAgent()` 在 `agent/created` 登记；流式与消息级退化熔断的 agent 查找改为 `agentAnyBySid()`（顶层优先、子代理兜底）；子代理无 pre-step 注入通道 ⇒ 回归提醒排队对子代理跳过（cancel 仍执行）；monitor 事件加 `scope=sub|top`。
+
+### 修复
+
+- **子代理输出退化可熔断**：`agent/assistant-stream` 的 stream-hit cancel 与 `session/event` 的消息级 cancel 都覆盖子代理（原来 `agentsBySession` 只记顶层 ⇒ `hasAgent=false` 只检测不动作）。
+- 子代理退化不再排无用的 pre-step 回归提醒（防队列增长），熔断路径不变。
+
+### 观测 / 验证
+
+- 子代理退化时 monitor 应出现 `stream-cancel <sid> …`（`hasAgent` 不再为 false）；消息级带 `scope=sub`。
+- 真机样本：`c08974d9`（`isSeeded:true`，父会话 `session-1b736c53…`，日志 43MB）—— 4.5.19 起同类退化会被 cancel。
+
+### 已知（独立跟进）
+
+- rc.2 子代理 **seeding 已实证**（`isSeeded:true`；100MB 父会话 ⇒ 43MB 子日志）⇒ 大会话首次压缩/子代理启动成本高，归 **task-6（P2）** 单独处理，不在本版范围。
+
+## v4.5.18（2026-11-12）：**DSH 0.2.2-rc.2 子代理适配（致命）+ AGENTS 团队段迁移 + 队友语义**
+
+> 动因：宿主升 **0.2.2-rc.2** 后，`startActivation(spec)` 的 spec 从 **nested（spec.request.*，0.2.1）** 变成 **flat（spec.*，0.2.2）**，
+> 而插件只把 `parent` 放进 `request` ⇒ rc.2 读 `spec.parent.id` 直接 `Cannot read properties of undefined (reading 'id')`
+> ⇒ **压缩子代理 / 意图检查点 / 合并维护 / dream 整合 四链路全停**（19:33~20:10 日志每 30s 一轮；`.integrate.json` lastSuccessAt 停在 11-11 21:37）。
+> 设计：`docs/方案-4.5.18-rc2子代理适配与队友语义.md`；CRA 审计 A（`docs/audit/rc2-subagent_AUDIT-A_2026-11-12.md`，A-G1′~A-G14）、B（`..._AUDIT-B_...`，S3′）。
+
+### 修复（P0）
+
+- **子代理 spec 形状适配**：`startSubagentCompat` 改为**形状探测**（flat 先试；形状类错误 ⇒ nested 重试一次并缓存 `SUBAGENT_SPEC_SHAPE`），**flat 必须摊平整个 req**（`prompt/parent/maxDepth/agentPreset/outputSchema/agentOptions/cwd…`），`label/signal/delivery` 留顶层；`agentPreset` 与 `maxDepth` 在 rc.2 下不再静默失效（mem-writer 精简 preset 恢复、dream `maxDepth:2` 恢复）。
+- **空 `childId` fail-closed（A-G8）**：适配层对空 childId 抛 `__spawnFail="empty-child-id"`（cwarn + monitor），两处调用点加 `if (run && run.id)` 守卫 —— 防 `markPluginSubagent("")` 静默 no-op 导致插件子代理被当普通子代理。
+- **preset 错误分类（A-G9/A-G10）**：只有 preset 相关错误才「去 preset 重试」；协议/权限/空 id 错误直接本轮放弃（不再二次 spawn、不再打误导性 preset 警告）；`UNAUTHORIZED / exact live parent` 识别为真错误不重试。
+- **失败留痕（A-G3′）**：`compactOnce` 外层 catch 加 `monitorEvent("…","subagent-fail …")`；dream 启动失败 catch 加 `monitorEvent("dream","start-fail …")` + `dreamProgressPatch({status:"failed", error})`（19:37 那种「只 cwarn、持久层无痕」不再发生）。
+- **`MAX_PLUGIN_SIDS` 200→1000（A-G11）**：降低 LRU 淘汰导致的「插件子代理被误判可写笔记」概率。
+
+### 变更（P1/P2）
+
+- **AGENTS 团队段迁移**：`AGENTS.template.md` 的「协作方式」从 `spawn_teammate` 改为 `subagent` / `subagent_fork`（rc.2 已移除旧工具），补「Team 内置、`team_task_*` 不变、已存在子代理用 `send_message` 续跑」；同步更新 `memory_write` 描述句。本机 `~/.dsh/AGENTS.md` 已整文件替换（备份 `AGENTS.md.bak-20261112-teammate`）。
+- **队友语义（C 项，S3′）**：`memory_note` 闸从「非顶层会话即拒」改为「**只拒插件自己的子代理**」（复用 `isPluginSubagent(sid)` + label 前缀 `dsh-memory-` 双判据；空 sid 保守拒）；普通子代理 / rc.2 队友恢复写会话笔记。新增**常量 kill-switch `NOTE_FROM_SUBAGENTS`**（非配置项，改 false 即回旧行为）。
+- 门同步：`_memory-note-selftest`（A10 改断言 + C14/C15 三态）、`_p25-write-guard-selftest`（B11 文案口径）、`_test-fixed-removed`（A26~A32 静态 + B14/B15 spec 构造行为）。
+
+### 已知行为 / 成本
+
+- AGENTS.md 变更 ⇒ 所有会话下一次首请求**一次性前缀缓存 miss**（预期；AGENTS.md 是注入前缀的一部分）。
+- C 项无配置项，回滚靠改常量重发；**不要回退到 4.5.17**（= A 项未修，dream 全停）。
+- 0.2.1 宿主兼容性本机**无法运行验证**（桌面/CLI 两份 asar 均 0.2.2-rc.2，仅全局 npm CLI 源码佐证 nested 分支）；已用形状探测兜底并标未验证。
+- 子代理写笔记无提醒（`#6528 if (!isSub)` 只给顶层会话发 note 提醒）⇒ 噪音取决于模型主动调用；观察指标 `monitorEvent("note","from-subagent …")`。
+
+## v4.5.17（2026-11-12）：**检索积极性 P0 四条 + CRA 修复**
+
+> 动因：用户观察「Agent/子 Agent 对记忆使用积极性不高，note 积极、search 不积极」；真机量化：提醒后回查率 35%（followed 701 / ignored 1304）、memory_search 平均返回 3,639 字符 / 2.17s、11-12 当天主会话 884 条消息 vs memory_search 48 次。
+> 流程：CRA 审计 `docs/audit/retrieval-activity-p017_AUDIT_2026-11-12.md`（判定**阻断**）→ 8 条护栏 G1~G8 修复 → 复核 `docs/audit/retrieval-activity-p017_IMPL_REVIEW_2026-11-12.md`。
+
+### 新增
+
+- **memory_search brief 默认档**：每主题首条命中行硬截 160 字；db 预算 1400（旧 3600）、md 每文件 1 行（旧 3 行）；超预算尾部列「其余 N 个命中主题：topic:id「名」」清单（可发现性不降）；`detail:true` 回 4.5.16 全量；`/memory-search` 命令层强制全量；**子代理/插件子代理调用强制全量**（writer 质量保护）。
+- **RT 文案具体化**：A 类最近命中领域名以「（相关领域：X）」进 RT 文本（per-sid Map + 30min TTL + 后缀自适应截断，总长 ≤180）。
+- **Verify-before-act**：RT 加「过期→先验证」；R2 重灌 head 加「记忆可能过期：动手前用 memory_search/memory_read 验证相关结论」（独立 flag `verifyBeforeAct`，默认 true）。
+- **memory_note 返回挂 search 提示**：成功/重复返回追加「先 memory_search 查是否已有」（写前查重）。
+
+### 修复（CRA）
+
+- **G1 brief 可发现性**：旧 900 预算直接 slice ⇒ 主题块切半、被截主题不列 ID（实测 8 主题只可见 ~4.5）；现 1400 + 行截断 + 其余清单（实测 brief=1499 字可见 8 主题 vs detail=3635 字可见 3）。
+- **G2 RT 线索可达性**：旧 base md=179 + 最小后缀 7 = 186 > 180 ⇒ 线索永不出现（静态门假绿）；base 压到 db=155/md=166 + 后缀自适应。
+- **G3 `_verifyNote` 与 `rebuildLearnings` 解耦**为独立 flag（否则关 learnings 静默丢 verify 提示 + `_test-rehydrate-learnings` L4j 红）。
+- **G4 线索**：per-sid 隔离 + TTL + `String(sid)` 归一 + `clue=1` 观测。
+- **G7 detail 归一**：兼容 `{query:{detail:true}}` 嵌套形态。
+
+### 门
+
+新增 `test/_p017-activity-gate.mjs`（16/0 常驻门：brief 可发现性 / detail 归一 / 子代理全量）；`_test-recall-reminder` 78/0（新增 H12a-c、H13a-d 动态线索门）；`_test-rehydrate-learnings` 36/0；其余门全绿（基线红 2 个：`_test-search-commands` 3、`_gate-plugin-load` 1，与本次无关）。
+
+### 已知成本
+
+- 工具 description/schema 变更 ⇒ 升级后每会话首请求一次性前缀缓存 miss（预期）。
+- brief 无独立 flag（回滚靠常量）；brief 取主题内 ord 首行而非最高分行（后续优化）。
+
+## v4.5.16（2026-11-11）：**未沉淀清单换源（md → mem.db）+ 账本口径修复**
+
+> 修复一个「功能已实质失效但报告仍在报数」的缺陷：md 版扫描源自 2026-10-30 起冻结（真源迁主题库），
+> 且 `cap=300` 在 `sessions/archive/2026-09-29.md` 处截断 ⇒ 报告恒为「300+（8~9 月）／新增 0」，是**源冻结假象**。
+> 设计：`docs/方案-4.5.16-未沉淀清单换源与口径.md`；CRA 审计：`docs/audit/undeposit-db_AUDIT-A_2026-11-11.md`（14 条护栏）、`..._AUDIT-B_2026-11-11.md`（方案对比/失效路径）。
+
+### 新增
+
+- **DB 版扫描 `scanUndepositedDb(store, opts)`**：**主题口径**分类（raw = 日摘要/会话检查点/笔记/子代理对话摘要/会话摘要主题的活句；src 只做窗口日期），已沉淀侧改用**字面量集合**比对（取代 `includes` 子串判定，修掉 10% 假「已沉淀」），候选按日期倒序后 cap **2000**。实测端到端 **~300~460ms**（真库副本、含 506 条墓碑过滤；原 includes 方案 1,778ms；md 版 705ms）。
+- **`MemoryStore.allSentences()`**（`memtopic/src/memory-store.mjs`）：全库活句摊平的**只读薄包装**（复用 `_liveSentencesByTopic`，含墓碑过滤）。
+- **水位账本 schema v2**：entry `{f:firstSeen, s:lastSeenUndeposited, n:missedRounds}`；兼容 v1（number），**v1 遗留条目 n=-1 永不出账**（防换源首轮批量误删）；出账双条件 `n>=3 && 距 lastSeen>=7 天`，且仅「DB 轮 + 扫描 ok + 未截断 + 原始侧>0 + storeReady」五前置满足时才推进；2000 上限裁剪**优先保留待出账项（n>=1）**。
+- **`_gate-freeze-sync.mjs`**：新增 memtopic `memory-store.mjs` 三 profile 一致性断言（此前只比 `index.js`）。
+
+### 修复
+
+- **`aged` 口径 B**：只统计「本轮 items 中 firstSeen > 21 天」的条数（旧口径对全账本算，含已沉淀项 ⇒ 虚高 812）。
+- **账本 v2 算式**：裁剪排序与 aged 改走 `depositEntryOf()` 归一化（旧式 `next[b]-next[a]`、`now-(prev[k]||0)` 在对象条目上会得 `NaN` ⇒ 裁剪反保最老、aged 静默 0）。
+- **出账永不触发**：调用点原为 `if (dw.items.length)` 才进账本 ⇒ 空 items 轮永不推进；现改为扫描 ok 即进账本（空集也算「本轮观测」）。
+- **日期口径硬规则**：`^sessions/(archive/)?YYYY-MM-DD` 取 src 日期；src 无 ISO 日期 ⇒ 排除（**禁止 created_at 兜底**——archive 4,299 句 created_at 全是导入日 10-29）；`note:`/空 src 才用句子 created_at。
+
+### 已知行为（非缺陷）
+
+- 首轮换源：旧账本 864 条 v1 条目保留为历史（`n=-1`，永不主动出账；**账本触及 2000 上限时仍会按 firstSeen 被裁**，即「保留」只在上限内成立），新口径「新增」会一次性跳高（真库实测 **409 条**），`滞龄 >21 天` 从 0 重新累计。
+- DB 不可用/降级轮回落 md 版，报告标注 `源=md(已冻结)`，**该轮不出账**。
+- 报告文本仍经既有 `dangling` 通道写入 `.integrate.json` 的 `progress.dangling`（非新增字段）。
+- **账本无跨进程锁**（`.deposit-watch.json` 读取-修改-写回，无并发保护）：三 profile 若同刻各跑一轮 dream，可能互相覆盖/删对方刚写条目（概率未实测；建议后续加进程内单飞或文件锁）。
+- **回滚限制**：v2 账本被 4.5.15 读取时，旧式 `now - prev[k]` 会得 `NaN`（aged 静默 0、裁剪排序失真）。回滚前应删除或备份 `.deposit-watch.json`。
+- 2000 上限裁剪**不受出账前置约束**（防文件无限增长的硬闸，非观测轮也会裁）——与「账本零变更」口径的边界即此一处。
 
 ## v4.5.15（2026-11-11）：**记忆检索提醒（每轮）+ 升级协议 + 重建注入 learnings**
 

@@ -45,9 +45,14 @@ ok(/const name = "笔记·" \+ wsKey \+ "\/" \+ sid8;/.test(src), "A5 主题命�
 ok(/store\.seedTopic\(\{ name: name, triggers: \[sid8, wsKey\]/.test(src), "A6 建主题走 seedTopic（createTopic 会被禁建区拦，P2.5 同坑）");
 ok(/const dup = cur\.find\(\(s\) => \{ const tx = String\(\(s && s\.text\) \|\| ""\); return !isNotePointerText\(tx\) && tx\.trim\(\)\.endsWith\(text\); \}\)/.test(src), "A7 同内容去重（4.5.2：指针行不参与后缀判等）");
 ok(/text\.length > 2000/.test(src), "A8 单条上限 2000 字");
-// [对齐 MiMo 2026-11-05] 子代理不写会话笔记：闸门 + 与既有 isTopLevelSession 口径一致
+// [4.5.18] rc.2「队友即子代理」：闸门改为「只拒插件自己的子代理」（registry + label 双判据），
+//   普通子代理/队友放行；常量 NOTE_FROM_SUBAGENTS 为 kill-switch（false ⇒ 回旧行为：子代理全拒）。
 ok(/code: "SUBAGENT_SKIP"/.test(src), "A9 有子代理闸门（SUBAGENT_SKIP）");
-ok(/typeof isTopLevelSession === "function" && !isTopLevelSession\(ag\)/.test(src), "A10 闸门复用 isTopLevelSession（与「子代理不吃注入」同口径）");
+ok(/const NOTE_FROM_SUBAGENTS = true;/.test(src) && /isPluginSubagent\(_noteSid\)/.test(src) && /_noteBlocked = !!ag && !_isTopForNote/.test(src),
+  "A10 闸门改为「只拒插件子代理」（复用 isPluginSubagent + kill-switch 常量）");
+// [4.5.17 检索积极性] note 返回挂 search 提示：利用 note 高频通道反向驱动检索（写前先查重）
+ok(/先 memory_search\(\\"<关键词>\\"\) 查是否已有/.test(src), "A11 成功返回挂 search 提示（写前先查重）");
+ok(/同内容已存在，未重复追加。可直接复用该句；想找相关旧结论时用 memory_search/.test(src), "A12 重复返回也挂 search 提示");
 
 // ── B 注入引导 ──
 ok(/memory_note 记一笔/.test(src), "B1 读取纪律注入含 memory_note 引导");
@@ -106,11 +111,16 @@ if (ready) {
   const r6 = await call({ text: "无 cwd 场景" }, { name: "memory_note", agent: { session: { id: SID } } });
   ok(r6.code === "NO_CWD", "C12 无 cwd → NO_CWD", r6.code);
 
-  // [对齐 MiMo] 真子代理（origin=subagent）被拒；teammate（独立会话、无 origin 标记）仍可写
+  // [4.5.18] rc.2「队友即子代理」：普通子代理（未登记）可写自己的笔记；插件子代理（registry 登记）仍拒
   const execSub = { name: "memory_note", agent: { session: { id: "b2c3d4e5-1111-2222-3333-444455556666", header: { origin: "subagent", cwd: "E:\\工具\\note自测项目" } } } };
-  const rSub = await call({ text: "子代理不该写进去的笔记（应被拒）" }, execSub);
-  ok(rSub.ok === false && rSub.code === "SUBAGENT_SKIP", "C14 子代理被拒（SUBAGENT_SKIP）", rSub.code);
-  ok(!(store.topics() || []).some((t) => String(t.name).indexOf("笔记·") === 0 && String(t.name).indexOf("b2c3d4e5") >= 0), "C15 被拒后没有建出子代理主题");
+  const rSub = await call({ text: "普通子代理（rc.2 队友）的笔记：应允许。" }, execSub);
+  ok(rSub.ok === true, "C14 普通子代理/队友可写会话笔记（rc.2 语义）", rSub.code || "ok");
+  const plugSid = "d4e5f6a7-1111-2222-3333-444455556666";
+  if (typeof mod.__markPluginSubagent === "function") mod.__markPluginSubagent(plugSid);
+  const execPlug = { name: "memory_note", agent: { session: { id: plugSid }, header: { origin: "subagent", cwd: "E:\\工具\\note自测项目" } } };
+  const rPlug = await call({ text: "插件子代理不该写进去的笔记（应被拒）" }, execPlug);
+  ok(rPlug.ok === false && rPlug.code === "SUBAGENT_SKIP", "C15 插件子代理仍被拒（SUBAGENT_SKIP）", rPlug.code);
+  ok(!(store.topics() || []).some((t) => String(t.name).indexOf("笔记·") === 0 && String(t.name).indexOf("d4e5f6a7") >= 0), "C15b 被拒后没有建出插件子代理主题");
   // teammate 形状：session.header 有 cwd 但无 origin → isTopLevelSession 兜底为顶层 ⇒ 允许
   const execMate = { name: "memory_note", agent: { session: { id: "c3d4e5f6-1111-2222-3333-444455556666", header: { cwd: "E:\\工具\\note自测项目" } } } };
   const rMate = await call({ text: "teammate 独立会话的笔记。" }, execMate);
