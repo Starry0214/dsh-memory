@@ -321,7 +321,12 @@ function intentBody(text) {
   else R.warn("I10 工具调用一行摘要：未见 tool 标记（实现可能只取文本消息；任务书要求『工具调用/结果的一行摘要』，建议实现方确认）", "");
 }
 
-// ═══════════════════════════ B：预算与护栏（总 ≤3000 + 删序） ═══════════════════════════
+// ═══════════════════════════ B：预算与护栏（总 ≤ 总预算 + 删序） ═══════════════════════════
+// [4.5.38] cap / 总预算从**源码解析**派生（B 段由多个 `{}` 块组成，提到块外才能共用；本文件非顶层不能 await）
+const _srcB0 = fs.readFileSync(TARGET, "utf8");
+const CAP_S8 = {};
+for (const m of _srcB0.matchAll(/name: "([^"]+)", cap: (\d+), core: (?:true|false)/g)) CAP_S8[m[1]] = Number(m[2]);
+const TOTAL_BUDGET = Number((_srcB0.match(/const INTENT_TOTAL_BUDGET = (\d+);/) || [])[1] || 4000);
 {
   const GUID_KEEP = randomUUID();
   const GUID_DROP = randomUUID();
@@ -334,13 +339,13 @@ function intentBody(text) {
   const md1 = readMd(sc1.h);
   const body1 = intentBody(md1);
   R.ok(md1.includes("<!-- intent: " + CID1), "B1 前置：超限输出仍落盘（走护栏裁剪，不是直接丢弃）", "bodyLen=" + body1.length);
-  R.ok(body1.length > 0 && body1.length <= 3050, "B2 总输出 ≤3000 字（实测 " + body1.length + "，含标记容差）", "bodyLen=" + body1.length);
+  R.ok(body1.length > 0 && body1.length <= TOTAL_BUDGET + 50, "B2 总输出 ≤ 总预算+50 容差（实测 " + body1.length + "）", "bodyLen=" + body1.length);
   R.ok(hasSection(body1, "本次目标") && hasSection(body1, "当前状态") && hasSection(body1, "下一步行动") && hasSection(body1, "关键结论"), "B3 前三节 + 关键结论不删（本次目标/当前状态/下一步行动/关键结论）", "");
-  R.ok(hasSection(body1, "文件与代码") && hasSection(body1, "错误与修复") && sectionBody(body1, "文件与代码").length <= 300,
-    "B4 [4.5.35 P-A] cap 先行：文件与代码/错误与修复 不再整节删（本 case 260<cap300 原样保留）",
+  R.ok(hasSection(body1, "文件与代码") && hasSection(body1, "错误与修复") && sectionBody(body1, "文件与代码").length <= CAP_S8["文件与代码"],
+    "B4 [P-A] cap 先行：文件与代码/错误与修复 不再整节删（未超 cap 原样保留）",
     "文件正文=" + (sectionBody(body1, "文件与代码") || "").length);
-R.ok(hasSection(body1, "未决问题") && sectionBody(body1, "未决问题").length <= 200,
-    "B4b [4.5.35 P-A] 未决问题 1400→裁到 ≤200（节仍在，只裁尾）",
+R.ok(hasSection(body1, "未决问题") && sectionBody(body1, "未决问题").length <= CAP_S8["未决问题"],
+    "B4b [P-A] 未决问题 超 cap → 裁到 ≤cap（节仍在，只裁尾）",
     "未决正文=" + (sectionBody(body1, "未决问题") || "").length);
 R.ok((body1.match(/> 预算压缩：/g) || []).length === 1 && /session_search sid8=/.test(body1) && /已裁「/.test(body1), "B4c 归一后末尾追加一条裁剪指针（已裁 + sid8）", (body1.match(/> 预算压缩：[^\n]*/) || [""])[0]);
   R.ok(hasSection(body1, "任务与待办") && hasSection(body1, "未决问题"), "B5 cap 先行后 8 节全在（任务/未决仍在，仅未决被裁尾）", "");
@@ -355,12 +360,12 @@ R.ok((body1.match(/> 预算压缩：/g) || []).length === 1 && /session_search s
   const CID2 = "p2b2-" + randomUUID();
   await spawnViaCompaction(sc2, CID2, HOST_SUMMARY);
   const body2 = intentBody(readMd(sc2.h));
-  R.ok(body2.length > 0 && body2.length <= 3050, "B8 case2 总输出 ≤3000", "bodyLen=" + body2.length);
+  R.ok(body2.length > 0 && body2.length <= TOTAL_BUDGET + 50, "B8 case2 总输出 ≤ 总预算+50", "bodyLen=" + body2.length);
   R.ok(hasSection(body2, "文件与代码") && hasSection(body2, "错误与修复") && hasSection(body2, "任务与待办")
-    && sectionBody(body2, "任务与待办").length <= 200,
-    "B9 [4.5.35 P-A] cap 先行：任务与待办/未决问题 1400→200 裁尾，8 节全在（不再依次整节删）",
+    && sectionBody(body2, "任务与待办").length <= CAP_S8["任务与待办"],
+    "B9 [P-A] cap 先行：任务与待办/未决问题 超 cap 裁尾，8 节全在（不再依次整节删）",
     "任务正文=" + (sectionBody(body2, "任务与待办") || "").length);
-  R.ok(hasSection(body2, "未决问题") && sectionBody(body2, "未决问题").length <= 200, "B10 [4.5.35 P-A] 未决问题裁到 ≤200（节保留）", "未决正文=" + (sectionBody(body2, "未决问题") || "").length);
+  R.ok(hasSection(body2, "未决问题") && sectionBody(body2, "未决问题").length <= CAP_S8["未决问题"], "B10 [P-A] 未决问题裁到 ≤cap（节保留）", "未决正文=" + (sectionBody(body2, "未决问题") || "").length);
 }
 {
   // case3：未决+任务+错误 都需删 ⇒ 删序 未决 → 任务 → 错误；文件保留
@@ -372,10 +377,10 @@ R.ok((body1.match(/> 预算压缩：/g) || []).length === 1 && /session_search s
   const CID3 = "p2b3-" + randomUUID();
   await spawnViaCompaction(sc3, CID3, HOST_SUMMARY);
   const body3 = intentBody(readMd(sc3.h));
-  R.ok(body3.length > 0 && body3.length <= 3050, "B11 case3 总输出 ≤3000", "bodyLen=" + body3.length);
-  R.ok(hasSection(body3, "文件与代码") && sectionBody(body3, "文件与代码").length <= 300
-    && hasSection(body3, "错误与修复") && sectionBody(body3, "错误与修复").length <= 300,
-    "B12 [4.5.35 P-A] cap 先行：文件与代码 1200→300、错误与修复 800→300（只裁尾，节仍在）",
+  R.ok(body3.length > 0 && body3.length <= TOTAL_BUDGET + 50, "B11 case3 总输出 ≤ 总预算+50", "bodyLen=" + body3.length);
+  R.ok(hasSection(body3, "文件与代码") && sectionBody(body3, "文件与代码").length <= CAP_S8["文件与代码"]
+    && hasSection(body3, "错误与修复") && sectionBody(body3, "错误与修复").length <= CAP_S8["错误与修复"],
+    "B12 [P-A] cap 先行：文件与代码/错误与修复 超 cap → 裁到 cap（只裁尾，节仍在）",
     "文件=" + (sectionBody(body3, "文件与代码") || "").length + " 错误=" + (sectionBody(body3, "错误与修复") || "").length);
   R.ok(hasSection(body3, "未决问题"), "B13 [4.5.35 P-A] 未决问题保留（400>cap200 裁到 200）", "未决正文=" + (sectionBody(body3, "未决问题") || "").length);
 R.ok((body3.match(/> 预算压缩：/g) || []).length === 1, "B13b case3 也只在末尾一条指针（已裁）", (body3.match(/> 预算压缩：[^\n]*/) || [""])[0]);
@@ -387,7 +392,7 @@ R.ok((body3.match(/> 预算压缩：/g) || []).length === 1, "B13b case3 也只�
   useHome(mkHome("p2-inject"));
   const mod = await freshPlugin();
   const SUMB = mod.SUMMARY_SLOT_BUDGET;
-  R.ok(!!SUMB && Number(SUMB.checkpoint) === 3200, "J1 注入槽：SUMMARY_SLOT_BUDGET.checkpoint === 3200（4.5.37 第1档）", SUMB ? JSON.stringify(SUMB) : "null");
+  R.ok(!!SUMB && Number(SUMB.checkpoint) === 4800, "J1 注入槽：SUMMARY_SLOT_BUDGET.checkpoint === 4800（4.5.38 第2档）", SUMB ? JSON.stringify(SUMB) : "null");
   const f = mod.__buildSummaryInjection || mod.buildSummaryInjection;
   if (typeof f !== "function") {
     R.skip("J2/J3 buildSummaryInjection 直测", "缺 buildSummaryInjection 导出");

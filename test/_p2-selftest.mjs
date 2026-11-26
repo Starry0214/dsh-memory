@@ -52,9 +52,14 @@ ok(Array.isArray(S8) && S8.length === 8, "S1 sections 为 8 节", S8 && S8.lengt
 ok(eq(S8.map((x) => x.name), TITLES), "S2 8 节标题逐字+顺序", JSON.stringify(S8.map((x) => x.name)));
 ok(S8.filter((x) => x.core).length === 4, "S3 核心节 4 个（本次目标/当前状态/下一步行动/关键结论）", JSON.stringify(S8.filter((x) => x.core).map((x) => x.name)));
 ok(eq(Array.from(LEGACY), ["本次目标", "下一步行动", "关键结论"]), "S4 历史三节兼容列表", JSON.stringify(LEGACY));
-// [4.5.37 预算第1档] 快照 + 不变量（CRA 表5 T4）：数字会随档位变，但「② ≥ Σcap+82+88」永远必须成立。
-ok(TB === 3150, "S5 总预算 3150（4.5.37 第1档）", TB);
-ok(TB >= S8.reduce((a, s) => a + (Number(s.cap) || 0), 0) + 82 + 88, "S5b [E1+E2] 总预算 ≥ Σcap+82+88（否则删节循环复活 / 指针丢失）",
+// [4.5.38] CAPS 从模块导出派生（原先手抄旧 cap，档位一升就全线腐烂）；提前到首个使用点之前。
+//   （TITLES 已在 L40 定义，此处不重复）
+const CAPS = Object.fromEntries(S8.map((s) => [s.name, Number(s.cap) || 0]));
+// [4.5.38 预算第2档] 快照 + 不变量：数字随档位变，但「② ≥ Σcap+82+90」永远必须成立。
+//   ⚠ 那个 **+90** = 指针上限 88 + 节间分隔符 2（源码 :3922 `out.length + 2 + v.length <= totalBudget`）。
+//     第 1 档这里误写 +88 少算 2 字节（门 _checkpoint-budget-chain.mjs 一直是对的，是测试没跟上）——本档修正。
+ok(TB === 4750, "S5 总预算 4750（4.5.38 第2档）", TB);
+ok(TB >= S8.reduce((a, s) => a + (Number(s.cap) || 0), 0) + 82 + 90, "S5b [E1+E2] 总预算 ≥ Σcap+82+90（否则删节循环复活 / 指针丢失）",
   "TB=" + TB + " need=" + (S8.reduce((a, s) => a + (Number(s.cap) || 0), 0) + 82 + 88));
 ok(eq(Array.from(DEL), ["文件与代码", "错误与修复", "任务与待办", "未决问题"]), "S6 删序 文件→错误→任务→未决（v4.5.4 反转）", JSON.stringify(DEL));
 
@@ -81,16 +86,18 @@ const secBody = (t, n) => {
 const n1 = N(mk({ 未决问题: 1400 }), { sections: S8, totalBudget: TB, deleteOrder: DEL, sid8: "1b736c53" });
 ok(n1.dropped.length === 0, "N1 [P-A] cap 先行 ⇒ dropped 恒空（不再整节删）", JSON.stringify(n1.dropped));
 ok(TITLES.every((n) => n1.text.includes("## " + n)), "N1b [P-A] 8 节全在（未决问题不再消失）", JSON.stringify(TITLES.filter((n) => !n1.text.includes("## " + n))));
-ok((secBody(n1.text, "未决问题") || "").length <= 200, "N1c [P-A] 未决问题 1400→裁到 ≤200", (secBody(n1.text, "未决问题") || "").length);
+ok((secBody(n1.text, "未决问题") || "").length <= CAPS["未决问题"], "N1c [P-A] 未决问题 1400→裁到 ≤cap", (secBody(n1.text, "未决问题") || "").length + " cap=" + CAPS["未决问题"]);
 ok(Number(n1.trimmedChars) > 0 && Array.isArray(n1.trimmedSections) && n1.trimmedSections.length > 0, "N1d [G8] 裁剪留痕 trimmedChars/trimmedSections 非空", JSON.stringify(n1.trimmedSections));
 ok(/\u5df2\u88c1\u300c/.test(n1.pointer) && /session_search sid8=1b736c53/.test(n1.pointer), "N1e [G8] 裁剪指针措辞为「已裁」且含 sid8", n1.pointer);
 ok(n1.text.includes("## 本次目标") && n1.text.includes("## 关键结论"), "N2 核心节不删");
 ok(n1.chars <= TB, "N3 归一后 ≤3000", n1.chars);
-const n2 = N(mk({ 文件与代码: 1200, 错误与修复: 800, 任务与待办: 400, 未决问题: 400 }),
+// [4.5.38] 造数按 cap 动态生成：原写死 1200/800/400/400，而新 cap 已到 750/550/300/300
+//   ⇒ 部分节造数低于 cap ⇒ 不触发裁剪 ⇒ 假绿。改为 cap×2 保证必触发。
+const n2 = N(mk({ 文件与代码: CAPS["文件与代码"] * 2, 错误与修复: CAPS["错误与修复"] * 2, 任务与待办: CAPS["任务与待办"] * 2, 未决问题: CAPS["未决问题"] * 2 }),
   { sections: S8, totalBudget: TB, deleteOrder: DEL });
-ok(n2.dropped.length === 0 && n2.text.includes("## 文件与代码") && (secBody(n2.text, "文件与代码") || "").length <= 300,
-  "N4 [P-A] 文件与代码 1200→300（节仍在，只裁尾）", "正文=" + (secBody(n2.text, "文件与代码") || "").length + " dropped=" + JSON.stringify(n2.dropped));
-ok((secBody(n2.text, "错误与修复") || "").length <= 300 && (secBody(n2.text, "任务与待办") || "").length <= 200 && (secBody(n2.text, "未决问题") || "").length <= 200,
+ok(n2.dropped.length === 0 && n2.text.includes("## 文件与代码") && (secBody(n2.text, "文件与代码") || "").length <= CAPS["文件与代码"],
+  "N4 [P-A] 文件与代码 超 cap → 裁到 cap（节仍在，只裁尾）", "正文=" + (secBody(n2.text, "文件与代码") || "").length + " cap=" + CAPS["文件与代码"] + " dropped=" + JSON.stringify(n2.dropped));
+ok((secBody(n2.text, "错误与修复") || "").length <= CAPS["错误与修复"] && (secBody(n2.text, "任务与待办") || "").length <= CAPS["任务与待办"] && (secBody(n2.text, "未决问题") || "").length <= CAPS["未决问题"],
   "N5 [P-A] 错误/任务/未决 各自裁到 cap", "错误=" + (secBody(n2.text, "错误与修复") || "").length + " 任务=" + (secBody(n2.text, "任务与待办") || "").length + " 未决=" + (secBody(n2.text, "未决问题") || "").length);
 ok(n2.chars <= TB, "N6 case3 ≤3000", n2.chars);
 const half = N(mk({ 未决问题: 400 }, { 关键结论: "GUID-12345678-abcdef" }), { sections: S8, totalBudget: 100, deleteOrder: DEL });
@@ -109,11 +116,11 @@ const _noPrio = mod.__sectionAwareSlice(SAMPLE8, 2400, "t", { priority: ["本次
 ok(_sliceSeg(_withPrio.text).length > _sliceSeg(_noPrio.text).length * 2 && _sliceSeg(_withPrio.text).length > 500, "N13 注入 priority 含未决：2400 截断后未决正文保留量 > 未加时 2 倍", "with=" + _sliceSeg(_withPrio.text).length + " without=" + _sliceSeg(_noPrio.text).length);
 const empty = N("", { sections: S8 });
 ok(empty.text === "" && empty.chars === 0, "N8 空输入不抛");
-// [4.5.35 W2] A5：每节恰好填满 cap ⇒ 上界 2282、无裁剪、无指针（G8 不误报）
-const CAPS = { 本次目标: 200, 当前状态: 400, 下一步行动: 200, 关键结论: 400, 文件与代码: 300, 错误与修复: 300, 任务与待办: 200, 未决问题: 200 };
+// [4.5.35 W2] A5：每节恰好填满 cap ⇒ 上界 Σcap+82、无裁剪、无指针（G8 不误报）
+//   [4.5.38] CAPS 已在前面从 S8 派生，此处不再手抄；快照值随档位更新为 4632。
 const exactFill = TITLES.map((n) => "## " + n + "\n" + "L".repeat(CAPS[n])).join("\n\n");
 const nExact = N(exactFill, { sections: S8, totalBudget: TB, deleteOrder: DEL, sid8: "1b736c53" });
-ok(nExact.chars === 2282, "N14 [P-A] 每节填满 cap ⇒ 上界 2282（Σcap 2200 + 标题 68 + 分隔 14）", "chars=" + nExact.chars);
+ok(nExact.chars === 4632, "N14 [P-A] 每节填满 cap ⇒ 上界 4632（Σcap 4550 + 标题 68 + 分隔 14）", "chars=" + nExact.chars);
 ok(Number(nExact.trimmedChars) === 0 && nExact.pointer === "" && nExact.dropped.length === 0, "N14b [G8] 未裁剪 ⇒ 无指针（不误报）", "trimmed=" + nExact.trimmedChars + " ptr=" + JSON.stringify(nExact.pointer));
 // [4.5.36 空壳修复] 单行超长节**不再**被裁空 ⇒ emptiedSections 为空（留痕代码保留作兜底）
 const oneLine = TITLES.map((n) => "## " + n + "\n" + (n === "任务与待办" ? "X".repeat(400) : "ok")).join("\n\n");
@@ -122,7 +129,7 @@ ok(Array.isArray(nEmpty.emptiedSections) && nEmpty.emptiedSections.length === 0,
 
 // ④ 注入槽预算
 // [4.5.37] J1/J4 改断言**不变量**：④ 必须 ≥ ②（CRA 表4 E4 —— 整句让位 ⇒ ②>④ 时整份检查点消失）
-ok(Number(SUMB.checkpoint) === 3200, "J1 检查点槽 3200（4.5.37 第1档）", JSON.stringify(SUMB));
+ok(Number(SUMB.checkpoint) === 4800, "J1 检查点槽 4800（4.5.38 第2档）", JSON.stringify(SUMB));
 ok(Number(SUMB.checkpoint) >= TB, "J1b [E4] 检查点槽 ≥ 总预算（否则 R1 整份消失，不是截断）", "slot=" + SUMB.checkpoint + " TB=" + TB);
 ok(Number(SUMB.userQuotes) === 1500 && Number(SUMB.taskState) === 500, "J2 用户原话 1500 / 任务状态 500", JSON.stringify(SUMB));
 const LONG = "行".repeat(6000);

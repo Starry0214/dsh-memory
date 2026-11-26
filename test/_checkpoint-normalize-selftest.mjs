@@ -142,7 +142,7 @@ function refOld(text, opts = {}) {
   const exact = TITLES.map((n) => "## " + n + "\n" + "L".repeat(CAPS[n])).join("\n\n");
   const nEx = N(exact, { sections: S8, totalBudget: TB, deleteOrder: DEL, sid8: "abcd1234" });
   ok(nEx.chars === CAPSUM + 82, "A5 每节填满 cap ⇒ 上界 = Σcap+82", "chars=" + nEx.chars + " expect=" + (CAPSUM + 82));
-  ok(CAPSUM + 82 === 3032, "A5b 上界快照 = 3032（4.5.37 第1档：Σcap 2950 + 标题 68 + 分隔 14）", "got=" + (CAPSUM + 82));
+  ok(CAPSUM + 82 === 4632, "A5b 上界快照 = 4632（4.5.38 第2档：Σcap 4550 + 标题 68 + 分隔 14）", "got=" + (CAPSUM + 82));
   ok(Number(nEx.trimmedChars) === 0 && nEx.pointer === "" && nEx.dropped.length === 0, "A6 [G8] 未裁剪 ⇒ 无指针（不误报）", "trimmed=" + nEx.trimmedChars);
   // A7 裁剪标签必须紧凑：注入槽越长越好，但必须能放下「写入上界 + 指针」
   //   [4.5.37] 不再硬编码 2400，改为断言**不变量** `上界+指针 ≤ 注入槽`（CRA 表5 T2：最不易腐烂的写法）
@@ -169,10 +169,13 @@ function refOld(text, opts = {}) {
   ok(sBody.length <= CAPS["下一步行动"] && /…\[裁剪\]$/.test(sBody), "A11b 锚点行被字符级硬切到 ≤cap 且带「…[裁剪]」标记", "len=" + sBody.length + " cap=" + CAPS["下一步行动"]);
   ok(!(nS.emptiedSections || []).includes("下一步行动"), "A11c emptiedSections 不再报该节（已被硬切保住）", JSON.stringify(nS.emptiedSections));
   // A12 多行可裁场景行为不变：仍按整行删、不出现半行/标记
-  const multi = TITLES.map((n) => "## " + n + "\n" + (n === "当前状态" ? Array.from({ length: 30 }, (_, i) => "行" + i + "-" + "Z".repeat(20)).join("\n") : "ok")).join("\n\n");
+  //   [4.5.38] 造数必须按**当前 cap** 动态生成：原写死 30 行×22 字 ≈ 660，而第 2 档「当前状态」cap=750
+  //   ⇒ 造数反而低于 cap ⇒ 不触发裁剪 ⇒ 断言虽绿但**什么都没测到**（假绿）。改为 cap×2 行数。
+  const _multiRows = Math.ceil(CAPS["当前状态"] * 2 / 22) + 5;
+  const multi = TITLES.map((n) => "## " + n + "\n" + (n === "当前状态" ? Array.from({ length: _multiRows }, (_, i) => "行" + i + "-" + "Z".repeat(20)).join("\n") : "ok")).join("\n\n");
   const nM = N(multi, { sections: S8, totalBudget: TB, deleteOrder: DEL });
   const mBody = secBody(nM.text, "当前状态") || "";
-  ok(mBody.length > 0 && mBody.length <= 400 && !/…\[裁剪\]/.test(mBody), "A12 多行场景仍走整行删除（无半行、无标记）", "len=" + mBody.length);
+  ok(mBody.length > 0 && mBody.length <= CAPS["当前状态"] && !/…\[裁剪\]/.test(mBody), "A12 多行场景仍走整行删除（无半行、无标记）", "len=" + mBody.length + " cap=" + CAPS["当前状态"]);
   ok(mBody.split("\n").every((l) => !l || /^行\d+-Z*$/.test(l)), "A12b 多行场景没有切出半行", mBody.split("\n").slice(-1)[0]);
   // A13 未超 cap 原样保留
   const fit = TITLES.map((n) => "## " + n + "\n" + (n === "未决问题" ? "W".repeat(200) : "ok")).join("\n\n");

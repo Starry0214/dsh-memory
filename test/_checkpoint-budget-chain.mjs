@@ -80,9 +80,14 @@ ok(!SRC_NOCOMMENT.includes(oldDel),
 ok(CAPSUM + 82 <= TB, "G2-E1 Σcap+82 ≤ 总预算（否则删节循环复活）", "Σcap=" + CAPSUM + " +82=" + (CAPSUM + 82) + " TB=" + TB);
 ok(TB - (CAPSUM + 82) >= 90, "G2-E2 总预算余量 ≥ 90（指针上限 88 + 2；否则 8 节填满时指针丢失、G8 留痕失效）", "余=" + (TB - (CAPSUM + 82)));
 ok(Number.isFinite(SLOT) && SLOT >= TB, "G2-E4 注入槽 ≥ 总预算（否则 R1 整份检查点消失，不是截断）", "slot=" + SLOT + " TB=" + TB);
-ok(Number.isFinite(R2T) && R2T >= SLOT + 120 + PJ + PF + NT + 225 + 8,
-  "G2-E3 R2 总收口 ≥ 槽+指针120+三槽+装头225+8（四段不被砍）",
-  "r2=" + R2T + " need=" + (SLOT + 120 + PJ + PF + NT + 225 + 8));
+// E3 装配头：[4.5.38 修正] 225 → **375**。225 是 4.5.15 时代 Path B（verifyBeforeAct=false）旧值；
+//   4.5.17+ 生产走 Path A（_ownCp），装配头实测 362~375（总头 163 + 四段段头 84/32/17/60 + 接缝 6 + 余量）。
+//   回溯指针实测 55~66（`index.js` 的 `[完整检查点 N 字…memory_read T-xxxx]` 模板），取 66。
+//   按旧 225 算的 8600 会在「四段满载+指针」时到 8623~8640 > 8600 ⇒ 误砍 profile 段（CRA P1-1）。
+const R2_HEAD = 375, R2_PTR = 66;
+ok(Number.isFinite(R2T) && R2T >= SLOT + R2_PTR + PJ + PF + NT + R2_HEAD + 8,
+  "G2-E3 R2 总收口 ≥ 槽+指针66+三槽+装头375+8（四段不被砍）",
+  "r2=" + R2T + " need=" + (SLOT + R2_PTR + PJ + PF + NT + R2_HEAD + 8));
 ok(SRC.includes("body.slice(0, INTENT_INJECT_SLOT)"),
   "G2-E5 增量基线 = INTENT_INJECT_SLOT（E5：⑥ ≥ ②，否则基线 head 截断 ⇒ 跨轮自我膨胀）");
 ok(Number.isFinite(PJ) && Number.isFinite(PF) && Number.isFinite(NT), "G2-0 前置：解析到 R2 其余三槽", "project=" + PJ + " profile=" + PF + " note=" + NT);
@@ -119,9 +124,32 @@ ok(Array.isArray(nSat.trimmedSections) && nSat.trimmedSections.length === 8, "G4
 ok(Array.isArray(nSat.emptiedSections) && nSat.emptiedSections.length === 0, "G4-5 [4.5.36 硬约束] 无空壳节", JSON.stringify(nSat.emptiedSections));
 ok(TITLES.every((n) => nSat.text.includes("## " + n)), "G4-6 8 节标题全在（结构不破）");
 
+// ═══ G5 E0：上游不腰斩（4.5.38 新增，CRA 20261126 P2-1）═══
+//   `compactOnce` 在 `validateMdStructure` **之前 942 行**执行输出截断。若上限 <= ②，
+//   模型写出的合法长检查点会被砍掉尾节 ⇒ 缺节 ⇒ **整份丢弃**（不是截断）。这是 4.5.38 最危险的暗坑。
+const mMaxOut = SRC.match(/const INTENT_MAX_OUT_CHARS = (\d+);/);
+const MAXOUT = mMaxOut ? Number(mMaxOut[1]) : NaN;
+ok(Number.isFinite(MAXOUT), "G5-0 前置：解析到 INTENT_MAX_OUT_CHARS", "val=" + MAXOUT);
+ok(MAXOUT >= TB + 1000, "G5-E0 检查点输出上限 ≥ ②+1000（否则合法长检查点在结构校验前被腰斩）", "maxOut=" + MAXOUT + " need>=" + (TB + 1000));
+// 增量基线两条路径都要用 INTENT_INJECT_SLOT（内存缓存 + 库回落）。原 4.5.37 只改了内存缓存，
+// 库回落 :18278 留着 slice(0,2000) ⇒ 重启/FIFO 淘汰后自我膨胀复发（CRA 20261126 P0-2）。
+const _e5Refs = (SRC_NOCOMMENT.match(/slice\(0, INTENT_INJECT_SLOT\)/g) || []).length;
+ok(_e5Refs >= 2, "G5-E5b 增量基线**两条路径**都用 INTENT_INJECT_SLOT（内存 + 库回落）", "refs=" + _e5Refs);
+// 只查**检查点基线相关**的残留（全库还有 2 处与检查点无关的 slice(0,2000)：粘贴噪声 / build 输出，不该误报）
+const _p4cBody = (SRC_NOCOMMENT.match(/function p4cLastCheckpoint[\s\S]{0,1200}/) || [""])[0];
+ok(!/slice\(0,\s*2000\)/.test(_p4cBody), "G5-E5c p4cLastCheckpoint 内无 slice(0,2000) 残留（库回落漏改的判据）",
+  "found=" + (/slice\(0,\s*2000\)/.test(_p4cBody) ? "YES" : "no"));
+ok(/maxOutChars:\s*INTENT_MAX_OUT_CHARS/.test(SRC),
+  "G5-E0b 检查点调用点显式传 maxOutChars（不靠 tag 前缀隐式分支）");
+// 观测幸存者偏差：monitorEvent 不得再被裁剪门控包住（否则只记录被裁的尾部样本 ⇒ before p50 虚高 ⇒ 误判 cap 驱动）
+const _monIdx = SRC.indexOf('monitorEvent("intent", "normalize "');
+const _ifIdx = SRC.lastIndexOf("if (norm.dropped.length", _monIdx);
+ok(_monIdx > 0 && (_ifIdx < 0 || _monIdx < _ifIdx), "G5-OBS monitorEvent(normalize) 在裁剪门控**之外**（消除幸存者偏差）", "monIdx=" + _monIdx + " ifIdx=" + _ifIdx);
+ok(/tier=2 mode=/.test(SRC), "G5-OBSb normalize 事件带 tier/mode 标记（跨版本切片 + 剥离增量模式混杂）");
+
 // ═══ 汇总 ═══
 console.log("");
-console.log(`预算链自洽门（4.5.37 第1档）: PASS ${pass} / FAIL ${fails.length}`);
+console.log(`预算链自洽门（4.5.38 第2档）: PASS ${pass} / FAIL ${fails.length}`);
 if (fails.length) {
   console.log("FAIL 清单：");
   for (const f of fails) console.log("  - " + f);

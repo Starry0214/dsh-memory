@@ -88,13 +88,17 @@ const { createFixtureCtx } = await import(pathToFileURL(FIXTURE).href);
   const taskSmall = "待办：补自测；下一步：写报告";
   const taskLong = "待办：补自测脚本；当前工作：P0 三处改动；下一步：写报告；" + "细节".repeat(200);
   const r1 = b({ checkpoint: cpMid3k, userQuotes: quotesSmall, taskState: taskSmall });
-  ok(r1 && r1.totalChars <= 4500 && r1.text.length === r1.totalChars, "P0-3 总长≤budget(4500)", "total=" + (r1 && r1.totalChars));
+  // [4.5.38] 默认预算改为从模块导出的三槽和派生（原写死 4500；第 2 档槽 4800 单槽即击穿）
+  const DEF_BUDGET = mod.SUMMARY_SLOT_BUDGET
+    ? (Number(mod.SUMMARY_SLOT_BUDGET.checkpoint) + Number(mod.SUMMARY_SLOT_BUDGET.userQuotes) + Number(mod.SUMMARY_SLOT_BUDGET.taskState))
+    : 4500;
+  ok(r1 && r1.totalChars <= DEF_BUDGET && r1.text.length === r1.totalChars, "P0-3 总长≤默认预算(三槽和)", "total=" + (r1 && r1.totalChars) + " budget=" + DEF_BUDGET);
   ok(r1.slots.checkpoint.length >= 2500, "P0-3 检查点正文槽 ≥2500", "cp=" + r1.slots.checkpoint.length);
   ok(r1.slots.userQuotes.length <= 1500 && r1.slots.taskState.length <= 500,
     "P0-3 用户原话 ≤1500 / 任务状态 ≤500", "uq=" + r1.slots.userQuotes.length + " ts=" + r1.slots.taskState.length);
   ok(/【最近用户原话/.test(r1.text) && /【任务状态/.test(r1.text), "P0-3 文本含两槽标题");
   const r0 = b({ checkpoint: cpLong, userQuotes: [], taskState: "" });
-  ok(r0.slots.checkpoint.length >= 2500 && r0.totalChars <= 4500, "P0-3 超长正文被截到 ≥2500 且总长≤budget", "cp=" + r0.slots.checkpoint.length + " total=" + r0.totalChars);
+  ok(r0.slots.checkpoint.length >= 2500 && r0.totalChars <= DEF_BUDGET, "P0-3 超长正文被截到 ≥2500 且总长≤默认预算", "cp=" + r0.slots.checkpoint.length + " total=" + r0.totalChars + " budget=" + DEF_BUDGET);
   // 超限砍序：cpMid+长原话+长任务 超 budget 4300 ⇒ 先砍 taskState 而**保留** userQuotes
   const r2 = b({ checkpoint: cpMid, userQuotes: quotesLong, taskState: taskLong, budget: 4300 });
   ok(r2.totalChars <= 4300, "P0-3 预算收紧后总长≤4300", "total=" + r2.totalChars + " dropped=" + JSON.stringify(r2.dropped));

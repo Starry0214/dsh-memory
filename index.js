@@ -633,7 +633,7 @@ const PS_BACKUP = BACKUP_ROOT.replace(/\//g, "\\");
 //   为什么是 3.0 而不是 2.9：本批改的是**语义与契约**（错误可见性、水位/候选口径、账本保护、单元写失败可归因），
 //   不是叠加特性；且事后证明最关键的修复（`archivePendingEntry`）**覆盖面比设计时以为的更宽**。
 //   历史：v2.8.4（T1）时版本号曾停在 2.5.6，导致"重启后无法据版本判断加载了哪份字节" ⇒ 三处版本落点必须同步。
-const PLUGIN_VERSION = "4.5.37";
+const PLUGIN_VERSION = "4.5.38";
 // v2.8.4（T1·**构建指纹**）：版本号是人写的常量，**不能**回答用户重启后最关心的那个问题——"这次重启到底加载了哪份字节？"
 //   事故背景（2026-09-18）：同步了新构建、重启后横幅仍打 `就绪 v2.5.6`，用户据此无法确认加载是否成功。
 //   ⇒ 加载时自读本文件，把 **字节数 + sha256 前 8 位** 打进就绪行；与磁盘副本一比即知新旧（只读自身，零副作用）。
@@ -3441,7 +3441,9 @@ export { sizeStateOf, warnCharsOf, clearCharsOf };
 //     ⇒ 只要 stored > 槽值，R1 拿到的**不是"被截断"而是"整份消失"**，退化成「0 命中」通知
 //     （提示语还会误报成"项目隔离"，把排查方向带偏）。历史 3000 之所以安全，是因为 stored≈1400 从未逼近。
 //     ⇒ 三处统一取 INTENT_INJECT_SLOT，改一处即三处同步（护栏 G2 断言锁死）。
-const INTENT_INJECT_SLOT = 3200;
+//   [4.5.38 预算第2档] 3200 → 4800 = ②(4750) + 50 缓冲，与第 1 档 (3150→3200) **精确同构**。
+//     ③④⑥ 三处共用本常量 ⇒ 改一处即三处同步（护栏 G2-E4/E5 断言锁死）。
+const INTENT_INJECT_SLOT = 4800;
 const SUMMARY_SLOT_BUDGET = Object.freeze({ checkpoint: INTENT_INJECT_SLOT, userQuotes: 1500, taskState: 500 });
 function p0FitLines(text, capChars) {
   // 按行装填到 capChars（只装完整行）；首行自身就超 cap ⇒ 硬切（唯一保留的兜底，避免死循环）
@@ -3745,25 +3747,34 @@ export {
 //      语义甚至相反），再放大就是往上下文塞重复的长内容 —— 与 token 优化目标相悖。
 //   真正要保的不是「更长」，而是「更准」：见注入端的优先级标注 + 截断指针。
 const INTENT_SECTIONS_8 = Object.freeze([
-  Object.freeze({ name: "本次目标", cap: 200, core: true }),
-  Object.freeze({ name: "当前状态", cap: 400, core: true }),
-  // [4.5.37 预算第1档] 只提这两节：CRA 表4/§12 实测「关键结论」被裁 11/14 次（原写 p50=815 > cap400）、
-  //   「下一步行动」p50=441 > cap200（且注入头 :17812 明写「以本段为准，尤其下一步行动」⇒ 它最不该被裁）。
-  //   820/441 都不含在下面「被裁次数」统计的尾部，故只提这两节即可拿下裁量 −67%。
-  Object.freeze({ name: "下一步行动", cap: 450, core: true }),
-  Object.freeze({ name: "关键结论", cap: 900, core: true }),
-  Object.freeze({ name: "文件与代码", cap: 300, core: false }),
-  Object.freeze({ name: "错误与修复", cap: 300, core: false }),
-  Object.freeze({ name: "任务与待办", cap: 200, core: false }),
-  Object.freeze({ name: "未决问题", cap: 200, core: false }),
+  // [4.5.38 预算第2档] 定值规则 = `max(cap_第1档, ceil_50(n=18 实测 max))`，严守**单调不降**。
+  //   依据（CRA 20261126 §三 + 顺序统计量）：n=18 时样本最大值 X_(18) 的期望覆盖率 = n/(n+1) = 94.7%，
+  //   而"裸 p95"实际是 0.85·X_(17)+0.15·X_(18)，期望覆盖率仅 ~90.3%，且 P(X_(17) < q95)=77.4%
+  //   ⇒ 小样本下 p95 是错觉，必须用 max。n≥30 才切回 p95×1.05，n≥50 停用 max。
+  //   ⚠ 单调不降是硬纪律：第 1 档刚提上去的节（下一步行动 450）**严禁**因为新样本偏低就回调
+  //     —— 旧基线 n=14 的 p50=441 与 n=18 的 max=283 矛盾，尚未查清原因（可能是增量模式/任务阶段差异）。
+  Object.freeze({ name: "本次目标", cap: 300, core: true }),      // ceil_50(280)
+  Object.freeze({ name: "当前状态", cap: 750, core: true }),      // ceil_50(730)，原写 p50=405 的最大瓶颈
+  Object.freeze({ name: "下一步行动", cap: 450, core: true }),     // 保持第1档（max 283 < 450，但不回退）
+  Object.freeze({ name: "关键结论", cap: 1150, core: true }),      // ceil_50(1150)，长尾最厚
+  Object.freeze({ name: "文件与代码", cap: 750, core: false }),    // ceil_50(750)，max/p95=1.21 长尾
+  Object.freeze({ name: "错误与修复", cap: 550, core: false }),    // ceil_50(531)
+  Object.freeze({ name: "任务与待办", cap: 300, core: false }),    // ceil_50(299)
+  Object.freeze({ name: "未决问题", cap: 300, core: false }),      // 截尾偏差保护（p95=249 是下界假象，删序最末无兜底）
 ]);
 const INTENT_LEGACY_SECTIONS = Object.freeze(["本次目标", "下一步行动", "关键结论"]);
-// [4.5.37 预算第1档] 3000 → 3150。算术（CRA 表4 E1/E2，**两组等式缺一都会出事故**）：
-//   E1 `Σcap + 82 ≤ ②`：2950 + 82 = 3032 ≤ 3150 ✅（否则裁完仍超总预算 ⇒ 删节循环复活 = v4.5.34 整节蒸发老 bug）
-//   E2 `② − (Σcap+82) ≥ 2 + P`：3150 − 3032 = 118 ≥ 2+88 = 90 ✅（P = 裁剪指针上限 88；
-//      余量不足则 8 节全填满时 pointer="" ⇒ G8 留痕失效，连"丢了什么"都不留）。
-//   ⚠ 这两个数是**联立解**，不要单方面「凑个整」（档 A 原拟 3900 就是被 E2 判死：余 18 < 32）。
-const INTENT_TOTAL_BUDGET = 3150;
+// [4.5.38 预算第2档] 3150 → 4750。算术（CRA 20261126 §2.3，**E1/E2 是联立解**）：
+//   E1 `Σcap + 82 ≤ ②`：4550 + 82 = 4632 ≤ 4750 ✅（否则删节循环复活 = v4.5.34 整节蒸发老 bug）
+//   E2 `② − (Σcap+82) ≥ 2 + P`：4750 − 4632 = 118 ≥ 2+88 = **90** ✅
+//      ⚠ 那个 **+2** 是节间分隔符：源码 :3922 校验 `out.length + 2 + v.length <= totalBudget`。
+//        第 1 档的文档里一直写 "+88"，少算了这 2 字节 —— 已在本档修正（门 G2-E2 早就写的 90，是注释/测试没跟上）。
+//      余量 118 与第 1 档 (3150−3032=118) **精确同构**，不是巧合，是按同一安全模型推的。
+const INTENT_TOTAL_BUDGET = 4750;
+// [4.5.38 E0] 检查点子代理输出的**上游**上限（`compactOnce` 的 `maxOutChars`）。
+//   必须是 `② + 余量`，否则模型写出的合法长检查点会在 `validateMdStructure` 之前被腰斩 ⇒ 缺节 ⇒ 整份丢弃。
+//   取 ②(4750) + 3250 = 8000：模型实测最坏 3729（4.5.36 基线 max），即便 cap 驱动涨 2 倍也够。
+//   ⚠ 与 `INTENT_TOTAL_BUDGET` 是**两次独立截断**：本常量是模型输出上限，② 是裁剪后存储上限。
+const INTENT_MAX_OUT_CHARS = 8000;
 // [v4.5.4 2026-11-08] 删序反转（CRA 454-checkpoint-quality §4.1）：按「信息重新获得的成本」从易到难删 ——
 //   文件/代码（git/工作树可重查）→ 错误/修复（日志/commit/测试可重查）→ 任务/待办（todo_write 部分兜底）→ 未决问题（无任何兜底，最后删）。
 //   旧序把「未决问题」排第一，真机实测 03:37/03:38 两次 normalize 都先整节删它 ⇒ 最新检查点没有该节（CRA P1）。
@@ -5620,7 +5631,12 @@ const R2_LEARN_ITEM_CHARS = 100;      // 每条 ≤100 字（超长按字符硬�
 const R2_LEARN_SEG_MAX = 900;         // 整段（含段头）≤900 字
 // [4.5.37 预算第1档] R2 总收口默认值提取为**单一真源**：原先在两处内联（Math.min(6900,…) 与 `: 6900`），
 //   靠一条静态正则测试防不同步（T14）。改为常量后，两处与测试钩子同源，不会再"改一半"。
-const R2_TOTAL_DEFAULT = 7000;        // = ③3200 + 指针120 + 1150 + 350 + 1900 + 装头225 + 8 = 6953，取 7000
+// [4.5.38 预算第2档] 7000 → **8700**。CRA 20261126 §P1-1 推翻了「装配头 = 225」这个承重数字：
+//   225 是 4.5.15 时代 Path B（verifyBeforeAct=false）的旧实测值。4.5.17+ 生产走 Path A（_ownCp），
+//   装配头实测 **362~375 字**（我独立复算 362：总头 163 + 四段段头 84/32/17/60 + 3 个接缝 6）。
+//   ⇒ 按 225 算的 8600 在「四段满载 + 回溯指针 55」时会到 8623~8640 > 8600，**误砍 profile 段**。
+//   修正：③b = 4800(槽) + 375(装头) + 1150 + 350 + 1900 + 66(ptr) + 8(接缝) = 8649 ⇒ 取整 **8700**（余 60）。
+const R2_TOTAL_DEFAULT = 8700;
 const R2_LEARN_SECTIONS = Object.freeze(["关键结论", "错误与修复"]);
 
 /** 名字归一（与 dreamCheckpointEvidence 的 nzCp 同口径：NFKC + 小写 + 去空白/标点/分隔符） */
@@ -16213,7 +16229,9 @@ DREAM_TEST_HOOKS.limits = { main: PROJECT_CHAR_HARD, detail: DETAIL_TOPIC_CHAR_L
       }
     }
     // v2.4.31：compactOnce 支持 per-call 超时覆盖（timingOverride={softMs,hardMs}，仅 slim 轮用更短预算；缺省=全局常量）
-    async function compactOnce(subagents, parent, promptText, tag, timingOverride, sessionId) {
+    // [4.5.38 E0] 第 7 参 `outOpts.maxOutChars`：子代理输出上限（默认 4000 = 历史行为）。
+    //   检查点路径传 INTENT_MAX_OUT_CHARS(8000)，避免合法长检查点在结构校验前被腰斩。
+    async function compactOnce(subagents, parent, promptText, tag, timingOverride, sessionId, outOpts) {
       let _ctrl = null, _softT = null, _hardT = null;
       const _clearT = () => { try { if (_softT) clearTimeout(_softT); if (_hardT) clearTimeout(_hardT); } catch (eC) {} };
       try {
@@ -16288,8 +16306,19 @@ DREAM_TEST_HOOKS.limits = { main: PROJECT_CHAR_HARD, detail: DETAIL_TOPIC_CHAR_L
         const result = await raceSubagentDead(run.id, run.result, "压缩子代理(" + tag + ")");   // v3.4.1：秒死兜底
         _clearT();
         const _outTxtFull = (result.output || []).filter((b) => b && b.type === "text").map((b) => b.text || "").join("\n").trim();   // v2.5.2（P2-1）：先整体再截断，deep-overlimit 腰斩不再静默
-        if (_outTxtFull.length > 4000) { try { monitorEvent("maint", "hard-cut-4000 " + tag + " full=" + _outTxtFull.length); } catch (eHc) {} }
-        const txt = _outTxtFull.slice(0, 4000) || null;
+        // [4.5.38 E0 修复][CRA 20261126 §P2-1] **上游 4000 硬截断会腰斩检查点**：
+        //   本行早于 `validateMdStructure`（:17245 附近）**942 行**执行 ⇒ 第 2 档 ②=4750 后，
+        //   模型写出 4000~4750 字的**合法**检查点会被这里砍掉尾节（任务与待办/未决问题）
+        //   ⇒ 结构校验判缺节 ⇒ **整份丢弃**（不是截断，是整份）。
+        //   改法：上限改为调用方显式的 `maxOutChars`（默认 4000 保持 maint 原行为），
+        //   检查点路径由调用方传 `INTENT_MAX_OUT_CHARS`。同时把 hard-cut 埋点按 tag 分流到正确域
+        //   —— 原来恒记 `"maint"`，检查点被腰斩时在 maint 域里，排查时看不见。
+        const _maxOut = Math.max(200, Math.floor(Number(outOpts && outOpts.maxOutChars) || 4000));
+        const _outDomain = String(tag || "").startsWith("intent") ? "intent" : "maint";
+        if (_outTxtFull.length > _maxOut) {
+          try { monitorEvent(_outDomain, "hard-cut " + _maxOut + " " + tag + " full=" + _outTxtFull.length); } catch (eHc) {}
+        }
+        const txt = _outTxtFull.slice(0, _maxOut) || null;
         if (!txt && result && result.stopReason && result.stopReason !== "completed") {
           const e2 = new Error("subagent stopped: " + result.stopReason);
           e2.__maintFail = result.stopReason;
@@ -17231,7 +17260,7 @@ DREAM_TEST_HOOKS.limits = { main: PROJECT_CHAR_HARD, detail: DETAIL_TOPIC_CHAR_L
         try { existing = fs.readFileSync(targetFull, "utf8"); } catch (e) { existing = ""; }
         if (existing.includes("<!-- intent: " + compactionId)) { intentRetrySucceed(compactionId); try { p3MarkCheckpointDone(sessionId); } catch (eMd) {} return { ok: true, duplicate: true, mode: "md-marker" }; }   // 幂等：前缀匹配（marker 已带 sid 后缀）；已有 marker = 上次已落盘 ⇒ 成功口径（[4.5.11 MF3] 成功标记同步）
         const sid8 = String(sessionId || "anon").replace(/^session-/, "").slice(0, 8);
-        let sum = await compactOnce(subagents, parentAgent, buildCheckpointPrompt(smartTrim(summaryText, 20000, "sessions/" + fname + "（memory_search 可查）")), "intent-" + String(compactionId).slice(0, 8), null, sessionId);
+        let sum = await compactOnce(subagents, parentAgent, buildCheckpointPrompt(smartTrim(summaryText, 20000, "sessions/" + fname + "（memory_search 可查）")), "intent-" + String(compactionId).slice(0, 8), null, sessionId, { maxOutChars: INTENT_MAX_OUT_CHARS });
         if (!sum) { clog("[dsh-memory] 意图检查点：子代理无输出，跳过"); return intentRetryFail(compactionId, summaryText, fname, sessionId, "no-output", _targetCwd); }
         sum = extractBodyFromMarker(sum);   // v2.5.2（F1′）：intent 同上剥前言，防 ghost 轮检查点整块丢弃（compact 不重发，后果更重）
         if (!/^##\s*本次目标/.test(sum.trim())) {   // v2.3.8 F4: 格式护栏——拒绝非检查点文本入正文（ghost 轮跑题回复曾顶替正解落盘）
@@ -17259,12 +17288,22 @@ DREAM_TEST_HOOKS.limits = { main: PROJECT_CHAR_HARD, detail: DETAIL_TOPIC_CHAR_L
           const _trimmedChars = Number(norm.trimmedChars || 0);
           const _trimmedNames = (Array.isArray(norm.trimmedSections) ? norm.trimmedSections : []).map((x) => x.name + "-" + x.chars).join("/");
           const _emptied = Array.isArray(norm.emptiedSections) ? norm.emptiedSections : [];
+          // [4.5.38 观测修复][CRA 20261126 §5.1] **幸存者偏差**：原实现把 monitorEvent 关在
+          //   `if (dropped || trimmed>0 || chars!==before || residual)` 里面 ⇒ 第 2 档把裁剪率降下来后，
+          //   monitor 里**只剩被裁过的尾部样本** ⇒ before p50 虚高 ⇒ 会把"内容驱动"误判成"cap 驱动"
+          //   ⇒ 自己把自己的正确升级否掉。所以：**monitorEvent 无条件上报**（未裁记 trimmed=0），
+          //   而 clog（面向人的日志）保留门控，避免刷屏。
+          //   新增只增字段 `tier=2 mode=full|inc`：`tier` 用于跨版本切片（禁止混算），
+          //   `mode` 剥离增量模式「（同上）」对字数的压低 —— 这两项是把判决线做实的前提。
+          const _isIncremental = String(sum).includes("===== 上次检查点（增量基线）=====");
+          monitorEvent("intent", "normalize " + String(compactionId).slice(0, 8) + " " + beforeChars + "→" + norm.chars
+            + " trimmed=" + _trimmedChars + (_trimmedChars > 0 ? "(" + _trimmedNames + ")" : "")
+            + (norm.dropped.length ? " dropped=" + norm.dropped.join("/") : "")
+            + (_emptied.length ? " empty-body=" + _emptied.join("/") : "")
+            + (norm.pointer ? " pointer=" + norm.pointer.length : "")
+            + (norm.residual ? " residual" : "")
+            + " tier=2 mode=" + (_isIncremental ? "inc" : "full"));
           if (norm.dropped.length || _trimmedChars > 0 || norm.chars !== beforeChars || norm.residual) {
-            monitorEvent("intent", "normalize " + String(compactionId).slice(0, 8) + " " + beforeChars + "→" + norm.chars
-              + (norm.dropped.length ? " dropped=" + norm.dropped.join("/") : "")
-              + (_trimmedChars > 0 ? " trimmed=" + _trimmedChars + "(" + _trimmedNames + ")" : "")
-              + (_emptied.length ? " empty-body=" + _emptied.join("/") : "")
-              + (norm.pointer ? " pointer=" + norm.pointer.length : "") + (norm.residual ? " residual" : ""));
             clog("[dsh-memory] 意图检查点归一：" + beforeChars + " → " + norm.chars + " 字（节=" + norm.sections.join("/")
               + (norm.dropped.length ? "；删段=" + norm.dropped.join("/") : "")
               + (_trimmedChars > 0 ? "；裁尾=" + _trimmedNames + " 共" + _trimmedChars + "字" : "")
@@ -18275,7 +18314,10 @@ DREAM_TEST_HOOKS.limits = { main: PROJECT_CHAR_HARD, detail: DETAIL_TOPIC_CHAR_L
             monitorEvent("intent", "cp-base-from-db sid=" + String(sid || "").slice(0, 8)
               + " chars=" + String(r.text).length + " topic=" + String(r.topicName || "").slice(0, 40));
           } catch (eM) { /* 观测失败忽略 */ }
-          return String(r.text).slice(0, 2000);
+          // [4.5.38 P0-2 修复][CRA 20261126] 库回落也要用 INTENT_INJECT_SLOT，**不能留 2000**：
+          //   内存缓存 :18253 在 4.5.37 已改，但本行是**库回落**路径（重启 / FIFO 淘汰后走这里）
+          //   ⇒ 留 2000 会让增量基线被 head 截断、模型把尾节当"新增"重抄 ⇒ F4 自我膨胀复发。
+          return String(r.text).slice(0, INTENT_INJECT_SLOT);
         }
       } catch (e) { /* 库回落失败 ⇒ 当无基线 */ }
       return "";
