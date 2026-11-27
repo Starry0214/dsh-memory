@@ -10,6 +10,95 @@
 > 架构与设计决策另见 [设计文档.md](设计文档.md)。
 > （注：v2.4.1~v2.5.4 的逐版变更史记录于记忆库 knowledge/MEMORY-dsh-memory-v2.5.x-合并维护与dream修复.md 及 tools/记忆插件.md，本文件自 v2.5.5 起恢复同步。）
 
+## v4.5.41（2026-11-27）：**4.5.40 复审修复 —— 熔断机制一次根治 + 封卷在真机失效的真因**
+
+> 4.5.40 提交后再送独立审计（第 2 轮，审修复本身 + 裁决实现者自查的 H-1/H-2/H-3）。
+> 结论：**4.5.40 已彻底消除上一轮全部致命静默失效，无新增 P0**；但复审判出 2 个 P1-新 + 3 个 P2-新，本版修完。
+
+### 熔断机制：H-1 + H-2 + P1-新1 **一次根治**
+
+三个问题同源（都在「如何判断一个主题本轮有没有实质推进」），合并为一次判据重写：
+
+| 编号 | 问题 | 现象 |
+|---|---|---|
+| **H-1** | 判据是「本轮压缩动作次数 == 0 才累加熔断计数」 | dream 每轮只 `replace` **1 句**（哪怕只减 100 字）就归零 ⇒ **熔断永不触发**。真机量级：`T-0653` 有 199 句/均句长 701 字，每轮换 1 句需 **199 轮 ≈ 2 年** |
+| **H-2** | `_compressN` 因 `applied` 不含 topicId，只能把「所有 replace/edit 条数」**广播给每个写入主题** | 一轮写 A/B/C 而 applied 有 2 条 replace ⇒ **只 append 的 C 也被记 2 次** ⇒ 本该熔断却被误清零（与 P0-2 正好反方向：P0-2 误触发，H-2 漏触发） |
+| **P1-新1** | `converged` 时未短路清零 `ratio2Rounds` | 主题经 `split`/`move` 一轮收敛后仍残留旧计数 ⇒ 将来再次超 2× 会继承陈旧计数、**首轮误熔断** |
+
+**修法**：判据从「有没有动作」改为「**该主题自身字数是否实质下降 ≥10%**」：
+
+```js
+const prevChars = Number(x.chars || 0);
+const dropRatio = (liveChars != null && prevChars > 0) ? ((prevChars - liveChars) / prevChars) : 0;
+const effective = converged || dropRatio >= 0.10;
+ratio2Rounds: effective ? 0 : (Number(x.ratio) > 2 ? prev.ratio2Rounds + 1 : 0),
+lastDropRatio: Number(dropRatio.toFixed(3)),
+```
+
+- 阈值取 **10%**（审计裁决）：对 71K 主题约减 7K（≈10 句深度压缩）才算有效推进；15% 对纯 `edit` 偏严易误伤正常收敛。
+- 基准用**本轮渲染前快照 `x.chars`**（现成带着）⇒ **无需新增 meta 字段**。
+- **删除 `DREAM_ROUND_REPLACE` 整个 Map + `memory_dream_patch` 里的 `_compressN` 采集块** ⇒ H-2 随之消失。
+  零契约风险（不动 `applyDreamPatchesToDb` 返回体）、零跨主题串台。
+- `converged` 短路清零 ⇒ P1-新1 解决。
+
+### P2-新1：**索引档封卷在真机上从未生效的真正原因**（本版最有价值的一条）
+
+审计指出后我到**真库**实测（`~/.dsh/memory/.memtopic/mem.db`，2026-11-27）：
+
+```
+T-0263  state=active  chars=  30661   ← 远未到 190K
+T-0474  state=active  chars= 199955   ← 早已超 190K 软阈值
+T-0475  state=active  chars= 199978   ← 同上
+```
+
+`pickWritableLiteralTopic` 的逻辑是 `actives.find(x => x.chars < INDEX_ROLLOVER_LIMIT)` —— **直接命中 `T-0263` 就 return**，
+**永远走不到下方「全部已满 ⇒ 封存」的分支** ⇒ `T-0474`/`T-0475` 永远保持 `active`、永不封存。
+
+**这不是封卷代码本身写错，而是「3 个 active 卷并存」这个真机形态我没有预料到**（4.5.39 的设计假设是「active 卷都接近满」）。
+
+修法：在 `return writable` 之前，顺手把**其余已超软阈值但仍是 active** 的卷全部 `setState("dormant", reason:"index-rollover:seal-full")`，
+并记 `monitorEvent("p5", "index-seal-full ...")`。
+
+### P1-新2：两处「旧数组 → 新结构」兼容语义**完全相反**
+
+```js
+// bumpOverLimitTracks：旧数组 ⇒ 全视为 act
+const snap = Array.isArray(rendered) ? { act: rendered, rest: [] } : ...
+// settleDream：旧数组 ⇒ 全视为 rest！
+const _snapOL = ... : { act: [], rest: Array.isArray(DREAM_LAST_RENDERED_OVERLIMIT) ? DREAM_LAST_RENDERED_OVERLIMIT : [] };
+```
+
+一旦有人传回旧格式，同一批主题会同时被当 `act`（归零）和 `rest`（+1），行为不可预测。
+修法：删除 `settleDream` 的数组反转兼容；`DREAM_LAST_RENDERED_OVERLIMIT` 的**初始值与清零值都统一为 `{act:[], rest:[]}`**。
+
+### P2-新2：`act`/`rest` 重叠防护
+
+`bumpOverLimitTracks` 双循环原本没防同一主题同时出现在两个列表里（rest 的 `+1` 会覆盖 act 的归零）。
+加 `actIds` Set 跳过（2 行防御）。
+
+### H-3：**裁决为维持现状（P2，不加 `actPenalty`）**
+
+模拟 4 个同桶主题跑 20 轮：`P(ratio=4.00)` 进前 2 **20/20 次**，Q 11 次、R 5 次、S 4 次 —— 无人被饿死（P0-1 修复有效），
+但 P 占满全部轮次。**审计判定这是理想的「1 席攻坚最严重病灶 + 1 席老化轮转」分配**，加 `actPenalty`
+把 4.0× 高危主题踢出前 2 反而违背危害优先原则 ⇒ **不改**。
+
+### 上一轮 8 个问题的复核结论
+
+| 编号 | 复审结论 |
+|---|---|
+| P0-1 / P0-3 / P1-2 / P1-3 / P1-4 / P1-5 | **修复到位 6 个** |
+| P0-2 | 部分修复（引入了 H-2 漏触发）⇒ 本版由 H-1 新判据根治 |
+| P1-1 | 部分修复（遗漏 `converged` 清零 `ratio2Rounds`）⇒ 本版 P1-新1 修完 |
+
+上一轮「已核验无 P0」的 6 项（双身份封卷 / `setState("active")` / 撞 dormant 递增 / 不在旧卷 append / `compatTool` 透传 exec / `sentence.id` 不复用）**均未被 4.5.40 破坏**。
+
+### 门禁
+
+- `_overlimit-gov-v2-selftest` **41/0**（Q10 按字数降幅重写：Q10a 未实质下降 ⇒ 累加；Q10b 降 ≥10% ⇒ 归零；Q10c rest 不累计；Q10d converged 清零；Q10e act/rest 重叠以 act 为准）
+- `_index-rollover-selftest` **26/0**（新增 R16a~R16e：多 active 卷并存时顺带封存已满卷，用 3 卷 × 195K 造数复现真机形态）
+- `_p02-track-collect-selftest` **14/0**（P4 反转为「代码里不应再有 `_compressN`/`DREAM_ROUND_REPLACE`」，且**剥注释后**再查 —— 否则会被自己的说明注释误红）
+- 4 个基线红门不变，新增 0
+
 ## v4.5.40（2026-11-27）：**4.5.39 独立审计修复 —— 3 个 P0 静默失效 + 5 个 P1**
 
 > 4.5.39 提交后送独立审计（CRA，读 diff + 关键函数，不看实现者结论），查出 3 个**会静默失效甚至反向运行**的 P0。

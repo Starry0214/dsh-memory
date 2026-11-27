@@ -561,7 +561,27 @@ function pickWritableLiteralTopic(store, rows) {
   const actives = allLit.filter((t) => String(t.state || "") === "active")
     .map((t) => ({ topic: t, chars: topicLiveChars(store, t.id) }));
   const writable = actives.find((x) => x.chars < INDEX_ROLLOVER_LIMIT);
-  if (writable) return writable;
+  // [4.5.41 修 P2-新1] 顺手封存**已超软阈值但仍是 active** 的卷。
+  //   真机验证（`~/.dsh/memory/.memtopic/mem.db` 实测 2026-11-27）：
+  //     T-0263 = 30661（active，远未满）、T-0474 = 199955（active，早已超 190K）、T-0475 = 199978（同）。
+  //   原实现 `actives.find(chars < LIMIT)` 直接命中 T-0263 就 return，
+  //   **永远走不到下方「全部满 ⇒ 封存」的分支** ⇒ T-0474/T-0475 永远保持 active、永不封存。
+  //   这才是索引档封卷在真机上「看起来没生效」的真正原因（不是封卷代码本身错）。
+  if (writable) {
+    let sealedFull = 0;
+    for (const x of actives) {
+      if (x.topic.id === writable.topic.id) continue;
+      if (x.chars < INDEX_ROLLOVER_LIMIT) continue;
+      try {
+        store.setState(x.topic.id, "dormant", { actor: "runtime", reason: "index-rollover:seal-full" });
+        sealedFull++;
+      } catch (eSF) { /* 单个失败不影响主流程 */ }
+    }
+    if (sealedFull) {
+      try { monitorEvent("p5", "index-seal-full sealed=" + sealedFull + " writable=" + writable.topic.id + " chars=" + writable.chars); } catch (eM) { /* 忽略 */ }
+    }
+    return writable;
+  }
   if (actives.length) {
     // 所有 active 卷均已达软阈值：以编号最大者为基座开新卷，其余先封存
     const sorted = actives.slice().sort((a, b) => String(b.topic.id).localeCompare(String(a.topic.id)));
@@ -808,7 +828,7 @@ const PS_BACKUP = BACKUP_ROOT.replace(/\//g, "\\");
 //   为什么是 3.0 而不是 2.9：本批改的是**语义与契约**（错误可见性、水位/候选口径、账本保护、单元写失败可归因），
 //   不是叠加特性；且事后证明最关键的修复（`archivePendingEntry`）**覆盖面比设计时以为的更宽**。
 //   历史：v2.8.4（T1）时版本号曾停在 2.5.6，导致"重启后无法据版本判断加载了哪份字节" ⇒ 三处版本落点必须同步。
-const PLUGIN_VERSION = "4.5.40";
+const PLUGIN_VERSION = "4.5.41";
 // v2.8.4（T1·**构建指纹**）：版本号是人写的常量，**不能**回答用户重启后最关心的那个问题——"这次重启到底加载了哪份字节？"
 //   事故背景（2026-09-18）：同步了新构建、重启后横幅仍打 `就绪 v2.5.6`，用户据此无法确认加载是否成功。
 //   ⇒ 加载时自读本文件，把 **字节数 + sha256 前 8 位** 打进就绪行；与磁盘副本一比即知新旧（只读自身，零副作用）。
@@ -3438,10 +3458,10 @@ const OVERLIMIT_CFG = Object.freeze({
 let DREAM_SPLIT_LAST_TOPIC = "";
 // [4.5.39] 本轮任务书实际渲染的超限主题快照（buildDreamPromptLibrary 写，settleDream 读）。
 //   为什么不重算：settleDream 时数据已变，重算拿不到"本轮到底渲染了谁"。
-let DREAM_LAST_RENDERED_OVERLIMIT = [];
-// [4.5.39] 本轮各主题的写入轨迹（replace 次数用于 ratio>2 熔断判据；written 用于判断"被渲染但没动"）。
+// [4.5.41] DREAM_ROUND_REPLACE 已删除（H-2）：熔断判据改为按字数净减，不再需要动作类型采集。
+// [4.5.41 修 P1-新2] 初始值统一为 {act,rest} 结构（原为 []，与 settleDream 的数组兼容分支语义相反）
+let DREAM_LAST_RENDERED_OVERLIMIT = { act: [], rest: [] };
 let DREAM_ROUND_WRITTEN = new Set();
-let DREAM_ROUND_REPLACE = new Map();
 
 // ═══ [4.5.7] 主题演进：rename 保护名 + 体检指标（模级；纯函数 + 5min 缓存）═══
 //   rename 工具层完整判据（store 层还有一份兜底）：笔记/P2.5 会话主题/会话检查点线·域/索引类 一律禁改。
@@ -4853,7 +4873,7 @@ export { renderOverLimitHint };
 // 写：唯一入口是 settleDream（一轮 dream 正常结束后统一推进），见 bumpOverLimitTracks。
 const OVERLIMIT_TRACK_KEY = (topicId) => "overlimit.track:" + String(topicId);
 function readOverLimitTrack(store, topicId) {
-  const def = { stuckRounds: 0, ratio2Rounds: 0, lastReplaceCount: 0 };
+  const def = { stuckRounds: 0, ratio2Rounds: 0, lastDropRatio: 0 };
   try {
     if (!store || typeof store._metaGet !== "function") return def;
     const raw = store._metaGet(OVERLIMIT_TRACK_KEY(topicId));
@@ -4862,63 +4882,79 @@ function readOverLimitTrack(store, topicId) {
     return {
       stuckRounds: Math.max(0, Number(j && j.stuckRounds) || 0),
       ratio2Rounds: Math.max(0, Number(j && j.ratio2Rounds) || 0),
-      lastReplaceCount: Math.max(0, Number(j && j.lastReplaceCount) || 0),
+      lastDropRatio: Math.max(0, Number(j && j.lastDropRatio) || 0),
     };
   } catch (e) { return def; }
 }
 /**
  * 一轮 dream 结束后推进滞留轮次（**唯一写入口**）。
- * [4.5.40 修 P0-1/P1-1] 语义重写，三条铁律：
+ * [4.5.40 修 P0-1/P1-1] 语义重写：
  *   ① **act 与 rest 分开算**：act（本轮已渲染进任务书、已获机会）⇒ stuckRounds 归零；
  *      rest（本轮仍在等）⇒ stuckRounds +1（这是老化加速分的唯一来源）。
  *      原实现只对 act 记账 ⇒ rest 永远 0 分、act 白涨分 ⇒ 头部焊死，与设计目标完全相反。
  *   ② **converged 必须用实时字数**：原用渲染前快照 `x.chars`（此刻必然 > limit）判「已收敛」⇒ 恒 false（死代码）。
- *   ③ **ratio>2 熔断计数也区分 act/rest**：只有 act（真给过机会）才该累计「给了机会却不压缩」的轮数；
+ *   ③ **ratio>2 熔断计数也区分 act/rest**：只有 act（真给过机会）才该累计熔断轮数；
  *      rest 连机会都没有，累计它等于惩罚「没被选中」。
+ * [4.5.41 修 H-1/H-2/P1-新1] 熔断判据从「有没有压缩动作」改为「**字数是否实质性下降 ≥10%**」：
+ *   · H-1：原 nReplace 判据可被「每轮 replace 1 句」完全规避 ⇒ 熔断永不触发；
+ *   · H-2：原 `DREAM_ROUND_REPLACE` 只能整批广播（applied 不含 topicId）⇒ 纯 append 主题被误清零；
+ *   · P1-新1：converged 时未短路清零 ⇒ 经 split/move 收敛后残留旧计数 ⇒ 将来误熔断。
+ *   现改为完全由**该主题自身**的 prevChars → liveChars 净减量判定 ⇒ 三个问题一次根治，
+ *   并**删除 DREAM_ROUND_REPLACE 整个 Map 与 _compressN 采集块**（不再需要）。
  * @param {object} store
- * @param {{act:Array, rest:Array}|Array} rendered  本轮超限快照（兼容旧数组形态）
- * @param {Set<string>} written  本轮发生了写入的主题 ID
- * @param {Map<string,number>} replaceCounts  本轮各主题的压缩次数（replace + edit）
+ * @param {{act:Array, rest:Array}} rendered  本轮超限快照（调用方保证是该结构）
+ * @param {Set<string>} written  本轮发生了写入的主题 ID（仅用于日志统计，不参与熔断判定）
  */
-function bumpOverLimitTracks(store, rendered, written, replaceCounts) {
+function bumpOverLimitTracks(store, rendered, written) {
   if (!store || typeof store._metaSet !== "function") return { bumped: 0 };
   if (PLUGIN_CFG.overlimitGovV2 === false) return { bumped: 0 };
-  // 兼容旧形态（纯数组 ⇒ 全部视为 act，不产生 rest 老化）
+  // [4.5.41 修 P1-新2] 旧数组兼容语义与 settleDream 相反 ⇒ 统一为「旧数组视为 act（已渲染即已获机会）」。
+  //   ⚠ 同时 settleDream 侧的兼容分支也已删除（初始值与清零值都改为 {act:[],rest:[]}），两处口径一致。
   const snap = Array.isArray(rendered)
     ? { act: rendered, rest: [] }
     : (rendered && typeof rendered === "object" ? { act: rendered.act || [], rest: rendered.rest || [] } : { act: [], rest: [] });
-  const wr = (written instanceof Set) ? written : new Set();
-  const rc = (replaceCounts instanceof Map) ? replaceCounts : new Map();
   let bumped = 0;
   const write = (id, next) => {
     try { store._metaSet(OVERLIMIT_TRACK_KEY(id), JSON.stringify(next)); bumped++; } catch (e) { /* 单条记账失败不影响其它主题 */ }
   };
+  // [4.5.41 修 P2-新2] 防 act/rest 重叠：同一主题若两处都出现，以 act 为准（rest 跳过），避免 rest 的 +1 覆盖 act 的归零
+  const actIds = new Set(snap.act.map((x) => String((x && x.topicId) || "")).filter(Boolean));
   // ── rest：本轮没轮到 ⇒ 滞留 +1（涨分，推动下轮轮转进前 2）──
   for (const x of snap.rest) {
     const id = String((x && x.topicId) || "");
     if (!id) continue;
+    if (actIds.has(id)) continue;   // 已在 act 里 ⇒ 跳过（防重叠）
     const prev = readOverLimitTrack(store, id);
     write(id, {
       stuckRounds: prev.stuckRounds + 1,
       ratio2Rounds: prev.ratio2Rounds,          // 没被渲染 ⇒ 不动熔断计数
-      lastReplaceCount: 0,
+      lastDropRatio: prev.lastDropRatio,
     });
   }
-  // ── act：本轮已给机会 ⇒ 滞留归零；只累计「给了机会但没压缩」的熔断轮数 ──
+  // ── act：本轮已给机会 ⇒ 滞留归零；只累计「给了机会但没实质进展」的熔断轮数 ──
   for (const x of snap.act) {
     const id = String((x && x.topicId) || "");
     if (!id) continue;
     const prev = readOverLimitTrack(store, id);
-    const nReplace = Number(rc.get(id) || 0);
     let liveChars = null;
     try { liveChars = topicLiveChars(store, id); } catch (eLC) { liveChars = null; }
     const limit = Number(x.limit || 0);
     // 收敛 = 实时字数已回到本档上限内（**不能用渲染前快照 x.chars**：那一刻必然 > limit ⇒ 恒 false）
     const converged = (liveChars != null && limit > 0) ? (liveChars <= limit) : false;
+    // [4.5.41 修 H-1] 熔断判据从「有没有压缩动作」改为「**字数是否实质性下降**」。
+    //   原判据（nReplace===0 才累加）可被规避：dream 每轮只 replace 1 句（哪怕只减 100 字）就归零
+    //   ⇒ 熔断永不触发。真机量级：T-0653 有 199 句/均句长 701 字，每轮换 1 句需 199 轮 ≈ 2 年。
+    //   阈值取 10%（审计裁决）：对 71K 主题约减 7K（≈10 句深度压缩）才算有效推进；
+    //   15% 对纯 edit 偏严易误伤正常收敛。降幅用**本轮渲染前快照 x.chars** 做基准（无需新增 meta 字段）。
+    const prevChars = Number(x.chars || 0);
+    const dropRatio = (liveChars != null && prevChars > 0) ? ((prevChars - liveChars) / prevChars) : 0;
+    const effective = converged || dropRatio >= 0.10;
     write(id, {
       stuckRounds: 0,   // act 已获机会 ⇒ 滞留清零；真正推动轮转的是 rest 的累加
-      ratio2Rounds: (Number(x.ratio) > 2 && nReplace === 0) ? prev.ratio2Rounds + 1 : 0,
-      lastReplaceCount: nReplace,
+      // [4.5.41 修 P1-新1] converged 必须短路清零：否则主题经 split/move 一轮收敛后仍残留旧熔断计数，
+      //   将来再次超 2× 会继承陈旧计数、首轮误熔断。
+      ratio2Rounds: effective ? 0 : (Number(x.ratio) > 2 ? prev.ratio2Rounds + 1 : 0),
+      lastDropRatio: Number(dropRatio.toFixed(3)),
     });
     if (converged) { try { store._metaSet(OVERLIMIT_TRACK_KEY(id) + ".convergedAt", String(Date.now())); } catch (eCV) { /* 忽略 */ } }
   }
@@ -22423,30 +22459,19 @@ if (toolSvc !== undefined && typeof toolSvc.register === "function") {
             if (!Array.isArray(patches)) return JSON.stringify({ ok: false, mode: "bad-schema", wrote: 0, errors: ["参数必须是 { patches: [...] } 数组"] });
             const r = applyPatches(patches, { allowDangling: !!(args && typeof args === "object" && !Array.isArray(args) && args.allowDangling === true), agent: (exec && exec.agent) || null });   // v2.6.4：指针闭合校验的显式逃生口 + [task-55] 调用方身份（闸1 判据）
             if (r.ok && r.wrote > 0) LAST_DREAM_WROTE_AT = Date.now();
-            // [4.5.40 修 P0-2] 记录本轮写入轨迹（供 settleDream 推进滞留轮次 + ratio>2 熔断判据）
-            //   ⚠ 原实现读 `r.applied[i].topicId` —— **applied 是字符串数组**（形如 `"topic:T-0390(replace 逐句 diff −3/+1)"`），
-            //     对它取 .topicId 恒 undefined ⇒ 100% 被 `if (!_tid) continue` 静默跳过 ⇒ DREAM_ROUND_REPLACE 永远空 ⇒ 2 轮后必然误熔断。
-            //   正解：`applyDreamPatchesToDb` 内部**已经**在维护 `topicHits`（Set<topicId>，每一处成功写入都 add）
-            //     并把它挂在返回体 `topicIds` 上 ⇒ 直接复用，无需解析字符串。
-            //   仍缺的一项：动作类型（replace vs edit）。从 `applied` 的**后缀标记**判定（这是它唯一可靠的语义）：
-            //     `(replace 逐句 diff …)` / `(edit→replaceSentence)` / `(edit→append+delete)` 都算「压缩提炼」。
-            //     说明：applied 里的前缀是 `v.rel`（导出视图路径）或 `topic:<ref>`，**不含 topicId**，
-            //     所以不能靠正则从字符串里捞 T-xxxx（审计建议的这条路走不通）。
+            // [4.5.40 修 P0-2] 记录本轮写入的主题（供 settleDream 统计 written 数）。
+            //   ⚠ 原实现读 `r.applied[i].topicId` —— **applied 是字符串数组**（`"topic:T-0390(replace 逐句 diff −3/+1)"`），
+            //     取 .topicId 恒 undefined ⇒ 100% 静默跳过。改用返回体已有的 `r.topicIds`（内部 topicHits 一直在维护）。
+            // [4.5.41 修 H-2] **删除 _compressN 采集块**：原实现把 applied 里的压缩动作总数**广播给每个写入主题**
+            //   （因 applied 不含 topicId 无法逐主题归因）⇒ 纯 append 主题也被记 replace ⇒ 本该熔断的被误清零。
+            //   现在熔断判据改为「该主题自身字数净减 ≥10%」（见 bumpOverLimitTracks），
+            //   完全不需要动作类型 ⇒ 不再采集，也不再需要 DREAM_ROUND_REPLACE。零契约风险（不动 applyDreamPatchesToDb）。
             try {
               if (r && r.ok && r.wrote > 0) {
                 const _ids = (Array.isArray(r.topicIds) && r.topicIds.length)
                   ? r.topicIds.map(String)
                   : (Array.isArray(r.topicId) ? r.topicId.map(String) : (r.topicId ? [String(r.topicId)] : []));
                 for (const _tid of _ids) { if (_tid) DREAM_ROUND_WRITTEN.add(_tid); }
-                // 压缩类动作计数：只统计真正改写内容的动作（replace / edit）
-                const _compressN = (Array.isArray(r.applied) ? r.applied : [])
-                  .filter((s) => /\((?:replace|edit)/.test(String(s || ""))).length;
-                if (_compressN > 0 && _ids.length) {
-                  // 无法逐主题精确归因时，按「每个本轮写入主题各 +1」保守计（宁可少熔断，不误熔断）
-                  for (const _tid of _ids) {
-                    DREAM_ROUND_REPLACE.set(_tid, (DREAM_ROUND_REPLACE.get(_tid) || 0) + _compressN);
-                  }
-                }
               }
             } catch (eTR1) { /* 轨迹采集失败不影响写入 */ }
             // [topicdb] v3.5.1（task-10 B2）→ [task-43 P3] 语义已升级：flag 开时 patch **直接写主题库**；
@@ -24125,11 +24150,14 @@ lessonFeedText + "\n" +
             //   放在这里而不是 listOverLimitTopicsFromDb 读路径：读路径被健康体检 + 任务书构建
             //   各调一次，在里面写会把轮数翻倍。
             try {
-              // [4.5.40 修 P0-1] 快照已改为 {act, rest} 结构 ⇒ 用 act/rest 判空，并分别统计
+              // [4.5.41 修 P1-新2] 删除「旧数组 ⇒ 全视为 rest」的反转兼容分支。
+              //   原实现：bumpOverLimitTracks 把旧数组视为 act、settleDream 视为 rest ⇒ 两处语义**完全相反**，
+              //   一旦有人传回旧格式，同一批主题会同时被当 act（归零）和 rest（+1），行为不可预测。
+              //   现在初始值与清零值都统一为 {act:[], rest:[]} ⇒ 不需要兼容分支。
               const _snapOL = (DREAM_LAST_RENDERED_OVERLIMIT && !Array.isArray(DREAM_LAST_RENDERED_OVERLIMIT))
-                ? DREAM_LAST_RENDERED_OVERLIMIT : { act: [], rest: Array.isArray(DREAM_LAST_RENDERED_OVERLIMIT) ? DREAM_LAST_RENDERED_OVERLIMIT : [] };
+                ? DREAM_LAST_RENDERED_OVERLIMIT : { act: [], rest: [] };
               if (TOPICDB.enabled && TOPICDB.store && (_snapOL.act.length || _snapOL.rest.length)) {
-                const _bt = bumpOverLimitTracks(TOPICDB.store, _snapOL, DREAM_ROUND_WRITTEN, DREAM_ROUND_REPLACE);
+                const _bt = bumpOverLimitTracks(TOPICDB.store, _snapOL, DREAM_ROUND_WRITTEN);
                 if (_bt.bumped) {
                   try {
                     monitorEvent("dream", "overlimit-track bumped=" + _bt.bumped
@@ -24141,7 +24169,7 @@ lessonFeedText + "\n" +
               }
             } catch (eTR) { cwarn("[dsh-memory] [4.5.39] 超限轮次记账异常（不影响结算）：", (eTR && eTR.message) || String(eTR)); }
             // 轮内状态清零（无论上面成功与否）
-            try { DREAM_LAST_RENDERED_OVERLIMIT = []; DREAM_ROUND_WRITTEN.clear(); DREAM_ROUND_REPLACE.clear(); DREAM_SPLIT_LAST_TOPIC = ""; } catch (eClr) { /* 忽略 */ }
+            try { DREAM_LAST_RENDERED_OVERLIMIT = { act: [], rest: [] }; DREAM_ROUND_WRITTEN.clear(); DREAM_SPLIT_LAST_TOPIC = ""; } catch (eClr) { /* 忽略 */ }
 
             // [P3-3 记账][2026-11-02] dream 一轮的真实消耗入账（u/startedAt/doneOk 全现成）。
             //   ⚠ 与 hostUsage 是同一批 token 的**归因副本**（子代理 usage 已被 hostUsage 记过），

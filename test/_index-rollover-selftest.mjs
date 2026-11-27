@@ -230,6 +230,33 @@ ok(w15.ok && afterW15 <= 200000, "R15d 批量写入不击穿 200K（chars 继承
 
 function liveChars4(st, id) { try { return st.readTopic(id).sentences.reduce((n, s) => n + String(s.text || "").length, 0); } catch (e) { return 0; } }
 
+// ── R16 [4.5.41 修 P2-新1] 多 active 卷并存时，顺手封存已超软阈值的卷 ──
+// 真机场景（2026-11-27 实测 ~/.dsh/memory/.memtopic/mem.db）：
+//   T-0263=30661（active，远未满）、T-0474=199955（active，早已超 190K）、T-0475=199978（同）
+//   原实现 find(chars < LIMIT) 直接命中 T-0263 就 return ⇒ 永远走不到「封存已满卷」分支
+//   ⇒ T-0474/T-0475 永远 active、永不封存。
+const tmp5 = fs.mkdtempSync(path.join(os.tmpdir(), "rollsel5-"));
+fs.mkdirSync(path.join(tmp5, ".memtopic"), { recursive: true });
+const store5 = new MemoryStore(new SqliteBackend(path.join(tmp5, ".memtopic", "mem.db")));
+sandbox.TOPICDB = { enabled: true, ready: true, store: store5 };
+rebuild();
+const SMALL5 = mkIdxOn(store5, "精确字面量索引（P2新1 · 明细 1）", ["- s " + "a".repeat(45)]);
+const FULL5A = mkIdxOn(store5, "精确字面量索引（P2新1 · 明细 2）", []);
+const FULL5B = mkIdxOn(store5, "精确字面量索引（P2新1 · 明细 3）", []);
+for (const pair of [[FULL5A, "fa"], [FULL5B, "fb"]]) {
+  const fill = []; let n = 0, tot = 0;
+  while (tot < 195000) { const s = "- " + pair[1] + (n++) + " " + "x".repeat(40); fill.push(s); tot += s.length; }
+  for (const s of fill) store5.appendSentence({ topic: pair[0], text: s, actor: "runtime" });
+}
+console.log("  R16 造数：small=" + liveChars4(store5, SMALL5) + " fullA=" + liveChars4(store5, FULL5A) + " fullB=" + liveChars4(store5, FULL5B));
+const r16 = G.pickWritableLiteralTopic(store5, store5.topics());
+ok(r16 && String(r16.topic.id) === String(SMALL5), "R16a 仍选中未满的小卷", "picked=" + (r16 && r16.topic.id));
+ok(stateOf2(store5, FULL5A) === "dormant", "R16b 已超阈值的卷被顺带封存（A）（P2-新1）", stateOf2(store5, FULL5A));
+ok(stateOf2(store5, FULL5B) === "dormant", "R16c 已超阈值的卷被顺带封存（B）（P2-新1）", stateOf2(store5, FULL5B));
+ok(stateOf2(store5, SMALL5) === "active", "R16d 可写小卷保持 active", stateOf2(store5, SMALL5));
+const r16e = G.pickWritableLiteralTopic(store5, store5.topics());
+ok(r16e && String(r16e.topic.id) === String(SMALL5), "R16e 二次调用仍选小卷（幂等）", "picked=" + (r16e && r16e.topic.id));
+
 let sawSeal = false;
 try {
   const rows = store3.be.db.prepare("SELECT op, topic_id, new_text, detail FROM audit WHERE op='topic.state'").all();
@@ -238,5 +265,5 @@ try {
 ok(sawSeal, "R14 封卷动作有 topic.state 审计（可回溯）");
 
 console.log("\n结果：" + R.pass + " PASS / " + R.fail + " FAIL");
-for (const d of [tmpRoot, tmp2, tmp3, tmp4]) { try { fs.rmSync(d, { recursive: true, force: true }); } catch (e) {} }
+for (const d of [tmpRoot, tmp2, tmp3, tmp4, tmp5]) { try { fs.rmSync(d, { recursive: true, force: true }); } catch (e) {} }
 process.exit(R.fail === 0 ? 0 : 1);

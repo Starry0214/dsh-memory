@@ -33,8 +33,16 @@ const collectBlock = (() => {
 ok(collectBlock.length > 100, "P0a 采集块已定位");
 ok(/r\.topicIds/.test(collectBlock), "P3 采集改用 r.topicIds（不是 r.applied[i].topicId）");
 ok(!/_a\.topicId/.test(collectBlock), "P3b 已无 _a.topicId 的错误读法");
-ok(/replace\|edit/.test(collectBlock) || /\(\\?\(\?:replace\|edit\)/.test(collectBlock) || collectBlock.indexOf("replace") >= 0 && collectBlock.indexOf("edit") >= 0,
-  "P4 压缩动作识别覆盖 replace + edit 两类");
+// [4.5.41 修 H-2] 压缩动作识别已整个删除：熔断判据改为「该主题自身字数净减 ≥10%」。
+//   注意：collectBlock 含注释，注释里会**提到** _compressN/DREAM_ROUND_REPLACE 作为说明 ⇒
+//   断言必须只扫**代码行**（剥离 // 与 /* */ 后再查），否则会被自己的注释误红。
+const collectCode = collectBlock
+  .replace(/\/\*[\s\S]*?\*\//g, "")
+  .split("\n").map((l) => l.replace(/\/\/.*$/, "")).join("\n");
+ok(!/_compressN/.test(collectCode), "P4 代码已删除 _compressN 动作计数（H-2）");
+ok(!/DREAM_ROUND_REPLACE/.test(collectCode), "P4b 代码不再引用 DREAM_ROUND_REPLACE（H-2）");
+ok(!/DREAM_ROUND_REPLACE = new Map/.test(src), "P4c DREAM_ROUND_REPLACE 声明已整个移除（H-2）");
+ok(/lastDropRatio/.test(src), "P4d 改用字数降幅记账 lastDropRatio（H-1）");
 // applied.push 的全部格式
 const pushFmts = [...src.matchAll(/applied\.push\((.{0,120}?)\);/g)].map((m) => m[1]);
 ok(pushFmts.length >= 5, "P2a applied.push 共 " + pushFmts.length + " 处", pushFmts.length + " 处");
@@ -78,9 +86,11 @@ ok(oldWayHits === 0, "P1 旧读法（_a.topicId）对字符串数组 100% 失效
 const topicIds = [TID];
 ok(topicIds.length === 1 && idPattern.test(TID), "P1b r.topicIds 给出真实 topicId", TID);
 
-// 压缩动作计数：3 条 applied 里 1 条含 (replace、1 条含 (edit
+// [4.5.41 修 H-2] 不再统计「applied 里有多少压缩动作」——熔断改按字数净减判。
+//   这里改为验证「为什么这条路本身不可靠」：applied 的 3 条里只有 2 条带压缩标记，
+//   而它无法告诉我们是**哪个主题**被压缩 ⇒ 广播会给未压缩主题误记（这正是 H-2）。
 const compressN = appliedSample.filter((s) => /\((?:replace|edit)/.test(s)).length;
-ok(compressN === 2, "P4b 压缩动作计数 = 2（replace 1 + edit 1）", "n=" + compressN);
+ok(compressN === 2, "P4e applied 里 2 条带压缩标记，但**不含主题归属** ⇒ 无法逐主题归因（H-2 的根因）", "n=" + compressN);
 
 console.log("\n结果：" + R.pass + " PASS / " + R.fail + " FAIL");
 try { fs.rmSync(tmp, { recursive: true, force: true }); } catch (e) {}

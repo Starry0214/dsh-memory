@@ -49,8 +49,10 @@ ok(/function readOverLimitTrack\(/.test(src) && /function bumpOverLimitTracks\(/
 // 读路径不写 meta：readOverLimitTrack 体内不得出现 _metaSet
 const _rotBody = src.slice(src.indexOf("function readOverLimitTrack("), src.indexOf("function bumpOverLimitTracks("));
 ok(_rotBody.indexOf("_metaSet") < 0, "S6 readOverLimitTrack 体内无 _metaSet（读路径不写）");
-ok(/bumpOverLimitTracks\(TOPICDB\.store, _snapOL, DREAM_ROUND_WRITTEN, DREAM_ROUND_REPLACE\)/.test(src),
-  "S7 settleDream 已接线 bumpOverLimitTracks（传 act/rest 快照）");
+ok(/bumpOverLimitTracks\(TOPICDB\.store, _snapOL, DREAM_ROUND_WRITTEN\)/.test(src),
+  "S7 settleDream 已接线 bumpOverLimitTracks（传 act/rest 快照，4.5.41 起不再传 REPLACE 计数）");
+ok(!/DREAM_ROUND_REPLACE = new Map/.test(src), "S7b DREAM_ROUND_REPLACE 已删除（H-2）");
+ok(/lastDropRatio/.test(src), "S7c 记账改为按字数降幅 lastDropRatio（H-1）");
 ok(/DREAM_LAST_RENDERED_OVERLIMIT = \{[\s\S]{0,300}?act: overTopics\.slice\(0, OVERLIMIT_CFG\.maxAct\)[\s\S]{0,300}?rest: overTopics\.slice\(OVERLIMIT_CFG\.maxAct\)/.test(src),
   "S8 buildDreamPromptLibrary 抓取 act+rest 双份快照（P0-1）");
 // 卫生 prompt：保底席位 + 无 >40000 硬编码
@@ -199,39 +201,64 @@ const snapQ8 = {
   act: [{ topicId: "T-1", chars: 12000, limit: 9000, ratio: 1.33 }],
   rest: [{ topicId: "T-4", chars: 40100, limit: 40000, ratio: 1.00 }],
 };
-F.bumpOverLimitTracks(store, snapQ8, new Set(), new Map());
+F.bumpOverLimitTracks(store, snapQ8, new Set());
 const t8act = JSON.parse(sandbox._metaStore.get("overlimit.track:T-1"));
 const t8rest = JSON.parse(sandbox._metaStore.get("overlimit.track:T-4"));
 ok(t8act.stuckRounds === 0, "Q8a act（本轮已给机会）⇒ stuckRounds 归零（P0-1 核心）", "stuck=" + t8act.stuckRounds);
 ok(t8rest.stuckRounds === 1, "Q8b rest（本轮仍在等）⇒ stuckRounds +1（老化加分唯一来源）", "stuck=" + t8rest.stuckRounds);
 
 // Q8c：连续 3 轮 rest ⇒ stuck 累加到 3，且 ageBonus 达到 1.5（> 旧 cap 1.40）
-F.bumpOverLimitTracks(store, snapQ8, new Set(), new Map());
-F.bumpOverLimitTracks(store, snapQ8, new Set(), new Map());
+F.bumpOverLimitTracks(store, snapQ8, new Set());
+F.bumpOverLimitTracks(store, snapQ8, new Set());
 const t8c = JSON.parse(sandbox._metaStore.get("overlimit.track:T-4"));
 ok(t8c.stuckRounds === 3, "Q8c rest 连续 3 轮 ⇒ stuckRounds 累加到 3", "stuck=" + t8c.stuckRounds);
 
 // Q9：act 写过 ⇒ stuck 仍归零（收敛口径走实时字数）
 sandbox._metaStore.set("overlimit.track:T-1", JSON.stringify({ stuckRounds: 5, ratio2Rounds: 0 }));
-F.bumpOverLimitTracks(store, snapQ8, new Set(["T-1"]), new Map([["T-1", 1]]));
+F.bumpOverLimitTracks(store, snapQ8, new Set(["T-1"]));
 const t9 = JSON.parse(sandbox._metaStore.get("overlimit.track:T-1"));
 ok(t9.stuckRounds === 0, "Q9 act 本轮写过 ⇒ stuckRounds 归零", "stuck=" + t9.stuckRounds);
 
-// Q10：ratio>2 且 replace=0 ⇒ ratio2Rounds+1；有 replace ⇒ 归零（只对 act 累计）
+// Q10 [4.5.41 重写] 熔断判据改为「字数实质下降 ≥10%」而不是「有没有 replace 动作」
 sandbox._metaStore.clear();
 sandbox._metaStore.set("overlimit.track:T-6", JSON.stringify({ stuckRounds: 1, ratio2Rounds: 0 }));
 rebuild();
-F.bumpOverLimitTracks(store, { act: [{ topicId: "T-6", chars: 90000, limit: 40000, ratio: 2.25 }], rest: [] }, new Set(), new Map());
+// Q10a：ratio>2、字数几乎没降（90 字 / 90000 = 0.1%）⇒ 累加熔断
+F.bumpOverLimitTracks(store, { act: [{ topicId: "T-6", chars: 90000, limit: 40000, ratio: 2.25 }], rest: [] }, new Set());
 const t10a = JSON.parse(sandbox._metaStore.get("overlimit.track:T-6"));
-ok(t10a.ratio2Rounds === 1, "Q10a act 且 ratio>2 且 replace=0 ⇒ ratio2Rounds+1", "r2=" + t10a.ratio2Rounds);
-F.bumpOverLimitTracks(store, { act: [{ topicId: "T-6", chars: 90000, limit: 40000, ratio: 2.25 }], rest: [] }, new Set(["T-6"]), new Map([["T-6", 2]]));
+ok(t10a.ratio2Rounds === 1, "Q10a ratio>2 且字数未实质下降 ⇒ ratio2Rounds+1（H-1）", "r2=" + t10a.ratio2Rounds + " drop=" + t10a.lastDropRatio);
+// Q10b：字数实质下降 ≥10% ⇒ 归零（即使没到 limit）
+const before10b = sandbox._metaStore.get("overlimit.track:T-6");
+sandbox.topicLiveChars = () => 80000;   // 90000 → 80000 = 11.1% 降幅
+rebuild();
+F.bumpOverLimitTracks(store, { act: [{ topicId: "T-6", chars: 90000, limit: 40000, ratio: 2.25 }], rest: [] }, new Set());
 const t10b = JSON.parse(sandbox._metaStore.get("overlimit.track:T-6"));
-ok(t10b.ratio2Rounds === 0, "Q10b act 有 replace ⇒ ratio2Rounds 归零", "r2=" + t10b.ratio2Rounds);
+ok(t10b.ratio2Rounds === 0 && t10b.lastDropRatio >= 0.10,
+  "Q10b 字数降 ≥10% ⇒ ratio2Rounds 归零（H-1 核心：不再只看动作）", "r2=" + t10b.ratio2Rounds + " drop=" + t10b.lastDropRatio);
 // Q10c：rest 不累计熔断（没给机会，不能惩罚）
+sandbox.topicLiveChars = (st, id) => { const t = topics.find((x) => x.id === id); return t ? (t._sents || []).reduce((n, s) => n + String(s.text || "").length, 0) : 0; };
 sandbox._metaStore.set("overlimit.track:T-6", JSON.stringify({ stuckRounds: 0, ratio2Rounds: 0 }));
-F.bumpOverLimitTracks(store, { act: [], rest: [{ topicId: "T-6", chars: 90000, limit: 40000, ratio: 2.25 }] }, new Set(), new Map());
+rebuild();
+F.bumpOverLimitTracks(store, { act: [], rest: [{ topicId: "T-6", chars: 90000, limit: 40000, ratio: 2.25 }] }, new Set());
 const t10c = JSON.parse(sandbox._metaStore.get("overlimit.track:T-6"));
 ok(t10c.ratio2Rounds === 0 && t10c.stuckRounds === 1, "Q10c rest 不累计 ratio2 熔断（只累 stuck）", "r2=" + t10c.ratio2Rounds + " stuck=" + t10c.stuckRounds);
+// Q10d [4.5.41 修 P1-新1] converged 时必须短路清零 ratio2Rounds（防经 split/move 收敛后残留旧计数）
+sandbox._metaStore.set("overlimit.track:T-1", JSON.stringify({ stuckRounds: 0, ratio2Rounds: 5 }));
+sandbox.topicLiveChars = () => 8000;   // T-1 limit=9000 ⇒ 已收敛
+rebuild();
+F.bumpOverLimitTracks(store, { act: [{ topicId: "T-1", chars: 12000, limit: 9000, ratio: 1.33 }], rest: [] }, new Set());
+const t10d = JSON.parse(sandbox._metaStore.get("overlimit.track:T-1"));
+ok(t10d.ratio2Rounds === 0, "Q10d converged ⇒ ratio2Rounds 清零（P1-新1）", "r2=" + t10d.ratio2Rounds);
+// Q10e [4.5.41 修 P2-新2] act/rest 重叠时以 act 为准（rest 不覆盖 act 的归零）
+sandbox._metaStore.set("overlimit.track:T-1", JSON.stringify({ stuckRounds: 3, ratio2Rounds: 0 }));
+sandbox.topicLiveChars = () => 8000;
+rebuild();
+F.bumpOverLimitTracks(store, {
+  act: [{ topicId: "T-1", chars: 12000, limit: 9000, ratio: 1.33 }],
+  rest: [{ topicId: "T-1", chars: 12000, limit: 9000, ratio: 1.33 }],
+}, new Set());
+const t10e = JSON.parse(sandbox._metaStore.get("overlimit.track:T-1"));
+ok(t10e.stuckRounds === 0, "Q10e act/rest 重叠 ⇒ 以 act 为准（stuck=0，不被 rest 的 +1 覆盖）", "stuck=" + t10e.stuckRounds);
 
 // ── 渲染文案（静态片段检查，因 render 依赖较多模块级状态）──
 console.log("\n── 渲染文案（静态）──");
