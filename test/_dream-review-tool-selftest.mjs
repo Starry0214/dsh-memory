@@ -51,7 +51,8 @@ ok(/name: "memory_review_topic"/.test(src), "A1 工具已注册");
 ok(/verdict: \{ type: "string", enum: \["keep", "merge"\]/.test(src), "A2 verdict 枚举 keep|merge");
 ok(/into: \{ type: "string", description: "verdict=merge 必填/.test(src), "A3 into 参数（merge 必填）");
 ok(/【仅 dream 整合子代理】裁决 needs_review/.test(src), "A4 描述标明仅 dream 可用");
-ok(/toolName !== "memory_split_topic" && toolName !== "memory_review_topic"/.test(src), "B pre-execute 闸覆盖 review（与 split 同闸）");
+// [4.5.39] 精确串断言改为语义断言（加入 memory_move_sentences 后不再失配）
+ok(/toolName !== "memory_split_topic"/.test(src) && /toolName !== "memory_review_topic"/.test(src), "B pre-execute 闸覆盖 review（与 split 同闸）");
 ok(/memory_review_topic 仅 dream 整合子代理可用/.test(src), "C 工具内二次身份闸 DREAM_ONLY");
 ok(/DREAM_REVIEW_ROUND >= 6/.test(src) && /DREAM_REVIEW_ROUND = 0;/.test(src), "D 单轮上限 6 且每轮清零");
 ok(/code: "MERGE_OVERFLOW"/.test(src) && /dstChars \+ addChars > limitM/.test(src), "E 容量闸按本档上限");
@@ -60,7 +61,13 @@ ok(/store\.archiveTopic\(srcId, \{/.test(src) && !/store\.deleteTopic\(/.test(sr
 ok(/have\.has\(tx\)/.test(src) && /精确文本去重/.test(src), "H 精确文本去重");
 ok(/LAST_DREAM_WROTE_AT = Date\.now\(\);/.test(src) && /DREAM_REVIEW_ROUND \+= 1;/.test(src), "I 成功置 LAST_DREAM_WROTE_AT + 计数");
 ok(/## 待审队列（needs_review · 由 dream 自动裁决，不推给用户）/.test(src) && /memory_review_topic\(\{ topic, verdict:/.test(src), "J 任务书含待审队列区块 + 裁决规则");
-ok(/"memory_dream_patch", "memory_split_topic", "memory_review_topic"\]/.test(src), "K dream toolFilter 含 memory_review_topic");
+// [4.5.39] 改为「review 在 allow 列表内」的语义断言，不绑定顺序
+(() => {
+  // 文件里有两处 toolFilter（writer preset / dream 完整列表）⇒ 精确取 dream 那个（含 memory_dream_patch）
+  const all = [...src.matchAll(/toolFilter:\s*\{\s*allow:\s*\[([^\]]*)\]/g)].map((m) => m[1]);
+  const dreamList = all.find((x) => x.includes('"memory_dream_patch"')) || "";
+  ok(dreamList.includes('"memory_review_topic"'), "K dream toolFilter 含 memory_review_topic", dreamList.slice(0, 160));
+})();
 ok(/由 dream 整合自动裁决（转 active 或并入重复主题），无需人工处理/.test(src), "L 面板措辞改为 dream 自动裁决");
 // [4.5.13 I'-1] 签名已扩为可选第三参 rowsOpt（P0-4 复用 rows）；断言接受「第二参必在 + 第三参可选」，
 //   不再写死 `(store, maxN)` 两参形态（否则 4.5.13 必红 —— CRA③ I'-1）。

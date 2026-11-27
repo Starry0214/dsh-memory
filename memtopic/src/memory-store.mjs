@@ -2125,6 +2125,87 @@ export class MemoryStore {
     return { ok: true, id: t.id, newTopicId: newId, newName, moved: moved.length, movedSentences: moved, pointerSentenceId };
   }
 
+  /**
+   * [4.5.39 超限治理 V2] moveSentences：把源主题的指定句子原子迁移到**已存在**的目标主题。
+   *
+   * 为什么需要它（splitTopic 表达不了）：
+   *   · `splitTopic` 无条件 `_insertTopic` 新建主题 ⇒ 无法「下沉到已有语义对口子主题」；
+   *   · `splitTopic` 写死 `state:'active'` ⇒ 历史流水下沉后会立刻激活，反而污染注入面；
+   *   · 真机动因：T-0390（level=project，22167 字周报流水）旗下已有 7 个 dormant detail 子主题，
+   *     其中 T-0010「周报与OA工作流」语义完全对口（4189 字）⇒ 应下沉而非新建。
+   *
+   * 与 splitTopic 的差异（刻意为之）：
+   *   · 不碰 `parentId`（新主题已有归属，无需重挂）；
+   *   · 不强制改 `dst.state`（严守「不唤醒 dormant」：历史流水下沉后仍按需读，不进注入面）；
+   *   · 目标容量**前置校验**（超限直接拒，绝不把目标顶爆）；
+   *   · 幂等键 `move.done:<src>:<dst>:<sha16(sortedIds)>`（对标 split.childOf，防子代理重试重复追加指针句）。
+   *
+   * @returns {{ok:boolean, sourceId:string, targetId:string, moved:number, movedChars:number, pointerSentenceId:?number, alreadyMoved?:boolean}}
+   */
+  moveSentences(srcRef, dstRef, { actor = 'runtime', claimedActor, actualActor, sentenceIds = [], leavePointer = true, reason = '' } = {}) {
+    const ident = resolveActor({ claimed: claimedActor == null ? actor : claimedActor, actual: actualActor });
+    if (!can(ident.actor, 'split')) {
+      this._audit('perm.denied', { actor: ident.actor, detail: { action: 'moveSentences', src: String(srcRef), dst: String(dstRef) } });
+      throw new MemError('PERM_DENIED', `身份「${ident.actor}」不能执行句子迁移（只能提案）`, { actor: ident.actor, action: 'moveSentences' });
+    }
+    const src = this.be.getTopicById(this.resolveTopic(srcRef).id);
+    const dst = this.be.getTopicById(this.resolveTopic(dstRef).id);
+    if (!src || !dst) throw new MemError('NOT_FOUND', '源主题或目标主题不存在');
+    if (src.id === dst.id) throw new MemError('BAD_ARG', '源主题与目标主题不能相同');
+    if (src.state === 'archived' || dst.state === 'archived') throw new MemError('BAD_STATE', '归档主题不可迁移', { src: src.state, dst: dst.state });
+
+    const idList = Array.isArray(sentenceIds) ? [...new Set(sentenceIds.map(String))] : [];
+    if (!idList.length) throw new MemError('BAD_ARG', 'sentenceIds 不能为空');
+
+    // 幂等（对标 split.childOf）：同一组句子重复调用 ⇒ 直接返回已迁移，不重复 append 指针句
+    const idKey = idList.slice().sort().join(',');
+    const idemKey = 'move.done:' + src.id + ':' + dst.id + ':' + sha16(idKey);
+    if (this._metaGet(idemKey)) {
+      return { ok: true, alreadyMoved: true, sourceId: src.id, targetId: dst.id, moved: 0, movedChars: 0, pointerSentenceId: null };
+    }
+
+    const srcLive = this._liveSentences(src.id);
+    const byId = new Map(srcLive.map((r) => [String(r.id), r]));
+    const missing = idList.filter((sid) => !byId.has(sid));
+    if (missing.length) throw new MemError('SENTENCE_NOT_FOUND', `sentenceIds 中有 ${missing.length} 句不在源主题「${src.name}」当前正文里`, { topicId: src.id, missing });
+    const picked = idList.map((sid) => byId.get(sid));
+    // 源主题至少保留 1 句（索引/结论），绝不能搬空
+    if (srcLive.length - picked.length < 1) throw new MemError('WOULD_EMPTY', '至少在源主题保留 1 句正文/索引', { topicId: src.id, live: srcLive.length, picked: picked.length });
+
+    const dstLive = this._liveSentences(dst.id);
+    const dstChars = dstLive.reduce((n, r) => n + String(r.text || '').length, 0);
+    const movedChars = picked.reduce((n, r) => n + String(r.text || '').length, 0);
+    // 目标容量前置校验：按目标自身档位判（detail 40K / main 9K），超了直接拒 —— 绝不把目标顶爆
+    const dstLevel = this.levelOf(dst.id);
+    const dstLimit = dstLevel === 'detail' ? 40000 : 9000;
+    if (dstChars + movedChars > dstLimit) {
+      throw new MemError('TARGET_WOULD_OVERFLOW', `迁移后目标主题将达 ${dstChars + movedChars}/${dstLimit}（超限），请改用 memory_split_topic 新建子主题`,
+        { dstChars, movedChars, dstLimit, dstLevel });
+    }
+
+    let nextOrd = dstLive.length ? Math.max(...dstLive.map((r) => Number(r.ord) || 0)) + 1 : 0;
+    const at = this.nowMs();
+    let pointerSentenceId = null;
+    const moved = [];
+    this.runInTransaction(() => {
+      for (const row of picked.slice().sort((a, b) => a.ord - b.ord)) {
+        const okMove = this.be.moveSentence(row.id, { topicId: dst.id, ord: nextOrd++ });
+        if (!okMove) throw new MemError('SENTENCE_NOT_FOUND', `句子移动失败：${row.id}`, { sentenceId: row.id });
+        moved.push(row.id);
+      }
+      if (leavePointer) {
+        const ptr = `> 已下沉 ${moved.length} 句至 ${dst.id}「${dst.name}」（原文保留，可 memory_read ${dst.id}）`;
+        pointerSentenceId = this.appendSentence({ topic: src.id, text: ptr, actor: ident.actor }).sentenceId;
+      }
+      this._metaSet(idemKey, JSON.stringify({ at, moved: moved.length, pointerSentenceId }));
+      this._audit('topic.move_sentences', {
+        at, topicId: src.id, actor: ident.actor, oldText: src.name, newText: dst.name,
+        detail: { sourceId: src.id, targetId: dst.id, moved: moved.length, movedChars, sentenceIds: moved.slice(), pointerSentenceId, reason: String(reason || '').slice(0, 120) },
+      });
+    });
+    return { ok: true, sourceId: src.id, targetId: dst.id, moved: moved.length, movedChars, pointerSentenceId };
+  }
+
   /** 删除 = 逻辑删除（归档 + 指针），绝不物理删原文（决策 19） */
   deleteTopic(topicRef, { actor = 'runtime', claimedActor, actualActor, reason } = {}) {
     const ident = resolveActor({ claimed: claimedActor == null ? actor : claimedActor, actual: actualActor });

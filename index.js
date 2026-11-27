@@ -420,6 +420,155 @@ function sanitizeLiterals(arr) {
 // md 时代：唯一副本写 `knowledge/字面量.md`（只增不减，超 500 条轮转分片）。库内：追加到「精确字面量索引」类主题，
 //   库本身无大小上限 ⇒ 不需要轮转；幂等用 meta `literal:<sha16(字面量←会话)>`（与 md 侧"同字面量+同会话已存在"同口径）。
 //   **不新建主题**：取不到目标主题 ⇒ 明确 normalize 失败（skipped）并回落 md —— 字面量是唯一副本，宁走老路不丢。
+//   [4.5.39 修订] 上面「不需要轮转」的判断已被真实数据证伪：索引档上限 200000，T-0474 已达 199955（余 45 字）、
+//     T-0475 199978（余 22 字），均句长 56~60 字 ⇒ **再 append 一句就击穿**。故新增封卷（indexAutoRollover）。
+
+/** 索引卷命名：优先延续「…明细 N」序号，否则按季度 */
+function nextIndexShardName(oldName, attempt) {
+  const n = Number(attempt) || 0;
+  const m = String(oldName || "").match(/^(.*明细\s*)(\d+)(\D*)$/);
+  if (m) return m[1] + (Number(m[2]) + 1 + n) + m[3];
+  const d = new Date();
+  const q = Math.floor(d.getMonth() / 3) + 1;
+  const base = String(oldName || "").replace(/\s*·\s*\d{4}Q[1-4](?:-\d+)?$/, "");
+  return base + " · " + d.getFullYear() + "Q" + q + (n > 0 ? "-" + (n + 1) : "");
+}
+
+/** 主题当前 live 正文字数 */
+function topicLiveChars(store, topicId) {
+  try {
+    const rt = store.readTopic(topicId);
+    return ((rt && rt.sentences) || []).reduce((n, s) => n + String((s && s.text) || "").length, 0);
+  } catch (e) { return 0; }
+}
+
+/**
+ * [4.5.39] 封旧卷为 dormant + 开新 active 卷。
+ *
+ * 五个**代码级**硬约束（不是风格问题，写错任一都会静默失效）：
+ *  ① `seedTopic` 必须 `actor:"plugin"` —— governance.mjs 权限矩阵 `runtime.seed=false`，传 runtime 直接 PERM_DENIED；
+ *  ② `setState` 必须 `actor:"runtime"` —— `plugin.setState=false`，两者**没有任何身份能同时做**，必须拆两次；
+ *  ③ 建完必须显式 `setState("active")` —— seedTopic 对结构性长名会落 needs_review/draft，
+ *     不转 active 则下一轮 pickWritableLiteralTopic 的 active 过滤找不到它 ⇒ **每轮建一个空卷，无限建卷**；
+ *  ④ `created:false` 是已有主题（backend getTopicByNorm **不区分 state**）⇒ 撞 dormant/archived 必须递增卷名重试，
+ *     绝不能复用（会往已封存卷里写，违反「不唤醒 dormant」）；
+ *  ⑤ 原子顺序 `seed → 挂父/设级 → setState(active) → 写首句 →【最后】封旧卷`，
+ *     前序失败不提前封死旧卷；激活失败必须中止（否则回到 ③ 的死循环）。
+ *  ⑥ **绝不在旧卷 append 指针句**（T-0474 只剩 45 字，append 一句即击穿 200000）；卷链关系只写 meta（零字符增量）。
+ */
+function rolloverIndexShard(store, baseTopic) {
+  const MAX_RETRY = 3;
+  const emit = (kind, msg) => { try { monitorEvent("p5", kind + " " + String(msg || "").slice(0, 220)); } catch (e) { /* 监控失败不影响主功能 */ } };
+  let target = null, newName = null, wasCreated = false, needActivate = false;
+
+  // ── ① 建新卷（双身份：seed=plugin）──
+  for (let attempt = 0; attempt < MAX_RETRY; attempt++) {
+    newName = nextIndexShardName(baseTopic.name, attempt);
+    let r = null;
+    try {
+      r = store.seedTopic({ name: newName, triggers: Array.isArray(baseTopic.triggers) ? baseTopic.triggers : [], src: "index-rollover", actor: "plugin" });
+    } catch (e) {
+      const why = "seed:" + ((e && (e.code || e.message)) || String(e));
+      emit("index-rollover-fail", "step=seed base=" + baseTopic.id + " name=" + newName + " err=" + why);
+      return { ok: false, why: why };
+    }
+    if (!r || !r.id) {
+      emit("index-rollover-fail", "step=seed-empty base=" + baseTopic.id + " name=" + newName);
+      return { ok: false, why: "seed:empty-id" };
+    }
+    if (r.created === true) { target = r; wasCreated = true; needActivate = true; break; }
+    // ── ④ created=false：按既有 state 分流 ──
+    const st = String(r.state || "");
+    if (String(r.id) === String(baseTopic.id) || st === "dormant" || st === "archived") {
+      emit("index-rollover-retry", "attempt=" + (attempt + 1) + " base=" + baseTopic.id + " collide=" + r.id + " state=" + st + " name=" + newName);
+      continue;   // 撞已封存卷 ⇒ 递增卷名重试（绝不唤醒）
+    }
+    if (st === "active") { target = r; wasCreated = false; needActivate = false; break; }   // 上次封卷已完成
+    if (st === "draft" || st === "needs_review") { target = r; wasCreated = false; needActivate = true; break; }   // 上次中断在半路
+    emit("index-rollover-retry", "attempt=" + (attempt + 1) + " base=" + baseTopic.id + " unknownState=" + st + " name=" + newName);
+  }
+  if (!target) {
+    emit("index-rollover-fail", "step=name-exhausted base=" + baseTopic.id + " lastName=" + newName);
+    return { ok: false, why: "rollover:name-exhausted" };
+  }
+
+  // ── 挂父与设层级（runtime；非致命）──
+  try {
+    const pid = (typeof store._mergeParentOf === "function") ? store._mergeParentOf(baseTopic.id) : null;
+    if (pid && String(pid) !== String(target.id)) store.linkParent(target.id, pid, { actor: "runtime" });
+  } catch (e) { emit("index-rollover-warn", "step=linkParent id=" + target.id + " err=" + ((e && e.message) || e)); }
+  try { store.setLevel(target.id, "detail", { actor: "runtime" }); }
+  catch (e) { emit("index-rollover-warn", "step=setLevel id=" + target.id + " err=" + ((e && e.message) || e)); }
+
+  // ── ③ 新卷/半成品卷必须转 active；失败必须中止（防无限建卷）──
+  if (needActivate) {
+    try { store.setState(target.id, "active", { actor: "runtime", reason: "index-rollover" }); }
+    catch (e) {
+      const why = "activate:" + ((e && (e.code || e.message)) || String(e));
+      emit("index-rollover-fail", "step=activate id=" + target.id + " base=" + baseTopic.id + " err=" + why);
+      return { ok: false, why: why };
+    }
+  }
+
+  // ── 写首句（在封旧卷之前，避免双失）──
+  const headText = "> 接续自 " + baseTopic.id + "「" + baseTopic.name + "」（旧卷已封存为 dormant）";
+  try { store.appendSentence({ topic: target.id, text: headText, src: "index-rollover", actor: "runtime" }); }
+  catch (e) {
+    const why = "append:" + ((e && (e.code || e.message)) || String(e));
+    emit("index-rollover-fail", "step=append id=" + target.id + " base=" + baseTopic.id + " err=" + why);
+    return { ok: false, why: why };
+  }
+
+  // ── ⑤ 最后封旧卷（单步失败只告警：新卷已激活且首句已落库，下轮自然写新卷）──
+  if (baseTopic && String(baseTopic.state || "") !== "dormant" && String(baseTopic.id) !== String(target.id)) {
+    try { store.setState(baseTopic.id, "dormant", { actor: "runtime", reason: "index-rollover-seal" }); }
+    catch (e) { emit("index-rollover-seal-fail", "base=" + baseTopic.id + " newId=" + target.id + " err=" + ((e && e.code) || (e && e.message) || e)); }
+  }
+  // ── ⑥ 卷链只写 meta（零字符增量，绝不在旧卷 append）──
+  try { store._metaSet("index.nextShard:" + baseTopic.id, target.id); } catch (e) { /* 忽略 */ }
+  try { store._metaSet("index.prevShard:" + target.id, baseTopic.id); } catch (e) { /* 忽略 */ }
+  emit("index-rollover", "base=" + baseTopic.id + " -> new=" + target.id + " name=" + newName + " created=" + wasCreated);
+  return { ok: true, id: target.id, name: target.name || newName, created: wasCreated };
+}
+
+/**
+ * [4.5.39] 选出当前可写的字面量索引卷。
+ * 原实现 `rows.find(t => /字面量/.test(t.name) && t.state !== "archived")` 有个致命问题：
+ *   封卷把旧卷转 **dormant** 而 dormant !== archived ⇒ **旧卷仍会被选中**，新卷永远收不到写入。
+ *   故改为只选 active，满则封卷开新卷，无 active 则以编号最大的 dormant 卷为基座开新卷。
+ */
+function pickWritableLiteralTopic(store, rows) {
+  const isLit = (t) => t && /字面量/.test(String(t.name || "")) && !t.mergedInto && String(t.state || "") !== "archived";
+  const allLit = (Array.isArray(rows) ? rows : []).filter(isLit);
+  if (!allLit.length) return null;   // 全库无索引卷 ⇒ 保持原契约回落 md
+  // 开关关 ⇒ 逐字回退 4.5.38 行为（第一个非 archived 卷，不封卷）
+  if (PLUGIN_CFG.indexAutoRollover === false) {
+    const legacy = allLit[0];
+    return { topic: legacy, chars: topicLiveChars(store, legacy.id) };
+  }
+  const actives = allLit.filter((t) => String(t.state || "") === "active")
+    .map((t) => ({ topic: t, chars: topicLiveChars(store, t.id) }));
+  const writable = actives.find((x) => x.chars < INDEX_ROLLOVER_LIMIT);
+  if (writable) return writable;
+  if (actives.length) {
+    // 所有 active 卷均已达软阈值：以编号最大者为基座开新卷，其余先封存
+    const sorted = actives.slice().sort((a, b) => String(b.topic.id).localeCompare(String(a.topic.id)));
+    for (const x of sorted.slice(1)) {
+      try { store.setState(x.topic.id, "dormant", { actor: "runtime", reason: "index-rollover:full" }); } catch (e) { /* 忽略 */ }
+    }
+    const rr = rolloverIndexShard(store, sorted[0].topic);
+    return rr.ok ? { topic: { id: rr.id, name: rr.name, state: "active" }, chars: 0 } : null;
+  }
+  // 无任何 active 卷（全部已封存）⇒ 以编号最大的 dormant 卷为基座开新活卷
+  const dormants = allLit.filter((t) => String(t.state || "") === "dormant")
+    .sort((a, b) => String(b.id).localeCompare(String(a.id)));
+  if (dormants.length) {
+    const rr = rolloverIndexShard(store, dormants[0]);
+    return rr.ok ? { topic: { id: rr.id, name: rr.name, state: "active" }, chars: 0 } : null;
+  }
+  return null;
+}
+
 function writeLiteralsToDb(root, entries, opts) {
   const o = opts || {};
   if (!TOPICDB.enabled) return { ok: false, why: "flag-off" };
@@ -428,10 +577,10 @@ function writeLiteralsToDb(root, entries, opts) {
   try {
     const be = store.be || {};
     const rows = store.topics();
-    const topic = rows.find((t) => /字面量/.test(String(t.name || "")) && t.state !== "archived" && !t.mergedInto) || null;
-    if (!topic) return { ok: false, why: "no-literal-topic", skipped: (entries || []).length };
+    let cur = pickWritableLiteralTopic(store, rows);
+    if (!cur || !cur.topic) return { ok: false, why: "no-literal-topic", skipped: (entries || []).length };
     const list = Array.isArray(entries) ? entries : [];
-    let added = 0, existed = 0, bad = 0;
+    let added = 0, existed = 0, bad = 0, rollovers = 0;
     for (const e of list) {
       const lit = sanitizeLiterals([e && e.literal])[0];
       if (!lit) { bad++; continue; }
@@ -442,11 +591,22 @@ function writeLiteralsToDb(root, entries, opts) {
       let prev = null;
       try { prev = be.getMeta ? be.getMeta(key) : null; } catch (e0) { prev = null; }
       if (prev) { existed++; continue; }
-      store.appendSentence({ topic: topic.id, text: text, src: "knowledge/字面量.md", actor: "runtime" });
-      try { if (be.setMeta) be.setMeta(key, JSON.stringify({ at: Date.now(), topicId: topic.id })); } catch (eM) { /* 记账失败：最坏下次重复，不阻断 */ }
+      // 批量写入中途逼近软阈值 ⇒ 原地封卷切新卷（防止单批次把卷顶穿）
+      if (PLUGIN_CFG.indexAutoRollover !== false && (cur.chars + text.length) > INDEX_ROLLOVER_LIMIT) {
+        const rr = rolloverIndexShard(store, cur.topic);
+        if (!rr.ok) {
+          try { monitorEvent("p5", "index-rollover-fail step=midbatch base=" + (cur.topic && cur.topic.id) + " err=" + rr.why); } catch (eM) { /* 忽略 */ }
+          return { ok: false, why: "rollover:" + rr.why, wrote: added, existed: existed + bad, skipped: bad + (list.length - added - existed - bad) };
+        }
+        cur = { topic: { id: rr.id, name: rr.name, state: "active" }, chars: 0 };
+        rollovers++;
+      }
+      store.appendSentence({ topic: cur.topic.id, text: text, src: "knowledge/字面量.md", actor: "runtime" });
+      cur.chars += text.length;
+      try { if (be.setMeta) be.setMeta(key, JSON.stringify({ at: Date.now(), topicId: cur.topic.id })); } catch (eM) { /* 记账失败：最坏下次重复，不阻断 */ }
       added++;
     }
-    return { ok: true, channel: "db", topicId: topic.id, topicName: topic.name, wrote: added, existed: existed + bad, skipped: bad };
+    return { ok: true, channel: "db", topicId: cur.topic.id, topicName: cur.topic.name, wrote: added, existed: existed + bad, skipped: bad, rollovers: rollovers };
   } catch (e) {
     return { ok: false, why: "throw:" + ((e && e.message) || String(e)) };
   }
@@ -633,7 +793,7 @@ const PS_BACKUP = BACKUP_ROOT.replace(/\//g, "\\");
 //   为什么是 3.0 而不是 2.9：本批改的是**语义与契约**（错误可见性、水位/候选口径、账本保护、单元写失败可归因），
 //   不是叠加特性；且事后证明最关键的修复（`archivePendingEntry`）**覆盖面比设计时以为的更宽**。
 //   历史：v2.8.4（T1）时版本号曾停在 2.5.6，导致"重启后无法据版本判断加载了哪份字节" ⇒ 三处版本落点必须同步。
-const PLUGIN_VERSION = "4.5.38";
+const PLUGIN_VERSION = "4.5.39";
 // v2.8.4（T1·**构建指纹**）：版本号是人写的常量，**不能**回答用户重启后最关心的那个问题——"这次重启到底加载了哪份字节？"
 //   事故背景（2026-09-18）：同步了新构建、重启后横幅仍打 `就绪 v2.5.6`，用户据此无法确认加载是否成功。
 //   ⇒ 加载时自读本文件，把 **字节数 + sha256 前 8 位** 打进就绪行；与磁盘副本一比即知新旧（只读自身，零副作用）。
@@ -3238,6 +3398,33 @@ const DETAIL_TOPIC_CHAR_LIMIT = 40000;
 const INDEX_TOPIC_CHAR_LIMIT = 200000;
 const INDEX_TOPIC_NAME_RE = /(?:精确)?字面量索引|记忆索引/;
 
+// ═══ [4.5.39 超限治理 V2] 常量区 ═══
+// 索引档封卷软阈值：200000 的 95%，留 10K 安全带。
+//   真机动因：T-0474 = 199955/200000（余 45 字）、T-0475 = 199978/200000（余 22 字），
+//   均句长 56~60 字 ⇒ **再 append 1 句就击穿**。故不能等"超限后再治理"，必须提前封卷。
+const INDEX_ROLLOVER_LIMIT = 190000;
+// 超限治理排队参数（overlimitGovV2 开启时生效）：
+//   maxAct 保持 2：剔除 dormant+detail 后 active 超限仅 4 个，2 个/轮 × 2 轮即可收敛。
+//   ageBonus：连续 N 轮未处理的加权，确保第 3/4 名能轮转进前 2（防头部固化）。
+//   convergeStuckLimit：ratio>2 的主题若连续 N 轮 replace=0，第 N+1 轮熔断转拆。
+//     依据：全库 sentence.replace / sentence.append = 462 / 36357 ≈ 1.27% ⇒「提炼收敛」这条路
+//     事实上从不发生，而 ratio>2 分支却在劝它"不要拆"，等于把高危主题永久冻结。
+const OVERLIMIT_CFG = Object.freeze({
+  maxAct: 2,
+  ageBonusPerRound: 0.35,
+  ageBonusCap: 1.40,
+  convergeStuckLimit: 2,
+});
+// dream 轮内拆分冲刺状态：同一主题未达标时允许把本轮额度从 2 放宽到 4。
+//   每次 dream 开始统一清零（见 spawn 处 DREAM_SPLIT_ROUND = 0）。
+let DREAM_SPLIT_LAST_TOPIC = "";
+// [4.5.39] 本轮任务书实际渲染的超限主题快照（buildDreamPromptLibrary 写，settleDream 读）。
+//   为什么不重算：settleDream 时数据已变，重算拿不到"本轮到底渲染了谁"。
+let DREAM_LAST_RENDERED_OVERLIMIT = [];
+// [4.5.39] 本轮各主题的写入轨迹（replace 次数用于 ratio>2 熔断判据；written 用于判断"被渲染但没动"）。
+let DREAM_ROUND_WRITTEN = new Set();
+let DREAM_ROUND_REPLACE = new Map();
+
 // ═══ [4.5.7] 主题演进：rename 保护名 + 体检指标（模级；纯函数 + 5min 缓存）═══
 //   rename 工具层完整判据（store 层还有一份兜底）：笔记/P2.5 会话主题/会话检查点线·域/索引类 一律禁改。
 function isRenameProtectedTopicName(name) {
@@ -4643,6 +4830,60 @@ function renderOverLimitHint(hint) {
 }
 export { renderOverLimitHint };
 // [task-54] 库内超限主题（flag 开时代替 listProjectChars 的 md 扫描；不读任何 md）
+// ═══ [4.5.39 超限治理 V2] 滞留轮次追踪 ═══
+// 读：只读 meta，**绝不写**（健康体检与任务书构建会重复调用本函数，写会翻倍计数）。
+// 写：唯一入口是 settleDream（一轮 dream 正常结束后统一推进），见 bumpOverLimitTracks。
+const OVERLIMIT_TRACK_KEY = (topicId) => "overlimit.track:" + String(topicId);
+function readOverLimitTrack(store, topicId) {
+  const def = { stuckRounds: 0, ratio2Rounds: 0, lastReplaceCount: 0 };
+  try {
+    if (!store || typeof store._metaGet !== "function") return def;
+    const raw = store._metaGet(OVERLIMIT_TRACK_KEY(topicId));
+    if (!raw) return def;
+    const j = JSON.parse(raw);
+    return {
+      stuckRounds: Math.max(0, Number(j && j.stuckRounds) || 0),
+      ratio2Rounds: Math.max(0, Number(j && j.ratio2Rounds) || 0),
+      lastReplaceCount: Math.max(0, Number(j && j.lastReplaceCount) || 0),
+    };
+  } catch (e) { return def; }
+}
+/**
+ * 一轮 dream 结束后推进滞留轮次（**唯一写入口**）。
+ * @param {object} store
+ * @param {Array} rendered  本轮实际渲染进任务书的超限主题（listOverLimitTopicsFromDb 的前 N 个）
+ * @param {Set<string>} written  本轮发生了写入（replace/append/delete/split/move）的主题 ID
+ * @param {Map<string,number>} replaceCounts  本轮各主题的 replace 次数（用于 ratio>2 熔断判据）
+ */
+function bumpOverLimitTracks(store, rendered, written, replaceCounts) {
+  if (!store || typeof store._metaSet !== "function") return { bumped: 0 };
+  if (PLUGIN_CFG.overlimitGovV2 === false) return { bumped: 0 };
+  const list = Array.isArray(rendered) ? rendered : [];
+  const wr = (written instanceof Set) ? written : new Set();
+  const rc = (replaceCounts instanceof Map) ? replaceCounts : new Map();
+  let bumped = 0;
+  for (const x of list) {
+    const id = String((x && x.topicId) || "");
+    if (!id) continue;
+    const prev = readOverLimitTrack(store, id);
+    const didWrite = wr.has(id);
+    const nReplace = Number(rc.get(id) || 0);
+    // 已收敛（本轮写过且不再超限）⇒ 清零；被渲染但没动 ⇒ 滞留 +1
+    const converged = didWrite && Number(x.chars || 0) <= Number(x.limit || 0);
+    const next = {
+      stuckRounds: converged ? 0 : (didWrite ? 0 : prev.stuckRounds + 1),
+      // ratio>2 熔断计数：只统计「本轮该主题 replace 次数为 0」的连续轮数
+      ratio2Rounds: (Number(x.ratio) > 2 && nReplace === 0) ? prev.ratio2Rounds + 1 : 0,
+      lastReplaceCount: nReplace,
+    };
+    try {
+      store._metaSet(OVERLIMIT_TRACK_KEY(id), JSON.stringify(next));
+      bumped++;
+    } catch (e) { /* 单条记账失败不影响其它主题 */ }
+  }
+  return { bumped: bumped };
+}
+
 function listOverLimitTopicsFromDb(store, opts) {
   const o = opts || {};
   const limit = Number.isFinite(Number(o.limit)) ? Number(o.limit) : PROJECT_CHAR_HARD;
@@ -4661,22 +4902,58 @@ function listOverLimitTopicsFromDb(store, opts) {
   // [P3 修信号][2026-11-03 CRA 27 §5] 旧实现用 `chars - PROJECT_CHAR_SOFT(6000)` 当 overBy、并按统一 9000 判超限
   //   ⇒ 真机把「T-0475 200014 字符（索引档上限 200000，只超 14）」渲染成「超 194014」，dream 拿着错信号会去切 200K 索引。
   //   现在按**本档上限**（主 9000 / 明细 40000 / 索引 200000）判定并算 overBy，tier 一并回传供渲染层措辞。
+  // [4.5.39 超限治理 V2] 开关解析：opts 显式值优先于 PLUGIN_CFG（门/体检可单独覆盖）
+  const useV2 = (o.overlimitGovV2 !== undefined) ? !!o.overlimitGovV2 : (PLUGIN_CFG.overlimitGovV2 !== false);
+  // 剔除 dormant+detail：它们**不进注入面**（族级分层里是"归档级"承载）⇒ 对它们催治理是
+  //   **不可执行建议**，且会占满 MAX_ACT 名额把真正污染的 active 主题挤到队尾。
+  //   实测 11 个超限里 4 个是 dormant+detail（占 36%）。
+  const excludeDormantDetail = (o.excludeDormantDetail !== undefined) ? !!o.excludeDormantDetail : useV2;
   let lv = null;
   try { lv = topicDbLevelMap(store, topics); } catch (e) { lv = null; }
   for (const t of topics) {
-    if (!t || String(t.state || "") === "archived") continue;
+    const _st = String(t && t.state || "");
+    if (!t || _st === "archived") continue;
     if (excludeNotes && isNoteTopicName(t.name)) continue;   // [P0-2] 笔记只能插件收敛，dream 修不了
     let rows = [];
     try { rows = (store.readTopic(t.id).sentences || []); } catch (e) { continue; }
     const chars = rows.reduce((n, x) => n + String((x && x.text) || "").length, 0);
     if (chars <= limit) continue;   // 候选池（最低档阈值）
     const isIndex = INDEX_TOPIC_NAME_RE.test(String(t.name || ""));
-    const tier = isIndex ? "index" : ((lv && lv.get(t.id) === "detail") ? "detail" : "main");
+    const level = (lv && lv.get(t.id)) || "";
+    const tier = isIndex ? "index" : (level === "detail" ? "detail" : "main");
     const tlimit = tier === "index" ? INDEX_TOPIC_CHAR_LIMIT : (tier === "detail" ? DETAIL_TOPIC_CHAR_LIMIT : PROJECT_CHAR_HARD);
     if (chars <= tlimit) continue;  // 本档未超 ⇒ 不算超限
-    out.push({ topicId: t.id, name: String(t.name || ""), chars: chars, limit: tlimit, overBy: Math.max(0, chars - tlimit), tier: tier, state: String(t.state || "") });
+    // [4.5.39] 剔除不进注入面的 dormant+detail（开关可控）
+    if (excludeDormantDetail && _st === "dormant" && tier === "detail") continue;
+    const overBy = Math.max(0, chars - tlimit);
+    const ratio = tlimit > 0 ? (chars / tlimit) : 0;
+    const tr = useV2 ? readOverLimitTrack(store, t.id) : { stuckRounds: 0, ratio2Rounds: 0 };
+    // 危害分层：active+main（直接污染 9K 注入面）> active+detail（40K，按需读）> active+index > 其余
+    //   真机动因：T-0390 是 active+main 且 22167/9000=2.46x（唯一真正污染注入面的超限主主题），
+    //   但按绝对字数只排第 8 名垫底 ⇒ 永远进不了 MAX_ACT=2 的榜单。
+    const tierBucket =
+      (_st === "active" && tier === "main") ? 3 :
+      (_st === "active" && tier === "detail") ? 2 :
+      (_st === "active" && tier === "index") ? 1 : 0;
+    const ageBonus = Math.min(OVERLIMIT_CFG.ageBonusCap, (Number(tr.stuckRounds) || 0) * OVERLIMIT_CFG.ageBonusPerRound);
+    const score = tierBucket * 100 + ratio + ageBonus;
+    // project 容器超限：降级为**单点监控**（52 个 project 节点里只有 1 个超 9000，不值得加全局规则）
+    if (useV2 && level === "project" && _st === "active") {
+      try { monitorEvent("dream", "project-oversized " + t.id + " chars=" + chars + "/" + tlimit); } catch (eMO) { /* 忽略 */ }
+    }
+    out.push({
+      topicId: t.id, name: String(t.name || ""), chars: chars, limit: tlimit, overBy: overBy,
+      ratio: Number(ratio.toFixed(2)), tier: tier, level: level, state: _st,
+      tierBucket: tierBucket, stuckRounds: Number(tr.stuckRounds) || 0,
+      ratio2Fused: useV2 && ratio > 2 && (Number(tr.ratio2Rounds) || 0) >= OVERLIMIT_CFG.convergeStuckLimit,
+      score: Number(score.toFixed(3)),
+    });
   }
-  out.sort((a, b) => b.chars - a.chars);
+  if (useV2) {
+    out.sort((a, b) => (b.score - a.score) || (b.overBy - a.overBy) || String(a.topicId).localeCompare(String(b.topicId)));
+  } else {
+    out.sort((a, b) => b.chars - a.chars);   // 4.5.38 旧口径（开关关闭时逐字回退）
+  }
   return out;
 }
 // [dream 待审裁决][2026-11-04] 待审队列（needs_review）取最旧 N 条 + 摘录，供 dream 任务书。
@@ -5690,6 +5967,13 @@ function buildDreamPromptLibrary(extras) {
   // [4.5.13 P0-2][M'-4] overTopics **源头一处计算**：排除笔记（dream 修不了）⇒ 渲染 / 空轮判定 /
   //   overLimitStuck 记账三处共用同一份（空轮判定用返回值 overTopics；记账在 buildOverLimitHealthLibrary 同样传 excludeNotes）。
   const overTopics = TOPICDB.enabled ? listOverLimitTopicsFromDb(store, { limit: PROJECT_CHAR_HARD, rows: _allRows, excludeNotes: true }) : [];
+  // [4.5.39] 记录本轮实际渲染进任务书的超限主题（前 MAX_ACT 个），供 settleDream 推进滞留轮次。
+  //   必须在**构建任务书时**抓，不能在 settleDream 里重算（那时数据已变，抢不到"本轮渲染了谁"）。
+  try {
+    DREAM_LAST_RENDERED_OVERLIMIT = overTopics.slice(0, OVERLIMIT_CFG.maxAct).map((x) => ({
+      topicId: x.topicId, chars: x.chars, limit: x.limit, ratio: x.ratio,
+    }));
+  } catch (eRL) { DREAM_LAST_RENDERED_OVERLIMIT = []; }
   let candTopics = [];
   try {
     // [CRA A+][2026-11-03] 候选主题改为「按最近变更排序」并排除自动索引类主题。
@@ -5808,16 +6092,23 @@ function buildDreamPromptLibrary(extras) {
     + "4. 写前先用 memory_read 读全该主题；局部修改优先 action:\"edit\"（old_string→new_string）。\n\n"
     + "## 主题卫生（每轮顺手检查，有问题才动手）\n"
     + "对候选主题逐个判断，只在**明确有问题**时处理，**每轮最多 3 个操作**。\n"
-    + "**处理顺序有考究：按下列优先级从上往下取，满 3 个即停**（先减量后增量、先结构后命名、同族连做）：\n"
-    + "0. 【例外优先】超限（>40000 字符）**且内容明显混杂**（多个不相关主题塞一起）⇒ 先 memory_split_topic 拆开；\n"
-    + "   不拆开就判断不了里面哪些内容和别处重复。拆完再走第 1 步。\n"
+    + "**配额分配（先保底、再常规，满 3 个即停）**：\n"
+    + "  · **保底 1 席**留给「超限主题」——**不限档位**（main 档 >" + PROJECT_CHAR_HARD + " 优先于 detail 档 >" + DETAIL_TOPIC_CHAR_LIMIT + "）；\n"
+    + "  · 剩余最多 2 席走下面第 1~3 条常规卫生。\n"
+    + "**保底席位怎么做**：\n"
+    + "0. 【保底 1 席 · 超限主题】\n"
+    + "   - 先 memory_read 拿全文；**行首 [#id] 就是 sentence id，直接用它寻址，不要抄原文**；\n"
+    + "   - 需减量时优先 `memory_split_topic({ topic, name, sentence_ids })` 一次移走一个完整语义块（单次可传 15~60 个 id）；\n"
+    + "   - 若该主题是 **project 容器节点**（自己装着明细流水、旗下已有 detail 子主题）⇒ 用 `memory_move_sentences({ source, target, sentence_ids })` **下沉到已有子主题**，不要新建；\n"
+    + "   - 任务书里标了「**【熔断转拆】**」的主题**必须拆**，不许再等它自行压缩（已连续多轮 replace=0）；\n"
+    + "   - 只超 ≤5%（任务书写了具体字数）时直接 `memory_dream_patch` 精简 1~2 句，**不要**为它新建主题；\n"
+    + "   - 严禁按字符数机械切分。\n"
     + "1. 【危害最大】近重复（名字/trigger 高度重叠）⇒ memory_review_topic({verdict:\"merge\", into:<保留的>})。\n"
     + "   理由：同一件事两个主题会让检索结果分裂、提炼分散；且 merge 会把源主题名并入目标 aliases，后续 rename 只需改目标一个。\n"
     + "2. 【同族连做】碎片（正文 <3 句）**且能明确归属**到某个相关主题 ⇒ 合并进去（memory_review_topic merge）。\n"
     + "   **找不到明确归属的宁可留着**（可能是新建未写内容的空壳，盲目合并是错的）。\n"
     + "3. 【结构稳定后再改名】命名过时（指向已不存在/已改名的项目）⇒ memory_rename_topic({topic, new_name, reason})。\n"
     + "   先改名后合并＝改的那个可能正好被并掉，白工。\n"
-    + "4. 【最后】超限且内容单一 ⇒ memory_split_topic 按语义分片（split 会增加主题数，与减量目标相反，故排最后）。\n"
     + "纪律：**宁可不动，不要瞎动**；每次操作必须在最终文本里报告「改了什么、为什么」，\n"
     + "**并报告本轮各类剩余待处理数量**（近重复 N / 碎片 N / 命名过时 N / 超限 N），让用户看到进度。\n"
     + "## Capacity / Prune\n" + cap + "\n"
@@ -6075,18 +6366,41 @@ function renderOverLimitTopicsForPrompt(topicList, store) {
   // [P3 修信号][2026-11-04 用户选 2] 按「超限比例」分流策略——真机验证：只超 14 字符的索引主题 dream 已正确删 1 句；
   //   而 114126/40000（2.85×）这种"同一条论证链"硬切 65% 会切断语义（两边都读不全）⇒ 应优先**收敛合并**。
   // [4.5.32 P5] 分流建议对**每个待处理主题**各给一段（旧版只给 t0）。
+  const _splitByIds = (PLUGIN_CFG.splitBySentenceIds !== false);
+  const _useV2 = (PLUGIN_CFG.overlimitGovV2 !== false);
   for (const t0 of act) {
     const t0limit = Number(t0.limit) || PROJECT_CHAR_HARD;
     const _ratio = t0limit > 0 ? (t0.chars / t0limit) : 0;
     const head = act.length > 1 ? "▶ " + t0.topicId + "：" : "";
+    // [4.5.39] 拆分指令随 sentence_ids 开关切换措辞（关闭时逐字回旧文案）
+    const _splitHow = _splitByIds
+      ? "用 memory_split_topic({ topic, name, sentence_ids }) 按语义分片，**直接传 memory_read 行首的 [#id]，不要抄写原文**"
+      : "用 memory_split_topic({ topic, name, sentence_texts }) 按语义分片（原文逐字）";
+    // [4.5.39] project 容器单点提示（52 个 project 里只有 1 个超限，不加全局规则）
+    if (t0.level === "project") {
+      txt += head + "该主题是 **project 容器节点**（level=project），本不该承载明细正文。"
+        + "优先把它自己的流水下沉到旗下语义对口的 detail 子主题："
+        + "先 memory_read 看子主题清单，再用 memory_move_sentences({ source, target, sentence_ids }) 下沉；"
+        + "容器本身只保留 1~3 句高层索引即可。\n";
+      continue;
+    }
     if (t0.overBy > 0 && t0.overBy <= Math.max(120, Math.floor(t0limit * 0.01))) {
       txt += head + "该主题只超 " + t0.overBy + " 字符：**优先删/精简 1~2 句**即可达标，**不要**为它新建主题（切分收益为负）。\n";
+    } else if (_useV2 && t0.ratio2Fused) {
+      // [4.5.39] 熔断转拆：ratio>2 且连续 N 轮 replace=0 ⇒ 「等它自己压缩」已被证伪（全库 replace/append=1.27%）
+      txt += head + "**【熔断转拆】**该主题已连续 " + (Number(t0.stuckRounds) || OVERLIMIT_CFG.convergeStuckLimit) + " 轮未发生任何压缩提炼（replace=0），"
+        + "禁止继续等待它自行收敛：必须用 memory_move_sentences 或 memory_split_topic 拆出独立子主题，"
+        + "至少移走 " + t0.overBy + " 字符直至达标（建议拆出 " + Math.max(1, Math.ceil(t0.overBy / (t0limit * 0.6))) + " 个子主题）。\n";
     } else if (_ratio > 2) {
       txt += head + "该主题已达本档上限的 " + _ratio.toFixed(1) + " 倍（多为同一条论证链/流水记录）：**优先收敛合并**——"
         + "用 memory_dream_patch 的 action:\"edit\"（old_string→new_string）把冗长/重复的过程记录压成结论、删掉可推导的中间步骤；"
-        + "**不要**一次切走大半内容（会切断论证链，且切完两边都读不全）。只有确认其中存在**独立子主题**时，才对那部分用 memory_split_topic。\n";
+        + "**不要**一次切走大半内容（会切断论证链，且切完两边都读不全）。"
+        + "若连续 " + OVERLIMIT_CFG.convergeStuckLimit + " 轮仍未压缩，下轮将强制转拆。"
+        + "只有确认其中存在**独立子主题**时，才对那部分" + _splitHow + "。\n";
     } else {
-      txt += head + "建议动作：先用 memory_read " + t0.topicId + " 读全文 → 提炼/收敛写入该主题（memory_dream_patch 的 topic 寻址）；若内容确属多个子主题，用 memory_split_topic({ topic, name, sentence_texts }) 按语义分片（**不要**按字符数机械切，也不要手工复制句子）。\n";
+      txt += head + "建议动作：先用 memory_read " + t0.topicId + " 读全文 → 提炼/收敛写入该主题（memory_dream_patch 的 topic 寻址）；"
+        + "需减量至少 " + t0.overBy + " 字符（当前 " + t0.chars + "/" + t0limit + "，目标 ≤" + t0limit + "）："
+        + "优先一次性移走一个完整语义块，" + _splitHow + "（**不要**按字符数机械切）。\n";
     }
   }
   // [4.5.32 · P5] 只给"最大那个"算候选拆分点：聚类要读全文，对多个主题算会拖慢任务书构建。
@@ -6096,7 +6410,7 @@ function renderOverLimitTopicsForPrompt(topicList, store) {
     if (sug.length) {
       txt += "候选拆分点（" + t0.topicId + "，按**共享稀有词**聚类；只是提示、不是机械切分）："
         + sug.map((x, i) => (i + 1) + ") 含「" + x.token + "」的 " + x.sentences + " 句/" + x.chars + " 字符").join("；")
-        + " —— 若这几组确属独立子主题，用 memory_split_topic 传对应 sentence_texts（原文逐字）。\n";
+        + " —— 若这几组确属独立子主题，" + (_splitByIds ? "用 memory_split_topic 传对应 sentence_ids" : "用 memory_split_topic 传对应 sentence_texts（原文逐字）") + "。\n";
     }
   } catch (eSug) { /* 建议算不出来不影响任务书 */ }
   return txt;
@@ -8712,7 +9026,16 @@ const DEFAULT_CFG = { staleSessionDays: 5, staleAction: "remind", integrateEnabl
   //   ⇒ 旧写法 allow:[memory_search] 完全失效，writer 每次背着全量 325 个工具定义（实测 tools JSON
   //   348,842 字符 ≈ 10 万 tokens，缓存命中率 0~93% 剧烈波动）。改用精简 preset 把前缀砍到 1 万以内。
   //   空串/未注册 ⇒ 回落不带 preset（检查点绝不为省钱而丢）；详见 .task/1101-dsh-mimo-survey/14-p4-design.md。
-  writerPreset: "mem-writer" };
+  writerPreset: "mem-writer",
+  // [4.5.39 超限治理 V2] 三个独立开关，任一置 false 即瞬时退回 4.5.38 行为（零数据迁移）。
+  //   overlimitGovV2：排队分层（剔除 dormant+detail）+ 老化加权 + ratio>2 熔断 + 卫生保底席位
+  overlimitGovV2: true,
+  //   splitBySentenceIds：memory_read 对 dream 输出 [#id] 前缀 + memory_split_topic 接受 sentence_ids
+  //     （根因 D5：逐字抄写 sentence_texts 是唯一真卡点——T-0653 需抄 20048 token，改 id 只需 120 token，差 167 倍）
+  splitBySentenceIds: true,
+  //   indexAutoRollover：索引档（200K）达 190K 软阈值时自动封旧卷开新卷
+  //     （T-0474 余 45 字 / T-0475 余 22 字，再 append 一句即击穿）
+  indexAutoRollover: true };
 
 
 // v1.11.0：active = 记忆活跃开关（独立于 DSH 进程启停）——
@@ -8875,6 +9198,10 @@ function normalizeCfg(raw) {
   if (typeof cfg.initGuideEnabled !== "boolean") cfg.initGuideEnabled = DEFAULT_CFG.initGuideEnabled;
   if (typeof cfg.updateCheckEnabled !== "boolean") cfg.updateCheckEnabled = DEFAULT_CFG.updateCheckEnabled;
   if (!(cfg.maintTriggerChars >= 600 && cfg.maintTriggerChars <= 1500)) cfg.maintTriggerChars = DEFAULT_CFG.maintTriggerChars;
+  // [4.5.39 超限治理 V2] 三个开关布尔归一：非法值回落默认 true（关 ⇒ 逐项退回 4.5.38 行为）
+  if (typeof cfg.overlimitGovV2 !== "boolean") cfg.overlimitGovV2 = DEFAULT_CFG.overlimitGovV2;
+  if (typeof cfg.splitBySentenceIds !== "boolean") cfg.splitBySentenceIds = DEFAULT_CFG.splitBySentenceIds;
+  if (typeof cfg.indexAutoRollover !== "boolean") cfg.indexAutoRollover = DEFAULT_CFG.indexAutoRollover;
   return cfg;
 }
 
@@ -14340,7 +14667,9 @@ function topicDbRegisterTools(toolSvc, deps = {}) {
     description: "按主题读取正文（返回该主题全部句子 + 状态/triggers 元信息）。flag 关时本工具不注册。",
     parameters: { type: "object", properties: { topic: { type: "string", description: "主题 ID（T-0001）或名字/别名" }, maxChars: { type: "number", description: "返回字符预算（默认 4000）" } }, required: ["topic"] },
     output: out,
-    async execute(args) {
+    // [4.5.39] 签名加 exec —— 需要它读 SUBAGENT_GUARDS 判定「本次调用方是不是 dream」，
+    //   只有 dream 才输出 [#id] 前缀（主会话/普通子代理输出零变化）。
+    async execute(args, exec) {
       const store = await readStore();
       if (!store) return topicDbUnavailable();
       try {
@@ -14363,12 +14692,30 @@ function topicDbRegisterTools(toolSvc, deps = {}) {
           gen = active.filter((x) => genNorms.has(nz(x)));
         } catch (e) { gen = []; }
         const eff = active.filter((x) => !gen.includes(x));
+        // [4.5.39] dream 身份判定：只有 dream 才输出 [#id] 前缀。
+        //   动因（D5 根因）：memory_split_topic 原要求 sentence_texts 逐字抄写原文 ——
+        //   T-0653 均句长 701 字，要达标需抄 50 句/32076 字 ≈ **20048 token 输出**；
+        //   改 sentence_ids 只需 50 个 id ≈ 120 token，**差 167 倍**。这就是 dream 每次只敢搬 7~8 句的真因。
+        //   隔离：主会话及非 dream 子代理的 memory_read 返回体与格式 **零变化**（同一味开关可控）。
+        let _showSentenceId = false;
+        try {
+          if (PLUGIN_CFG.splitBySentenceIds !== false) {
+            const _sidR = String((exec && exec.agent && exec.agent.session && exec.agent.session.id) || "");
+            const _gR = _sidR ? SUBAGENT_GUARDS.get(_sidR) : null;
+            _showSentenceId = !!(_gR && String(_gR.kind) === "dream");
+          }
+        } catch (eSidR) { _showSentenceId = false; }
         let text = "topic:" + t.id + " @ " + (TOPIC_STATE_LABEL[t.state] || t.state) + "「" + t.name + "」（" + t.sentences.length + " 句 / " + t.chars + " 字）"
           + "\n  triggers: " + (eff.length ? eff.join("/") : "-")
           + "\n  generic(ignored): " + (gen.length ? gen.join("/") : "-")
+          + (_showSentenceId ? "\n  [寻址] 行首 [#id] 可直接传给 memory_split_topic / memory_move_sentences 的 sentence_ids（**不要抄写原文**）" : "")
           // [溯源纪律 2026-11-04] 行尾 `⟪src⟫` = 该句来源（导出视图相对路径 / knowledge 档 / 合并来源标记）。
           //   用途：看到一句话能判断出处、回原文核对；split 的 sentence_texts 匹配会**自动剥掉**该后缀，不影响逐字匹配。
-          + "\n" + t.sentences.map((s) => "- " + s.text + (s.src ? " ⟪" + String(s.src).slice(0, 40) + "⟫" : "")).join("\n");
+          + "\n" + t.sentences.map((s) =>
+            "- " + (_showSentenceId ? ("[#" + s.id + "] ") : "")
+            + s.text
+            + (s.src ? " ⟪" + String(s.src).slice(0, 40) + "⟫" : "")
+          ).join("\n");
         if (text.length > budget) text = text.slice(0, budget) + "\n[注：超预算已截断，需要更多用 maxChars 提高]";
         return text;
       } catch (e) { return JSON.stringify(topicDbMemErr(e)); }
@@ -20575,7 +20922,8 @@ compatOn(ctx, "tools/pre-execute", async (exec, next) => {
   try {
     const toolName = String((exec && exec.name) || "");
     // [dream 待审裁决][2026-11-04] memory_review_topic 同属结构改写权（改 state / 并库），与 split 同一道闸
-    if (toolName !== "memory_split_topic" && toolName !== "memory_review_topic" && toolName !== "memory_rename_topic") return next();
+    // [4.5.39] memory_move_sentences 同属结构改写权（跨主题搬句），一并纳入
+    if (toolName !== "memory_split_topic" && toolName !== "memory_move_sentences" && toolName !== "memory_review_topic" && toolName !== "memory_rename_topic") return next();
     const ag = exec && exec.agent;
     const sid = (ag && ag.session && ag.session.id) || "";
     const g = sid ? SUBAGENT_GUARDS.get(sid) : null;
@@ -21405,9 +21753,51 @@ compatOn(ctx, "session/event", (session, event) => {
         clog("[dsh-memory] session_search 会话原文检索工具已注册（记忆缺失时回原文捞精确字面量）");
       } catch (e) { cwarn("[dsh-memory] session_search 注册失败:", e && e.message ? e.message : String(e)); }
     }
+   // ═══ [4.5.39] 漂移守卫：把 LLM 给的 sentence_ids 解析成「当前可用的 live id 列表」═══
+   // 为什么需要（真机事实，均已核对源码）：
+   //   · `splitTopic`（memory-store.mjs:2083-2084）对 missing 是**整批抛错**（fail-closed，在事务之前）
+   //     ⇒ 不能指望 store 容错，必须在调 store 之前处理；
+   //   · `appendSentence` 不改旧句 id ⇒ 并发 append 不触发失败（直接放行）；
+   //   · `replaceSentence`（:1622）是 `updateSentence` **原地改、id 不变** ⇒ 也不触发（直接放行）；
+   //   · 只有 `deleteSentence`（软删，进 deleted.index）会让 id 从 _liveSentences 消失；
+   //   · `ord` 会被 splitTopic 按 0,1,2 重排（:2109-2111）⇒ **绝不能把 ord/行号当寻址键**，只用 id。
+   // 分级容错策略（不靠 updatedAt 一刀切，那样活跃大主题会活锁）：
+   //   · 少量并发软删（≤20% 且都能在 deleted.index 里查到）⇒ 剔除后按剩余 id 继续，回传 skippedDriftedIds；
+   //   · 出现"查无此人"的 id（LLM 幻觉/抄错）或漂移 >20% 或剔完没剩 ⇒ fail-closed 中止，要求重新 read。
+   function resolveIdsWithDriftGuard(store, topicId, rawIds, sents) {
+     const uniq = [...new Set((rawIds || []).map((x) => String(x == null ? "" : x).trim().replace(/^#/, "")).filter(Boolean))];
+     if (!uniq.length) return { ok: false, code: "BAD_ARG", message: "sentence_ids 不能为空" };
+     const liveSet = new Set((sents || []).map((s) => String(s.id)));
+     const validIds = [], missing = [];
+     for (const id of uniq) { if (liveSet.has(id)) validIds.push(id); else missing.push(id); }
+     if (!missing.length) return { ok: true, validIds: validIds, skippedDriftedIds: [] };
+     // 区分「真实并发软删」vs「幻觉编造 id」：前者能在 deleted.index 里查到
+     let deletedSet = new Set();
+     try {
+       const rawDel = (store && typeof store._metaGet === "function") ? store._metaGet("deleted.index") : null;
+       const arr = rawDel ? JSON.parse(rawDel) : [];
+       deletedSet = new Set((Array.isArray(arr) ? arr : [])
+         .filter((e) => e && String(e.topicId) === String(topicId))
+         .map((e) => String(e.sentenceId)));
+     } catch (eDel) { deletedSet = new Set(); }
+     const unknownIds = missing.filter((id) => !deletedSet.has(id));
+     const driftRatio = missing.length / uniq.length;
+     if (unknownIds.length > 0 || driftRatio > 0.20 || validIds.length === 0) {
+       return {
+         ok: false, code: "SENTENCE_NOT_FOUND",
+         message: unknownIds.length
+           ? "包含 " + unknownIds.length + " 个不存在的 sentence_id（" + unknownIds.slice(0, 5).join(",") + "），请重新 memory_read 核对行首 [#id]"
+           : "目标主题并发变更过大（" + missing.length + "/" + uniq.length + " 句已删），请重新 memory_read 后再拆",
+         unknownIds: unknownIds, driftRatio: Number(driftRatio.toFixed(2)),
+       };
+     }
+     return { ok: true, validIds: validIds, skippedDriftedIds: missing };
+   }
+
    // ═══ [dream 语义分片][2026-11-03] memory_split_topic：dream 专用，按语义把指定句子拆到新主题 ═══
    // 背景（CRA 27）：①插件机械切尾 = 语义断裂（用户否决）；②splitTopic 每次追加指针句 ⇒ 机械切会活锁；
-   //   ③memory_read 不输出 sentence id ⇒ 不能用 id 参数。用户要求「不要人工跑，都交给 dream」。
+   //   ④[4.5.39 修正] 原注释写「memory_read 不输出 sentence id ⇒ 不能用 id 参数」——这一限制本版已解除
+   //     （dream 身份下 memory_read 输出 [#id]，新增 sentence_ids 寻址）。用户要求「不要人工跑，都交给 dream」。
    // 设计：判断权在 dream（先 memory_read 读全文，按语义挑句子），执行权在插件（以 runtime 身份调 splitTopic，
    //   因 PERMISSIONS.dream 无 split）。参数用**文本**（精确唯一匹配现读句），零读侧改动、天然抗 id 失效。
    // 隔离：tools/pre-execute 只放 SUBAGENT_GUARDS.kind==='dream'（0.2.x 丢弃 toolFilter，不能只靠白名单）。
@@ -21416,17 +21806,20 @@ compatOn(ctx, "session/event", (session, event) => {
        compatTool(toolSvc, {
          name: "memory_split_topic",
          description: "【仅 dream 整合子代理】按语义把某主题里的**指定句子**拆到新主题（结构变更，不可自动回滚）。"
-           + "用法：memory_read 读全文 → 判断哪些句子构成一个独立子主题 → 传 sentence_texts（原文逐字，每句一条）。"
-           + "禁止按字符数机械切分；主题只超一点（<本档上限 10%）时应优先删/精简，不要新建主题。",
+           + "【推荐用法】memory_read 读全文 → 行首 [#id] 就是 sentence id → 传 sentence_ids（**不要抄写原文**）。"
+           + "sentence_ids 与 sentence_texts 二选一（推荐前者：T-0653 这类大主题逐字抄写要 20000+ token，改 id 只需 120 token）。"
+           + "禁止按字符数机械切分；主题只超一点（<本档上限 10%）时应优先删/精简，不要新建主题。"
+           + "【达标判据】返回里带 converged / remainingOverBy —— 未达标就继续拆（同主题本轮最多 4 次）。",
          parameters: {
            type: "object",
            properties: {
              topic: { type: "string", description: "源主题 ID 或名字" },
              name: { type: "string", description: "新主题名（建议「源名 · 子主题语义」，如「… · 完整性校验」）" },
-             sentence_texts: { type: "array", items: { type: "string" }, description: "要移到新主题的句子**原文**（逐字复制 memory_read 输出里的整行内容，不含行首 \"- \"）" },
+             sentence_ids: { type: "array", items: { type: "string" }, description: "【推荐】要移到新主题的句子 ID 列表（取自 memory_read 行首的 [#id]，可传 15~60 个，无需抄写原文）" },
+             sentence_texts: { type: "array", items: { type: "string" }, description: "【兼容旧版】句子原文列表（逐字复制 memory_read 输出里的整行内容，不含行首 \"- \"）；与 sentence_ids 二选一" },
              reason: { type: "string", description: "一句话说明为什么这些句子该独立（审计留痕）" }
            },
-           required: ["topic", "name", "sentence_texts"]
+           required: ["topic", "name"]
          },
          output: { schema: { type: "string" }, render(_a, v) { return [{ type: "text", text: String(v) }] } },
          async execute(args, exec) {
@@ -21445,11 +21838,20 @@ compatOn(ctx, "session/event", (session, event) => {
              // [溯源纪律 2026-11-04] memory_read 现在在行尾附 `⟪src⟫` 来源标记；dream 逐字复制整行时会连它一起带过来。
              //   这里先剥掉该后缀再匹配（也兼容用户/模型手工去掉后缀的写法），保证「逐字复制即可用」不被格式增强破坏。
              const stripSrcTag = (x) => String(x == null ? "" : x).replace(/\s*⟪[^⟫]*⟫\s*$/, "").trim();
-             const texts = Array.isArray(a.sentence_texts) ? a.sentence_texts.map(stripSrcTag).filter((x) => x.trim()) : [];
-             if (!topicRef || !newName || !texts.length) return JSON.stringify({ ok: false, code: "BAD_ARG", message: "topic / name / sentence_texts 都必填" });
-             // ② 单轮上限
-             if (DREAM_SPLIT_ROUND >= 2) return JSON.stringify({ ok: false, code: "ROUND_LIMIT", message: "本轮 dream 已达拆分上限 2 次（防单轮反复切），下一轮再继续" });
-             // ③ 读源主题 + 前置状态
+             // [4.5.39] 双寻址：sentence_ids（推荐）与 sentence_texts（兼容旧版）二选一
+             const hasIds = Array.isArray(a.sentence_ids) && a.sentence_ids.length > 0;
+             const hasTexts = Array.isArray(a.sentence_texts) && a.sentence_texts.some((x) => stripSrcTag(x));
+             const texts = hasTexts ? a.sentence_texts.map(stripSrcTag).filter((x) => x.trim()) : [];
+             if (!topicRef || !newName || (!hasIds && !hasTexts)) {
+               return JSON.stringify({ ok: false, code: "BAD_ARG", message: "topic / name 必填，且 sentence_ids 与 sentence_texts 至少传一个" });
+             }
+             if (hasIds && hasTexts) {
+               return JSON.stringify({ ok: false, code: "BAD_ARG", message: "sentence_ids 与 sentence_texts 二选一，不要同时传入（推荐 sentence_ids：无需抄写原文）" });
+             }
+             if (hasIds && PLUGIN_CFG.splitBySentenceIds === false) {
+               return JSON.stringify({ ok: false, code: "FEATURE_DISABLED", message: "splitBySentenceIds 开关已关闭，请改用 sentence_texts（逐字原文）" });
+             }
+             // ② 读源主题 + 前置状态（先读，动态额度判定需要 total/limit）
              let rt = null;
              try { rt = store.readTopic(topicRef); } catch (eR) { return JSON.stringify({ ok: false, code: "NOT_FOUND", message: "主题不存在：" + topicRef }); }
              const sents = (rt && rt.sentences) || [];
@@ -21482,15 +21884,35 @@ compatOn(ctx, "session/event", (session, event) => {
              const tier9 = isIndex9 ? "index" : (lv === "detail" ? "detail" : "main");
              const limit9 = tier9 === "index" ? INDEX_TOPIC_CHAR_LIMIT : (tier9 === "detail" ? DETAIL_TOPIC_CHAR_LIMIT : PROJECT_CHAR_HARD);
              if (total <= limit9) return JSON.stringify({ ok: false, code: "NOT_OVERSIZED", message: "该主题未超本档上限（" + total + "/" + limit9 + "，tier=" + tier9 + "），无需拆分" });
-             // ⑤ 文本 → id（精确且唯一）
-             const byText = new Map();
-             for (const s of sents) { const k = String(s.text || ""); if (!byText.has(k)) byText.set(k, []); byText.get(k).push(s); }
-             const ids = [];
-             for (const t of texts) {
-               const hit = byText.get(t);
-               if (!hit || !hit.length) return JSON.stringify({ ok: false, code: "TEXT_NOT_FOUND", message: "句子不在该主题正文里（请逐字复制 memory_read 的整行）：" + t.slice(0, 60) });
-               if (hit.length > 1) return JSON.stringify({ ok: false, code: "TEXT_NOT_UNIQUE", message: "该句在主题里出现 " + hit.length + " 次，无法唯一定位：" + t.slice(0, 60) });
-               ids.push(hit[0].id);
+             // ④b [4.5.39] 动态额度：基础 2 次；同一主题未达标允许冲刺到 4 次。
+             //   动因：T-0267 拆前约 136446 字，前两次各只移 7/8 句（因为要逐字抄写），源主题仍超 20K。
+             //   额度按"是否同一主题且仍未达标"放宽，而不是按轮次硬限。
+             const _BASE_CAP = 2, _BURST_CAP = 4;
+             const _isSameBurst = (PLUGIN_CFG.overlimitGovV2 !== false) && String(DREAM_SPLIT_LAST_TOPIC) === String(rt.id) && total > limit9;
+             const _roundCap = _isSameBurst ? _BURST_CAP : _BASE_CAP;
+             if (DREAM_SPLIT_ROUND >= _roundCap) {
+               return JSON.stringify({ ok: false, code: "ROUND_LIMIT", message: "本轮 dream 已达拆分上限 " + _roundCap + " 次" + (_isSameBurst ? "（同主题冲刺已用满）" : "") + "，下轮继续" });
+             }
+             // ⑤ 寻址：sentence_ids（推荐，零抄写）或 sentence_texts（兼容旧版）
+             let ids = [];
+             let skippedDriftedIds = [];
+             if (hasIds) {
+               const dr = resolveIdsWithDriftGuard(store, rt.id, a.sentence_ids, sents);
+               if (!dr.ok) return JSON.stringify(dr);
+               ids = dr.validIds;
+               skippedDriftedIds = dr.skippedDriftedIds || [];
+             } else {
+               // 旧路径：文本 → id（精确且唯一）；顺手剥掉可能被误复制的 [#id] 前缀
+               const stripAll = (x) => String(x == null ? "" : x).replace(/^\[#[^\]]+\]\s*/, "").replace(/\s*⟪[^⟫]*⟫\s*$/, "").trim();
+               const byText = new Map();
+               for (const s of sents) { const k = String(s.text || ""); if (!byText.has(k)) byText.set(k, []); byText.get(k).push(s); }
+               for (const t0 of texts) {
+                 const t = stripAll(t0);
+                 const hit = byText.get(t);
+                 if (!hit || !hit.length) return JSON.stringify({ ok: false, code: "TEXT_NOT_FOUND", message: "句子不在该主题正文里（请逐字复制 memory_read 的整行）：" + t.slice(0, 60) });
+                 if (hit.length > 1) return JSON.stringify({ ok: false, code: "TEXT_NOT_UNIQUE", message: "该句在主题里出现 " + hit.length + " 次，无法唯一定位：" + t.slice(0, 60) });
+                 ids.push(hit[0].id);
+               }
              }
              const idSet = new Set(ids.map(String));
              const movedChars = sents.filter((s) => idSet.has(String(s.id))).reduce((n, s) => n + String(s.text || "").length, 0);
@@ -21498,21 +21920,135 @@ compatOn(ctx, "session/event", (session, event) => {
              if (sents.length - ids.length < 1) return JSON.stringify({ ok: false, code: "WOULD_EMPTY", message: "至少要在源主题保留 1 句正文" });
              const minMove = Math.max(200, Math.floor(limit9 * 0.10));
              if (movedChars < minMove) return JSON.stringify({ ok: false, code: "TOO_SMALL", message: "移动量 " + movedChars + " 字符 < 本档上限的 10%（" + minMove + "）；只超一点请优先删/精简，不要新建主题" });
+             // ⑥b [4.5.39] 单次移动上限 70%（防把源主题主干切空）
+             const maxMove = Math.floor(total * 0.70);
+             if (PLUGIN_CFG.overlimitGovV2 !== false && movedChars > maxMove && (total - movedChars) < Math.min(2000, Math.floor(limit9 * 0.25))) {
+               return JSON.stringify({ ok: false, code: "TOO_LARGE", message: "单次移走 " + movedChars + " 字超过总长 70%（" + maxMove + "），请保留主干分批拆分" });
+             }
              // ⑦ 执行（actor=runtime：dream 本身无 split 权限，由插件代执行）
              const r = store.splitTopic(rt.id, { name: newName, sentenceIds: ids.map(String), actor: "runtime" });
              if (r && r.ok) {
                DREAM_SPLIT_ROUND += 1;
+               try { DREAM_SPLIT_LAST_TOPIC = rt.id; DREAM_ROUND_WRITTEN.add(String(rt.id)); } catch (eSR) { /* 忽略 */ }
                LAST_DREAM_WROTE_AT = Date.now();   // CRA 27 §4.1：只拆分的一轮也算「有落盘」，否则 settleDream 判失败 → 2h 重试死循环
                try { topicDbGraphInvalidate(); } catch (eG) { /* 缓存失效失败不影响结果 */ }
                try { topicDbHealthTick(true, null, store); } catch (eH) { /* 健康计数失败不影响结果 */ }
-               try { monitorEvent("dream", "split " + rt.id + "→" + r.newTopicId + " moved=" + r.moved + " chars=-" + movedChars + " before=" + total + " after=" + (total - movedChars + 55) + " name=" + String(r.newName || "").slice(0, 30)); } catch (eM) { /* 监控失败不影响结果 */ }
-               return JSON.stringify({ ok: true, source: rt.id, newTopicId: r.newTopicId, newName: r.newName, moved: r.moved, movedChars: movedChars, pointerSentenceId: r.pointerSentenceId, note: "源主题剩 " + (sents.length - r.moved) + " 句（含 1 条拆分指针句）；仍超限可再调一次（本轮上限 2 次）" });
+               // ⑧ [4.5.39] 明确收敛判据（D4：原来只说"还能再拆一次"，不说还差多少）
+               const afterChars = Math.max(0, total - movedChars + 55);   // +55 为拆分指针句估算
+               const remainingOverBy = Math.max(0, afterChars - limit9);
+               const converged = remainingOverBy === 0;
+               try { monitorEvent("dream", "split " + rt.id + "→" + r.newTopicId + " moved=" + r.moved + " chars=-" + movedChars + " before=" + total + " after=" + afterChars + " over=" + remainingOverBy + " conv=" + (converged ? 1 : 0) + " name=" + String(r.newName || "").slice(0, 30)); } catch (eM) { /* 监控失败不影响结果 */ }
+               return JSON.stringify({
+                 ok: true, source: rt.id, newTopicId: r.newTopicId, newName: r.newName,
+                 moved: r.moved, movedChars: movedChars, afterChars: afterChars, limit: limit9,
+                 remainingOverBy: remainingOverBy, converged: converged,
+                 skippedDriftedIds: skippedDriftedIds, pointerSentenceId: r.pointerSentenceId,
+                 note: converged
+                   ? "源主题已达标（" + afterChars + "/" + limit9 + "），本主题超限治理完成。"
+                   : "源主题仍超限 " + remainingOverBy + " 字（" + afterChars + "/" + limit9 + "），需继续移走至少 " + remainingOverBy + " 字（本轮剩余额度 " + Math.max(0, _roundCap - DREAM_SPLIT_ROUND) + " 次）。",
+               });
              }
              return JSON.stringify({ ok: false, code: "SPLIT_FAILED", message: "splitTopic 未返回成功" });
            } catch (e) { return JSON.stringify(topicDbMemErr(e)); }
          }
        });
      } catch (eSplitReg) { cwarn("[dsh-memory] memory_split_topic 注册失败:", eSplitReg && eSplitReg.message ? eSplitReg.message : String(eSplitReg)); }
+     // ═══ [4.5.39] memory_move_sentences：dream 专用，把句子下沉/迁移到**已存在**的目标主题 ═══
+     // 动因（splitTopic 表达不了的两件事）：
+     //   ① `splitTopic` 无条件 `_insertTopic` 新建主题 ⇒ 无法「下沉到已有语义对口子主题」；
+     //   ② 它写死 `state:'active'` ⇒ 历史流水下沉后会立刻激活，反而污染注入面。
+     // 真机场景：T-0390（level=project，22167 字 OA 周报流水）旗下已有 7 个 dormant detail 子主题，
+     //   其中 T-0010「周报与OA工作流」语义完全对口（4189 字，4189+22167=26356 ≤ 40000）⇒ 应下沉而非新建。
+     // 与 split 的差异：不碰 parentId（目标已有归属）、不改 dst.state（严守「不唤醒 dormant」）、目标容量前置校验。
+     // 尽调依据：52 个 project 节点里只有 1 个超 9000 ⇒ 不做全局容器规则，只提供工具 + 任务书单点提示。
+     if (toolSvc !== undefined && typeof toolSvc.register === "function") {
+       try {
+         compatTool(toolSvc, {
+           name: "memory_move_sentences",
+           description: "【仅 dream 整合子代理】把源主题的指定句子**原子迁移**到**已存在**的目标主题（不新建主题）。"
+             + "典型用途：project 容器节点把自己的明细流水下沉到旗下语义对口的 detail 子主题。"
+             + "用法：memory_read 读源与目标 → 传 sentence_ids（行首 [#id]，无需抄写原文）。"
+             + "安全约束：源主题至少留 1 句；目标超本档上限直接拒（TARGET_WOULD_OVERFLOW）；幂等（同参数重复调用返回 alreadyMoved）。",
+           parameters: {
+             type: "object",
+             properties: {
+               source: { type: "string", description: "源主题 ID（如 T-0390）" },
+               target: { type: "string", description: "已存在的目标主题 ID（如 T-0010），不能是笔记/检查点/日记忆/域节点" },
+               sentence_ids: { type: "array", items: { type: "string" }, description: "要迁移的句子 ID 列表（取自 memory_read 行首的 [#id]）" },
+               reason: { type: "string", description: "一句话说明为什么下沉（审计留痕）" }
+             },
+             required: ["source", "target", "sentence_ids"]
+           },
+           output: { schema: { type: "string" }, render(_a, v) { return [{ type: "text", text: String(v) }] } },
+           async execute(args, exec) {
+             try {
+               // ① 身份闸（pre-execute 已拦一次，这里兜底）
+               const sidM = String((exec && exec.agent && exec.agent.session && exec.agent.session.id) || "");
+               const gM = sidM ? SUBAGENT_GUARDS.get(sidM) : null;
+               if (!gM || String(gM.kind) !== "dream") {
+                 return JSON.stringify({ ok: false, code: "DREAM_ONLY", message: "memory_move_sentences 仅 dream 整合子代理可用" });
+               }
+               const store = TOPICDB.store;
+               if (!store || typeof store.moveSentences !== "function") {
+                 return JSON.stringify({ ok: false, code: "UNAVAILABLE", message: "moveSentences 不可用（memory-store 版本过旧或库未就绪）" });
+               }
+               const a = (args && typeof args === "object") ? args : {};
+               const srcRef = String(a.source || "").trim();
+               const dstRef = String(a.target || "").trim();
+               if (!srcRef || !dstRef) return JSON.stringify({ ok: false, code: "BAD_ARG", message: "source / target 都必填" });
+               if (String(srcRef) === String(dstRef)) return JSON.stringify({ ok: false, code: "BAD_ARG", message: "source 与 target 不能相同" });
+               // ② 读源/目标 + 只读族守卫（与 memory_split_topic 同口径）
+               let rs = null, rd = null;
+               try { rs = store.readTopic(srcRef); } catch (eS) { return JSON.stringify({ ok: false, code: "NOT_FOUND", message: "源主题不存在：" + srcRef }); }
+               try { rd = store.readTopic(dstRef); } catch (eD) { return JSON.stringify({ ok: false, code: "NOT_FOUND", message: "目标主题不存在：" + dstRef }); }
+               if (!rs || !rd) return JSON.stringify({ ok: false, code: "NOT_FOUND", message: "源或目标主题不存在" });
+               if (isNoteTopicName(rs.name)) return JSON.stringify({ ok: false, code: "NOTE_TOPIC_DREAM_FORBIDDEN", message: "「" + String(rs.name) + "」是会话笔记主题，不能作为迁移源（正文 append-only）" });
+               if (isNoteTopicName(rd.name)) return JSON.stringify({ ok: false, code: "NOTE_TOPIC_DREAM_FORBIDDEN", message: "「" + String(rd.name) + "」是会话笔记主题，不能作为迁移目标" });
+               try {
+                 const gS = p25SessionTopicWriteGuard(store, String(rs.id));
+                 if (gS && gS.blocked) return JSON.stringify({ ok: false, code: "P25_SESSION_TOPIC", message: "「" + String(rs.name) + "」是 P2.5 会话检查点主题（恒 1 句），不能作为迁移源" });
+                 const gD = p25SessionTopicWriteGuard(store, String(rd.id));
+                 if (gD && gD.blocked) return JSON.stringify({ ok: false, code: "P25_SESSION_TOPIC", message: "「" + String(rd.name) + "」是 P2.5 会话检查点主题（恒 1 句），不能作为迁移目标" });
+               } catch (eGd) { /* 守卫失败按放行（护栏绝不阻断正常写入） */ }
+               try {
+                 const dS = isDailyMemoryTopic(store, String(rs.id));
+                 if (dS && dS.readonly) return JSON.stringify({ ok: false, code: "DAILY_MEMORY_READONLY", message: "「" + String(rs.name) + "」属于日记忆只读族，不能作为迁移源" });
+                 const dD = isDailyMemoryTopic(store, String(rd.id));
+                 if (dD && dD.readonly) return JSON.stringify({ ok: false, code: "DAILY_MEMORY_READONLY", message: "「" + String(rd.name) + "」属于日记忆只读族，不能作为迁移目标" });
+               } catch (eDd) { /* 同上 */ }
+               // ③ 漂移守卫（与 split 共用）
+               const sentsS = (rs && rs.sentences) || [];
+               if (!sentsS.length) return JSON.stringify({ ok: false, code: "EMPTY_TOPIC", message: "源主题没有正文句子" });
+               const dr = resolveIdsWithDriftGuard(store, rs.id, a.sentence_ids, sentsS);
+               if (!dr.ok) return JSON.stringify(dr);
+               // ④ 执行（actor=runtime：dream 本身无 split 权限，由插件代执行）
+               const r = store.moveSentences(rs.id, rd.id, {
+                 sentenceIds: dr.validIds.map(String), actor: "runtime",
+                 leavePointer: true, reason: String(a.reason || "").slice(0, 120),
+               });
+               if (r && r.ok) {
+                 try { LAST_DREAM_WROTE_AT = Date.now(); } catch (eW) { /* 忽略 */ }
+                 try { DREAM_ROUND_WRITTEN.add(String(rs.id)); DREAM_ROUND_WRITTEN.add(String(rd.id)); } catch (eRW) { /* 忽略 */ }
+                 try { topicDbGraphInvalidate(); } catch (eGi) { /* 缓存失效失败不影响结果 */ }
+                 try { topicDbHealthTick(true, null, store); } catch (eH) { /* 健康计数失败不影响结果 */ }
+                 const srcAfter = Math.max(0, sentsS.reduce((n, s) => n + String(s.text || "").length, 0) - (r.movedChars || 0) + 55);
+                 try { monitorEvent("dream", "move_sentences " + rs.id + "→" + rd.id + " moved=" + r.moved + " chars=" + (r.movedChars || 0) + " srcAfter=" + srcAfter + (r.alreadyMoved ? " dup=1" : "")); } catch (eM) { /* 忽略 */ }
+                 return JSON.stringify({
+                   ok: true, source: rs.id, target: rd.id, moved: r.moved, movedChars: r.movedChars || 0,
+                   alreadyMoved: !!r.alreadyMoved, srcAfterEstimate: srcAfter,
+                   skippedDriftedIds: dr.skippedDriftedIds || [], pointerSentenceId: r.pointerSentenceId,
+                   note: r.alreadyMoved
+                     ? "该组句子此前已下沉过（幂等命中），本次未重复迁移。"
+                     : "已下沉 " + r.moved + " 句（" + (r.movedChars || 0) + " 字）至 " + rd.id + "「" + String(rd.name) + "」；目标保持原状态不变（不唤醒 dormant）。",
+                 });
+               }
+               return JSON.stringify({ ok: false, code: "MOVE_FAILED", message: "moveSentences 未返回成功" });
+             } catch (e) { return JSON.stringify(topicDbMemErr(e)); }
+           },
+         });
+         clog("[dsh-memory] memory_move_sentences 已注册（dream 专用：句子下沉到已有主题）");
+       } catch (eMoveReg) { cwarn("[dsh-memory] memory_move_sentences 注册失败:", eMoveReg && eMoveReg.message ? eMoveReg.message : String(eMoveReg)); }
+     }
      // ═══ [dream 待审裁决][2026-11-04] memory_review_topic：dream 专用，裁决 needs_review 队列 ═══
      // 动因（starry）：「这个问题应该放在 dream 管线里面。实际用户不会在意这些，也不知道怎么处理。」
      // 实证：needs_review 14 条全部来自导入期 seed 的**名字级**近重复判定（gradeCreate 只比 norm/triggers，不比内容）；
@@ -21819,6 +22355,20 @@ if (toolSvc !== undefined && typeof toolSvc.register === "function") {
             if (!Array.isArray(patches)) return JSON.stringify({ ok: false, mode: "bad-schema", wrote: 0, errors: ["参数必须是 { patches: [...] } 数组"] });
             const r = applyPatches(patches, { allowDangling: !!(args && typeof args === "object" && !Array.isArray(args) && args.allowDangling === true), agent: (exec && exec.agent) || null });   // v2.6.4：指针闭合校验的显式逃生口 + [task-55] 调用方身份（闸1 判据）
             if (r.ok && r.wrote > 0) LAST_DREAM_WROTE_AT = Date.now();
+            // [4.5.39] 记录本轮写入轨迹（供 settleDream 推进滞留轮次 + ratio>2 熔断判据）
+            try {
+              if (r && r.ok && r.wrote > 0) {
+                const _acts = Array.isArray(r.details) ? r.details : (Array.isArray(r.applied) ? r.applied : []);
+                for (const _a of _acts) {
+                  const _tid = String((_a && (_a.topicId || _a.topic || _a.target)) || "");
+                  if (!_tid) continue;
+                  DREAM_ROUND_WRITTEN.add(_tid);
+                  if (String((_a && (_a.action || _a.op)) || "") === "replace") {
+                    DREAM_ROUND_REPLACE.set(_tid, (DREAM_ROUND_REPLACE.get(_tid) || 0) + 1);
+                  }
+                }
+              }
+            } catch (eTR1) { /* 轨迹采集失败不影响写入 */ }
             // [topicdb] v3.5.1（task-10 B2）→ [task-43 P3] 语义已升级：flag 开时 patch **直接写主题库**；
             //   只有 unmapped（文件映射不到主题）/ CAS 冲突 / 库不可用 才回落 md。返回里按 channel 给不同提示：
             //   · channel="db" ⇒ 已入库，无需同步；
@@ -23410,7 +23960,7 @@ lessonFeedText + "\n" +
           //          deny 只移除 write/edit，run_code 保留传输默认在工具集（宿主源码 dsh-tools/lib/index.js restrict() 实证）。
           // v2.3.2(dream-patch): 检查点模式后子代理零写需求 → 纯只读 allow 白名单（物理无 write/edit/pwsh），
           //          避免再出现 run_code/pwsh 绕行不确定性；run_code 为保留传输不可点名，此处亦无需它。
-          toolFilter: { allow: ["read", "grep", "glob", "memory_search", "memory_size_preview", "dsh_spiral_thresh", "dsh_maint_thresh", "memory_dream_patch", "memory_split_topic", "memory_review_topic"] },
+          toolFilter: { allow: ["read", "grep", "glob", "memory_search", "memory_size_preview", "dsh_spiral_thresh", "dsh_maint_thresh", "memory_dream_patch", "memory_split_topic", "memory_move_sentences", "memory_review_topic"] },
         });
         if (!run || !run.id) {   // [4.5.18 A-G8] 空 run.id ⇒ fail-closed（登记 no-op 会让插件子代理被当普通子代理）
           cwarn("[dsh-memory] 自动整合启动失败：空 run.id，按失败处理");
@@ -23490,6 +24040,24 @@ lessonFeedText + "\n" +
                 if (_nc.failed.length) cwarn("[dsh-memory] [4.5.2] 笔记收敛未通过（旧句保留、下轮重试）：" + _nc.failed.join(" | ").slice(0, 300));
               }
             } catch (eNC) { cwarn("[dsh-memory] [4.5.2] 笔记收敛异常（不影响 dream 结算）：", (eNC && eNC.message) || String(eNC)); }
+
+            // [4.5.39 超限治理 V2] 推进滞留轮次（**唯一写 meta 的入口**）
+            //   放在这里而不是 listOverLimitTopicsFromDb 读路径：读路径被健康体检 + 任务书构建
+            //   各调一次，在里面写会把轮数翻倍。
+            try {
+              if (TOPICDB.enabled && TOPICDB.store && DREAM_LAST_RENDERED_OVERLIMIT.length) {
+                const _bt = bumpOverLimitTracks(TOPICDB.store, DREAM_LAST_RENDERED_OVERLIMIT, DREAM_ROUND_WRITTEN, DREAM_ROUND_REPLACE);
+                if (_bt.bumped) {
+                  try {
+                    monitorEvent("dream", "overlimit-track bumped=" + _bt.bumped
+                      + " written=" + DREAM_ROUND_WRITTEN.size
+                      + " rendered=" + DREAM_LAST_RENDERED_OVERLIMIT.map((x) => x.topicId).join("/"));
+                  } catch (eM) { /* 监控失败不影响结算 */ }
+                }
+              }
+            } catch (eTR) { cwarn("[dsh-memory] [4.5.39] 超限轮次记账异常（不影响结算）：", (eTR && eTR.message) || String(eTR)); }
+            // 轮内状态清零（无论上面成功与否）
+            try { DREAM_LAST_RENDERED_OVERLIMIT = []; DREAM_ROUND_WRITTEN.clear(); DREAM_ROUND_REPLACE.clear(); DREAM_SPLIT_LAST_TOPIC = ""; } catch (eClr) { /* 忽略 */ }
 
             // [P3-3 记账][2026-11-02] dream 一轮的真实消耗入账（u/startedAt/doneOk 全现成）。
             //   ⚠ 与 hostUsage 是同一批 token 的**归因副本**（子代理 usage 已被 hostUsage 记过），

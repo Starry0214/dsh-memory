@@ -47,11 +47,17 @@ async function waitFor(fn, ms, step) {
 ok(/name: "memory_split_topic"/.test(src), "A1 工具已注册");
 ok(/sentence_texts: \{ type: "array", items: \{ type: "string" \}/.test(src), "A2 参数是 sentence_texts（文本选句）");
 ok(/【仅 dream 整合子代理】/.test(src), "A3 描述标明仅 dream 可用");
-ok(/toolName !== "memory_split_topic" && toolName !== "memory_review_topic"/.test(src), "B1 pre-execute 闸已注册（split + review 同闸）");
+// [4.5.39] 原断言用精确串 `toolName !== "memory_split_topic" && toolName !== "memory_review_topic"`，
+//   加入 memory_move_sentences 后必然失配。改为「断言该工具在闸条件里」+「断言不提前 next()」，容忍后续新增工具。
+ok(/toolName !== "memory_split_topic"/.test(src) && /toolName !== "memory_review_topic"/.test(src) && /return next\(\)/.test(src), "B1 pre-execute 闸已注册（split + review 同闸）");
 ok(/const g = sid \? SUBAGENT_GUARDS\.get\(sid\) : null;[\s\S]{0,120}String\(g\.kind\) === "dream"/.test(src), "B2 闸只放 kind==='dream'（不用 hintKindOf==='plugin'）");
 ok(/split-denied/.test(src), "B3 拒绝时有可观测日志");
 ok(/code: "DREAM_ONLY"/.test(src), "C 工具内二次身份闸");
-ok(/DREAM_SPLIT_ROUND >= 2/.test(src) && /DREAM_SPLIT_ROUND = 0;/.test(src), "D 单轮上限 2 且每轮清零");
+// [4.5.39] 原 D 断言写死 `DREAM_SPLIT_ROUND >= 2`（固定 2 次上限）。
+//   本版改为**动态额度**：基础 2 次，同一主题未达标允许冲刺到 4 次（依据 T-0267 拆两次仍超 20K）。
+//   故断言改为检查动态额度结构，并保留「每轮清零」这条不变式。
+ok(/const _BASE_CAP = 2, _BURST_CAP = 4;/.test(src) && /DREAM_SPLIT_ROUND >= _roundCap/.test(src), "D 单轮上限动态（基础2/冲刺4）");
+ok(/DREAM_SPLIT_ROUND = 0;/.test(src), "D2 每轮开始清零");
 ok(/const limit9 = tier9 === "index" \? INDEX_TOPIC_CHAR_LIMIT : \(tier9 === "detail" \? DETAIL_TOPIC_CHAR_LIMIT : PROJECT_CHAR_HARD\);/.test(src), "E 按本档上限判超限");
 ok(/movedChars < minMove/.test(src) && /Math\.floor\(limit9 \* 0\.10\)/.test(src), "F 移动量 ≥ 本档上限 10%");
 ok(/code: "WOULD_EMPTY"/.test(src), "G 至少留 1 句");
@@ -59,7 +65,15 @@ ok(/code: "TEXT_NOT_FOUND"/.test(src) && /code: "TEXT_NOT_UNIQUE"/.test(src), "H
 ok(/LAST_DREAM_WROTE_AT = Date\.now\(\);/.test(src) && /DREAM_SPLIT_ROUND \+= 1;/.test(src), "I 拆分成功置 LAST_DREAM_WROTE_AT");
 ok(/topicDbGraphInvalidate\(\);[\s\S]{0,200}topicDbHealthTick\(true/.test(src), "J 成功后失效图缓存");
 ok(/调 memory_split_topic\(\{ topic, name, sentence_texts, reason \}\)/.test(src) && !/建议插件 splitTopic（/.test(src), "K 任务书已改用 memory_split_topic");
-ok(/"memory_dream_patch", "memory_split_topic", "memory_review_topic"\]/.test(src), "L dream toolFilter 含新工具（split + review）");
+// [4.5.39] 原断言要求 allow 数组**逐字相邻**地含 split→review，插入 move 后失配。
+//   改为「两者都在 allow 列表内」的语义断言，不再绑定顺序与相邻性。
+(() => {
+  // 注意：文件里有两处 toolFilter（L~16590 writer preset 的 ["memory_search"]、L~23963 dream 的完整列表）
+  //   ⇒ 必须精确取 dream 那个（特征是含 memory_dream_patch），否则匹配到 writer 会误红。
+  const all = [...src.matchAll(/toolFilter:\s*\{\s*allow:\s*\[([^\]]*)\]/g)].map((m) => m[1]);
+  const dreamList = all.find((x) => x.includes('"memory_dream_patch"')) || "";
+  ok(dreamList.includes('"memory_split_topic"') && dreamList.includes('"memory_review_topic"'), "L dream toolFilter 含新工具（split + review）", dreamList.slice(0, 160));
+})();
 // [2026-11-04 starry 裁决] 原 M 项断言「needs_review 主题拒绝（人工裁决队列）」——该硬拒已移除：
 //   needs_review 是内容质量判定（seed 名字级近重复），超限是容量问题，两者正交；真机 T-0436/T-0481 两样都占
 //   ⇒ 拆分被永久阻断、只能烂在队列里。现在放开拆分（不改语义、不丢内容），state 由 memory_review_topic 裁决。

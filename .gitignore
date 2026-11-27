@@ -55,3 +55,6 @@ docs/变体矩阵-*.md
 
 # 套件运行证据（生成物；汇总见 docs/门套件结果.md）
 _verify/suite-*.txt
+
+# agy 网页端任务包（生成物，含临时附件；不属于源码）
+.agy-web-tasks/

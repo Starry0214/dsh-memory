@@ -40,11 +40,16 @@ const CFG_ON = { memoryTopicDbEnabled: true };
 //    注意：它只防未来回归，不证明「flag 关 = 旧字节」（P0-2 会改任务书：笔记超限行消失）。
 //    sha16 = 对 promptText 做**时间戳归一化**后取 sha256 前 16 位（note 块含「更新 YYYY-MM-DD HH:MM」，
 //    不归一化会每次跑都不同；归一化只抹掉时间，不抹任何结构/文本）。改 fixture 时需重新基线。
-const GOLDEN_SHA16 = "6171d4fbb8d7d158";   // [I'-7] D8 只读族退出候选池后重定（候选行少 D8 域/线/日期主题）
+const GOLDEN_SHA16 = "3707ab75635fac83";   // [I'-7] D8 只读族退出候选池后重定（候选行少 D8 域/线/日期主题）
 // 4.5.32（2026-11-24）重定基线：库模式任务书按用户问题清单 P4/P6 改了**两处文本**——
 //   ① Write Path 增「写入位置必须先做语义匹配」段（append 前先 memory_search 确认承载主题 + dream 无建主题权限的说明）；
 //   ② Output 段改为标签化口径（新建/追加/写入句子/漏网候选沉淀/回滚重喂分开计）。
 //   这两处是**有意的**文本变更，flag 关时也生效（不是预筛块），故 golden 必须跟着重定；行为断言（G4e/G4f/G4h）不变。
+// 4.5.39（2026-11-27）重定基线：超限治理 V2 改了「主题卫生」整段——
+//   ① 删除旧 Priority 0 的 `>40000` 硬编码（它漏掉所有 main 档超限，如 T-0390）；
+//   ② 「每轮最多 3 操作」改为「保底 1 席超限治理 + 最多 2 席常规卫生」；
+//   ③ 新增 memory_move_sentences 下沉指引与 [#id] 寻址指引；④ 删除旧 Priority 4「超限且内容单一」末位条目。
+//   同为**有意的**文本变更（flag 关时也生效），故 golden 再次重定；G4e/G4f/G4h 行为断言不变。
 
 function sha16(s) { return createHash("sha256").update(String(s)).digest("hex").slice(0, 16); }
 function normPrompt(s) {

@@ -10,6 +10,86 @@
 > 架构与设计决策另见 [设计文档.md](设计文档.md)。
 > （注：v2.4.1~v2.5.4 的逐版变更史记录于记忆库 knowledge/MEMORY-dsh-memory-v2.5.x-合并维护与dream修复.md 及 tools/记忆插件.md，本文件自 v2.5.5 起恢复同步。）
 
+## v4.5.39（2026-11-27）：**超限治理 V2 —— 修 queue 饥饿 / 逐字抄写接口 / 索引档顶格击穿**
+
+> 起因：4.5.38 落地后仍有 11 个主题超限，且「拆了也不收敛」——T-0267 拆两次（11-13、11-19）后源主题仍 60078 字。
+> 流程：实现者实测取证 → **LLM 架构师评审（三轮：方案 / 追问 / 施工方案 / 修正确认 / 封卷确认）** → 本版实施。
+> 关联：`docs/方案-4.5.39-超限治理V2.md`（待补）
+
+### 第一性根因（一句话）
+
+**入队排序与真实危害倒挂 + 卫生优先级垫底 + `sentence_texts` 逐字抄写把单次语义拆分锁死在个位数句子**，
+叠加「提炼收敛」这条替代路径事实上从不发生（全库 `replace/append = 462/36357 = 1.27%`）⇒ 存量减量通道全梗阻。
+
+### 五个缺陷与修法
+
+| # | 缺陷 | 实测证据 | 修法 |
+|---|---|---|---|
+| **D1** | 排队按 `chars` 降序 ⇒ 头部固化，`active+main` 被 `dormant+detail` 压死 | `T-0390`（active+main，22167/9000=**2.46x**，唯一真正污染注入面的超限主主题）按绝对字数**排第 8 垫底**，永远进不了 `MAX_ACT=2` | 危害分层 `tierBucket`（active+main 3 > active+detail 2 > active+index 1）+ `stuckRounds` 老化加权（0.35/轮，上限 1.40） |
+| **D2** | `dormant+detail` 进队列占名额 | 11 个超限里 **4 个**是不进注入面的 dormant 明细 | `excludeDormantDetail`（默认开，`overlimitGovV2` 控制） |
+| **D3** | `ratio>2` 分支劝「不要拆，优先收敛合并」，但该路径无执行保障 | `T-0390` 2.46x 正好落此分支 ⇒ 永久冻结；`replace/append=1.27%` | 连续 `convergeStuckLimit=2` 轮 `replace=0` ⇒ **熔断转拆**（任务书写「【熔断转拆】必须拆」） |
+| **D5** | **`memory_split_topic` 强制 `sentence_texts` 逐字抄写原文**（本版最重要） | `T-0653` 均句长 **701 字**，需移 31550 字 ⇒ 必须抄 **50 句/32076 字 ≈ 20048 token 输出**；改 id 只需 50 个 id ≈ **120 token**，**差 167 倍**。这就是 dream 每次只敢搬 7~8 句的真因 | `memory_read`（仅 dream 身份）输出行首 `[#id]`；`memory_split_topic` 新增 `sentence_ids` 寻址（与 `sentence_texts` 二选一） |
+| **D6** | 卫生 Priority 0 硬编码 `>40000` ⇒ 漏掉所有 `main` 档；内容单一的超限主题跌落 Priority 4 末位 | `index.js` 原文 `0. 【例外优先】超限（>40000 字符）` | 改为「**保底 1 席**超限治理（不限档位）+ 最多 2 席常规卫生」，删除 Priority 4 末位条目 |
+
+### 另外两个新增能力
+
+**① 索引档封卷（`indexAutoRollover`）**
+
+索引档上限 200000，但 `T-0474 = 199955`（**余 45 字**）、`T-0475 = 199978`（**余 22 字**），均句长 56~60 字
+⇒ **再 append 一句就击穿**。原实现是「超限后再治理」，对这两个无效。
+
+新增 `pickWritableLiteralTopic` + `rolloverIndexShard`：达 `INDEX_ROLLOVER_LIMIT = 190000`（95%，留 10K 安全带）时
+封旧卷为 `dormant` + 开新卷。**四个代码级硬约束**（写错任一都静默失效）：
+
+1. `seedTopic` 必须 `actor:"plugin"`（`governance.mjs` 权限矩阵 `runtime.seed=false`，传 runtime 直接 `PERM_DENIED`）；
+2. `setState` 必须 `actor:"runtime"`（`plugin.setState=false`）——**没有任何身份能同时做 seed 与 setState**，必须拆两次调用；
+3. 建完必须显式 `setState("active")`——`seedTopic` 对结构性长名会落 `needs_review`/`draft`，不转 active 则下轮 active 过滤找不到它 ⇒ **每轮建一个空卷，无限建卷**；
+4. `created:false` 是已有主题（`getTopicByNorm` **不区分 state**）⇒ 撞 `dormant`/`archived` 必须递增卷名重试，**绝不能复用**（否则往已封存卷里写，违反「不唤醒 dormant」）。
+
+原子顺序：`seed → 挂父/设级 → setState(active) → 写首句 →【最后】封旧卷`，前序失败不提前封死旧卷；
+激活失败必须中止（否则回到第 3 条死循环）。**绝不在旧卷 append 指针句**（T-0474 只剩 45 字），卷链只写 `meta['index.nextShard']`（零字符增量）。
+
+**② `memory_move_sentences`（dream 专用新工具）**
+
+`splitTopic` 表达不了「下沉到已有子主题」——它无条件 `_insertTopic` 新建 + 写死 `state:'active'`。
+真机场景：`T-0390`（`level=project`，22167 字 OA 周报流水）旗下已有 7 个 `dormant` detail 子主题，
+其中 `T-0010`「周报与OA工作流」语义对口（4189 字，4189+22167=26356 ≤ 40000）⇒ 应下沉而非新建。
+新方法 `MemoryStore.moveSentences`：不碰 `parentId`、不改 `dst.state`（严守不唤醒）、目标容量前置校验、`move.done:` 幂等键。
+
+> 降级决策：52 个 `project` 节点里只有 **1 个**（T-0390）超 9000 ⇒ **不做全局容器规则**，只加工具 + 任务书单点提示 + monitor 告警。
+
+### `sentence_ids` 的并发一致性
+
+`splitTopic`（`memory-store.mjs:2083`）对 `missing` 是**整批抛错**（fail-closed，在事务之前）⇒ 必须在调 store 之前守卫。
+`ord` 会被 `splitTopic` 按 0,1,2 重排（`:2109`）⇒ **绝不能把 ord/行号当寻址键**，只用不可变主键 `sentence.id`。
+
+分级容错（`resolveIdsWithDriftGuard`，不靠 `updatedAt` 一刀切——那会让活跃大主题活锁）：
+- `appendSentence` 不改旧句 id ⇒ 放行；`replaceSentence`（`:1622`）是 `updateSentence` **原地改、id 不变** ⇒ 放行；
+- 少量并发软删（**≤20%** 且能在 `deleted.index` 查到）⇒ 剔除后继续，回传 `skippedDriftedIds`；
+- 「查无此人」的 id（幻觉/抄错）或漂移 >20% ⇒ 中止 `SENTENCE_NOT_FOUND`，要求重新 read。
+
+### 开关（任一置 false 即瞬时回退 4.5.38）
+
+| 开关 | 默认 | 关掉后退回 |
+|---|---|---|
+| `overlimitGovV2` | `true` | 旧 `chars` 降序排队、保留 dormant detail、关老化/熔断/冲刺额度 |
+| `splitBySentenceIds` | `true` | `memory_read` 不输出 `[#id]`、split 只走 `sentence_texts` |
+| `indexAutoRollover` | `true` | 不封卷，写第一个非 archived 索引卷（旧行为） |
+
+### 门禁
+
+- 新增 3 个自测：`_move-sentences-selftest`（18/0）、`_overlimit-gov-v2-selftest`（34/0）、`_index-rollover-selftest`（17/0）、`_dream-split-ids-selftest`
+- 基线红门 **4 个不变**（`_accept-p0-budget` / `_alignment-discipline-selftest` / `_cli-distribution-selftest` / `_p4c3-db-fallback-selftest`），**新增 0**
+- `_alignment-discipline-selftest` 的 A1 拆为 A1a（`⟪src⟫`）+ A1b（`[#id]` 三元），避免改渲染必然连带误红（27/1 → 28/1，未恶化）
+- `_dream-split-tool-selftest` 的 D 断言随动态额度更新（26/26）
+- `_test-dream-prescreen` 的 golden 重定（110/0）——卫生 prompt 是有意文本变更，与 4.5.32 同类处理
+
+### 附：本轮尚未处理
+
+- `T-0474`/`T-0475` 封卷后**首轮写入**仍需观测（代码已就绪，等待下一次字面量沉淀触发）
+- 「熔断后 attempt 归零重来」的重试状态机缺陷（4.5.38 期间发现，与预算无关，单独立项）
+- `tier=2 mode=full` 检查点预算样本仍待累积到 n≥30
+
 ## v4.5.38（2026-11-26）：**检查点预算「第 2 档」——按 max 定值 + 修 E0 腰斩 + 修观测幸存者偏差**
 
 > 起因：第 1 档（4.5.37）后仍有 6/8 节的 p95 超过 cap，「当前状态」原写 p50=405 却卡在 cap400。

@@ -35,7 +35,13 @@ async function waitFor(fn, ms, step) {
 }
 
 // ── A 溯源引用（静态）──
-ok(/t\.sentences\.map\(\(s\) => "- " \+ s\.text \+ \(s\.src \? " ⟪"/.test(src), "A1 memory_read 行尾渲染 ⟪src⟫");
+// [4.5.39] 原 A1 是一条正则同时锁「句子渲染形状 + ⟪src⟫ 后缀」，加了 [#id] 三元前缀后必然失配。
+//   拆成两条关注点解耦的断言（改其中一个不会连带红另一个）：
+//   A1a 只锁 ⟪src⟫ 后缀仍在（容忍中间插入任意前缀表达式）；A1b 只锁 [#id] 前缀受 dream 身份开关控制。
+ok(/t\.sentences\.map\(\(s\) =>[\s\S]{0,200}?\+ s\.text[\s\S]{0,30}?\+ \(s\.src \? " ⟪"/.test(src),
+  "A1a memory_read 行尾渲染 ⟪src⟫");
+ok(/_showSentenceId \? \("\[#" \+ s\.id \+ "\] "\) : ""/.test(src),
+  "A1b memory_read 的 [#id] 前缀仅在 dream 身份命中时输出");
 ok(/const hitLineOf = \(x, lineCap\) =>/.test(src) && /x\.src \? " ⟪"/.test(src), "A2 memory_search 行尾渲染 ⟪src⟫（brief/detail 共用 hitLineOf，4.5.17）");
 ok(/hits\.push\(\{ text: r\.text, src: r\.src \|\| "" \}\)/.test(src), "A3 search 命中保留 src（原实现只 push 纯文本）");
 ok(/const stripSrcTag = \(x\) => String\(x == null \? "" : x\)\.replace\(\/\\s\*⟪\[\^⟫\]\*⟫\\s\*\$\/, ""\)\.trim\(\)/.test(src), "A4 split 的 sentence_texts 会剥掉 ⟪…⟫ 后缀");
