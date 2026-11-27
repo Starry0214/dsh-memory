@@ -828,7 +828,7 @@ const PS_BACKUP = BACKUP_ROOT.replace(/\//g, "\\");
 //   为什么是 3.0 而不是 2.9：本批改的是**语义与契约**（错误可见性、水位/候选口径、账本保护、单元写失败可归因），
 //   不是叠加特性；且事后证明最关键的修复（`archivePendingEntry`）**覆盖面比设计时以为的更宽**。
 //   历史：v2.8.4（T1）时版本号曾停在 2.5.6，导致"重启后无法据版本判断加载了哪份字节" ⇒ 三处版本落点必须同步。
-const PLUGIN_VERSION = "4.5.42";
+const PLUGIN_VERSION = "4.5.43";
 // v2.8.4（T1·**构建指纹**）：版本号是人写的常量，**不能**回答用户重启后最关心的那个问题——"这次重启到底加载了哪份字节？"
 //   事故背景（2026-09-18）：同步了新构建、重启后横幅仍打 `就绪 v2.5.6`，用户据此无法确认加载是否成功。
 //   ⇒ 加载时自读本文件，把 **字节数 + sha256 前 8 位** 打进就绪行；与磁盘副本一比即知新旧（只读自身，零副作用）。
@@ -4216,6 +4216,29 @@ function isWorthyLiteral(lit) {
   // 带空格的必须"像命令/像路径/像文号"，否则多半是散文或代码
   if (/\s/.test(lit) && !isPath && !isUrl && !LIT_CMD_START.test(lit) && !LIT_PS_CMD.test(lit) && !hasDocNo) return false;
   return true;
+}
+
+// [4.5.43] 字面量通道复活：从检查点正文确定性抽取值得沉淀的精确字面量（单源复用 LIT_RES + isWorthyLiteral + sanitizeLiterals）
+//   零 LLM 成本、100% 可测；自动受 LITERALS_MAX_CHARS(200) / LITERALS_MAX_PER_SESSION(20) / 禁特殊字符护栏约束。
+function extractCheckpointLiterals(text, maxCount) {
+  const body = String(text == null ? "" : text);
+  if (!body.trim()) return [];
+  const cap = (Number(maxCount) > 0) ? Math.min(LITERALS_MAX_PER_SESSION, Math.floor(Number(maxCount))) : LITERALS_MAX_PER_SESSION;
+  const raw = [];
+  const seen = new Set();
+  for (const re of LIT_RES) {
+    re.lastIndex = 0;
+    let mm;
+    while ((mm = re.exec(body))) {
+      const lit = String(mm[1] || mm[0] || "").trim();
+      if (!lit || seen.has(lit)) continue;
+      if (!isWorthyLiteral(lit)) continue;
+      seen.add(lit);
+      raw.push(lit);
+      if (raw.length >= cap * 2) break; // 留余量给 sanitizeLiterals 过滤
+    }
+  }
+  return sanitizeLiterals(raw).slice(0, cap);
 }
 
 function scanUndeposited(opts) {
@@ -9120,7 +9143,9 @@ const DEFAULT_CFG = { staleSessionDays: 5, staleAction: "remind", integrateEnabl
   splitBySentenceIds: true,
   //   indexAutoRollover：索引档（200K）达 190K 软阈值时自动封旧卷开新卷
   //     （T-0474 余 45 字 / T-0475 余 22 字，再 append 一句即击穿）
-  indexAutoRollover: true };
+  indexAutoRollover: true,
+  // [4.5.43] 字面量通道复活：检查点落盘后自动抽取精确字面量写入索引档（db 优先、失败回落 md；false 一键关闭回滚）
+  checkpointLiteralDeposit: true };
 
 
 // v1.11.0：active = 记忆活跃开关（独立于 DSH 进程启停）——
@@ -9287,6 +9312,8 @@ function normalizeCfg(raw) {
   if (typeof cfg.overlimitGovV2 !== "boolean") cfg.overlimitGovV2 = DEFAULT_CFG.overlimitGovV2;
   if (typeof cfg.splitBySentenceIds !== "boolean") cfg.splitBySentenceIds = DEFAULT_CFG.splitBySentenceIds;
   if (typeof cfg.indexAutoRollover !== "boolean") cfg.indexAutoRollover = DEFAULT_CFG.indexAutoRollover;
+  // [4.5.43] 字面量通道复活开关归一（默认 true，关 ⇒ 检查点不再触发字面量抽取与写入）
+  if (typeof cfg.checkpointLiteralDeposit !== "boolean") cfg.checkpointLiteralDeposit = DEFAULT_CFG.checkpointLiteralDeposit;
   return cfg;
 }
 
@@ -10974,6 +11001,35 @@ function p25WriteSessionTopic(store, opts) {
   };
 }
 
+// [4.5.43] 字面量通道复活：检查点落盘后顺带抽取并沉淀精确字面量（独立 try/catch，失败绝不影响检查点主线）
+//   路径可达性保证：由 topicDbWriteIntentCheckpoint 的两条成功路径（P2.5 会话主题 & 日期主题）统一调用，
+//   且 duplicate:true 幂等命中时不重复触发。写入走 writeLiteralsIdempotent（db 优先、失败回落 md）。
+function depositCheckpointLiterals(sum, sid, fname, opts) {
+  if (PLUGIN_CFG.checkpointLiteralDeposit === false) return { ok: true, skipped: true, reason: "flag-off", wrote: 0, existed: 0 };
+  try {
+    const lits = extractCheckpointLiterals(sum);
+    if (!lits.length) return { ok: true, wrote: 0, existed: 0, extracted: 0 };
+    const mDate = /^(\d{4}-\d{2}-\d{2})/.exec(String(fname || ""));
+    const day = mDate ? mDate[1] : new Date().toISOString().slice(0, 10);
+    const sidVal = String(sid || "anon");
+    const entries = lits.map((literal) => ({ literal: literal, sid: sidVal, date: day }));
+    const res = writeLiteralsIdempotent(MEMORY_ROOT, entries, opts);
+    if (res && res.ok) {
+      if (res.wrote > 0) {
+        try { monitorEvent("intent", "literal-deposit +" + res.wrote + " (existed=" + (res.existed || 0) + ") sid=" + unitSid(sidVal)); } catch (eM) {}
+      }
+      return Object.assign({ extracted: lits.length }, res);
+    }
+    try { monitorEvent("intent", "literal-deposit-fail why=" + String((res && res.why) || "unknown")); } catch (eM2) {}
+    cwarn("[dsh-memory] [4.5.43] 检查点字面量沉淀失败（不影响检查点落盘）：", (res && res.why) || "unknown");
+    return Object.assign({ extracted: lits.length }, res || { ok: false, why: "unknown" });
+  } catch (e) {
+    try { monitorEvent("intent", "literal-deposit-err " + String((e && e.message) || e).slice(0, 120)); } catch (eM3) {}
+    cwarn("[dsh-memory] [4.5.43] 检查点字面量沉淀异常（不影响检查点落盘）：", (e && e.message) || String(e));
+    return { ok: false, why: "throw:" + ((e && e.message) || String(e)), wrote: 0, existed: 0 };
+  }
+}
+
 function topicDbWriteIntentCheckpoint(compactionId, sid8, sum, fname, sessionId, cwd) {
   if (!TOPICDB.enabled) return { ok: false, skipped: true, error: "flag off" };
   const store = TOPICDB.store;
@@ -11008,6 +11064,8 @@ function topicDbWriteIntentCheckpoint(compactionId, sid8, sum, fname, sessionId,
           created: r25.created, replaced: r25.replaced, appened: r25.appened,
         };
         try { if (typeof be.setMeta === "function") be.setMeta(key, JSON.stringify(rec25)); } catch (eM) { /* 记账失败忽略 */ }
+        // [4.5.43] 字面量通道复活（P2.5 成功路径）：检查点已落库后再沉淀字面量，异常全吞绝不影响返回值
+        try { depositCheckpointLiterals(sum, sid8 || sessionId, fname); } catch (eLit25) { /* 不影响检查点 */ }
         return {
           ok: true, p25: true, topicId: r25.topicId, topicName: r25.topicName, sentenceId: r25.sentenceId,
           created: r25.created, replaced: r25.replaced, wsKey: r25.wsKey, lineName: r25.lineName,
@@ -11067,6 +11125,8 @@ function topicDbWriteIntentCheckpoint(compactionId, sid8, sum, fname, sessionId,
     // ⑤ 幂等记账（失败不算写库失败：句子已落库，最坏下次重复 +1；不因记账失败而回落 md 造成双写混乱）
     const rec = { topicId: topic.id, topicName: dayName, sentenceId: wr.sentenceId, compactionId: cid, sid: sid8 || null, at: Date.now(), created: created };
     try { if (typeof be.setMeta === "function") be.setMeta(key, JSON.stringify(rec)); } catch (eM) { /* 记账失败忽略 */ }
+    // [4.5.43] 字面量通道复活（日期主题成功路径）：检查点已落库后再沉淀字面量，异常全吞绝不影响返回值
+    try { depositCheckpointLiterals(sum, sid8 || sessionId, fname); } catch (eLitD) { /* 不影响检查点 */ }
     return { ok: true, topicId: topic.id, topicName: dayName, sentenceId: wr.sentenceId, created: created };
   } catch (e) {
     return { ok: false, error: (e && e.message) || String(e) };
@@ -15021,6 +15081,8 @@ export { topicDbLevelMap as __topicdbLevelMap, topicDbHierarchy as __topicdbHier
   TOPICDB_LEVEL_LABEL as __topicdbLevelLabel };
 // [topicdb][task-40 P1] 意图检查点写库测试钩子：写库/幂等/回落判定必须能直调断言（与 spawnIntentCheckpoint 共用同一份逻辑）
 export { topicDbWriteIntentCheckpoint as __topicdbWriteIntent, topicDbIntentRoute as __topicdbIntentRoute };
+// [4.5.43] 字面量通道复活测试钩子（单测 + 端到端可达性门共用）
+export { extractCheckpointLiterals as __extractCheckpointLiterals, depositCheckpointLiterals as __depositCheckpointLiterals };
 // [topicdb][task-47 P6] 自动导出/只读标记测试钩子：导出与标记必须能直调线上同一份实现（M01–M06 的行为断言）
 // [migrate-notice] 门测试入口（task-52）
 export { MIGRATE_NOTICE as __migrateNoticeCfg, MIGRATE_BOOT_AT as __migrateBootAt, MIGRATE_PLUGIN_DIR as __migratePluginDir, resolveSessionSearchCli as __resolveSessionSearchCli,

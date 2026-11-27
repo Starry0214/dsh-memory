@@ -10,6 +10,94 @@
 > 架构与设计决策另见 [设计文档.md](设计文档.md)。
 > （注：v2.4.1~v2.5.4 的逐版变更史记录于记忆库 knowledge/MEMORY-dsh-memory-v2.5.x-合并维护与dream修复.md 及 tools/记忆插件.md，本文件自 v2.5.5 起恢复同步。）
 
+## v4.5.43（2026-11-27）：**字面量通道复活 —— 检查点归档流程重新主动沉淀**
+
+> 承接 4.5.42 的发现（字面量通道自 v4.5.0 起是死代码）。用户拍板：字面量应由**检查点归档流程主动沉淀**，
+> 而不是等 md 导入回放。本版把这套原设计接回去 —— 但**接在真实入口上**，不再是死代码。
+
+### 四个决策
+
+| 决策 | 选择 | 理由 |
+|---|---|---|
+| **产出时机** | **1a**：在 `topicDbWriteIntentCheckpoint` 的 **P2.5 与日期主题两条成功路径**统一调用 `depositCheckpointLiterals` | 覆盖 100% 检查点写库入口；无外层事务；独立 `try/catch` 隔离；`duplicate:true` 幂等命中时不重复触发 |
+| **抽取方式** | **2a**：复用 `LIT_RES` + `isWorthyLiteral` + `sanitizeLiterals` **确定性抽取** | 零 LLM 成本、100% 可测；判据已在生产跑 3 周；自动受 ≤200 字 / ≤20 条 / 禁特殊字符护栏约束 |
+| **死掉的封卷代码** | **保留** `writeLiteralsToDb` 内的 `pickWritableLiteralTopic` + `rolloverIndexShard` | 复活后它立刻成为**在线写入的封卷保护**（`import.mjs` 只在 md 导入时跑），且 `_index-rollover-selftest` 26 条保持全绿 |
+| **md 侧策略** | **4c**：维持 `writeLiteralsIdempotent` 现行「**db 优先、成功即返回不写 md、失败回落 md**」 | **纠正我任务书里的错误前提** —— 源码 `index.js:656-660` 本来就是 4c 不是双写；且跨卷封卷后 `st.live` 是**单主题内**判重，改成双写会造成跨卷重复 |
+
+> 第 4 条是本轮最有价值的纠正：我在任务书里断言「现行是双写」，审计员回去读源码证明是 4c，
+> 并指出改成双写反而会因「跨卷封卷 + `st.live` 单主题判重」产生重复。**我的前提错了，它改对了。**
+
+### 新增能力
+
+**`extractCheckpointLiterals(text, maxCount)`** —— 从检查点正文确定性抽取精确字面量：
+遍历 `LIT_RES` 5 条正则（反引号 / Windows 路径 / 中文文号 / URL / 带扩展名文件），
+经 `isWorthyLiteral` 筛掉代码碎片与通配形态，再过 `sanitizeLiterals` 强护栏。
+
+**`depositCheckpointLiterals(sum, sid, fname, opts)`** —— 故障隔离协调器：
+受 `PLUGIN_CFG.checkpointLiteralDeposit !== false` 控制；从 `fname` 提稳定 `YYYY-MM-DD`；
+失败只 `cwarn` + `monitorEvent("intent", ...)`，**绝不影响检查点主线**。
+
+### 路径可达性证明（吸取 4.5.39~41 死代码教训）
+
+调用链**逐环验证**（不是"函数逻辑对不对"，是"有没有人调它"）：
+
+```
+spawnIntentCheckpoint (L17700)
+  └─ L17817: topicDbIntentRoute(...)
+       └─ L11608: topicDbWriteIntentCheckpoint(...)
+            ├─ L11064: depositCheckpointLiterals(...)   ← P2.5 成功路径
+            └─ L11125: depositCheckpointLiterals(...)   ← 日期主题成功路径
+                 └─ writeLiteralsIdempotent(...)
+                      └─ writeLiteralsToDb(...)          ← 含封卷
+```
+
+**关键对比**：4.5.42 时 `writeLiteralsIdempotent` 全文提及 2 次（定义 + export，**零调用**）；
+本版提及 2 次（定义 + **被 `depositCheckpointLiterals` 调用**）。差别就在这一处。
+
+### 端到端自测（**Node 24 + 真实 SqliteBackend**，非内存桩）
+
+新增 `test/_literal-deposit-selftest.mjs` **14/14 PASS** —— 从 `topicDbWriteIntentCheckpoint` **最外层入口**进入：
+
+| 断言 | 结果 |
+|---|---|
+| S1~S4 静态可达性（4 处接入都在） | PASS |
+| E2E-1a 日期路径检查点落库 | `topicId=T-0004 created=true` |
+| E2E-1b **索引档确实收到从检查点抽取的字面量** | `count=4` |
+| E2E-1c 写入格式与 `import.mjs` 逐字一致 | `- E:\tools\dsh-memory\index.js ← sid12345（2026-11-27）` |
+| E2E-1d `sanitizeLiterals` 护栏生效（脏数据未写入） | PASS |
+| E2E-2a/2b P2.5 路径落库 + 沉淀 | `before=4 after=6` |
+| E2E-3a 重复 compactionId 幂等 | 句数 0 增长 |
+| E2E-3b 同会话同字面量命中 `literal:<sha16>` 幂等 | 0 重复写 |
+| E2E-4 字面量与 md 双失败 ⇒ 检查点仍 `ok:true` | 完全隔离 |
+| E2E-5 开关 `false` ⇒ 检查点照常落盘且字面量 0 写入 | PASS |
+
+> 沙盒侧原报 12/12（Node 18 内存桩），本地 Node 24 真实 SQLite 实跑 **14/14**。
+
+### 幂等性（两套账本，缺一漏）
+
+- `meta['literal:<sha16(text)>']`（`writeLiteralsToDb`）防「**检查点重复产出**」；
+- `st.live.has(s)`（`import.mjs` 回放第一重）防「**md 回放重复导入**」；
+- `st.hist`（`historicShas`）只含**曾软删过的 sha**，不含「已存在未删」。
+
+⇒ 前提守卫：`sid` 与 `date` 必须稳定（本版从 `fname` 取确定性日期、传 `sid8 || sessionId`），
+否则同一字面量两次产出 `text` 不同 ⇒ `literal:<sha16>` 失效 ⇒ 写两条。
+
+### 回滚
+
+`PLUGIN_CFG.checkpointLiteralDeposit = false`（默认 `true`）—— 热开关，无需改代码或迁移数据。
+
+### 门禁
+
+- 新增 `_literal-deposit-selftest` **14/14**（Node 24 + 真实 SQLite）
+- 4 个基线红门不变，新增 0
+- `_index-rollover-selftest` 26/0 保持（`writeLiteralsToDb` 内封卷未改动）
+
+### 遗留（诚实记录）
+
+1. **两套封卷并存**：`writeLiteralsToDb`（检查点在线写入）与 `import.mjs`（md 导入）各有一套封卷函数，
+   参数同为 `INDEX_ROLLOVER_LIMIT=190000`。后续可抽 `memtopic/src/index-rollover.mjs` 共用（决策 3c）。
+2. **`4.5.42` 的封卷修复需重启 DSH 才加载**（新 `import.mjs`），`T-0474`/`T-0475` 尚未真正转 dormant。
+
 ## v4.5.42（2026-11-27）：**★★ 修 22 天断链 —— 索引档字面量通道自 v4.5.0 起就是死代码**
 
 > 这条不是审计报的，是**重启后到真机验证时发现的**。三轮审计（我 + agy×3，5 个交付包）全部漏掉，
