@@ -58,3 +58,11 @@ _verify/suite-*.txt
 
 # agy 网页端任务包（生成物，含临时附件；不属于源码）
 .agy-web-tasks/
+
+# memtopic 临时库与 WAL（import.mjs CLI 默认 --db 落点）
+#   ⚠ 2026-11-27 踩过：4.5.44 提交时误把 import.db(20MB)/-shm/-wal 带进版本库，
+#   原因是此前裸跑 `node memtopic/src/import.mjs` 探测 CLI 时在那个目录生成了 20MB 临时库。
+#   它是**临时库**不是真库（真库在 ~/.dsh/memory/.memtopic/mem.db），绝不该入库。
+memtopic/.run/
+*.db-shm
+*.db-wal
