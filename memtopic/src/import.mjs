@@ -658,6 +658,8 @@ function emptyReport(root, dirs) {
     skippedExisting: 0, skippedHistoricSha: 0, skippedDuplicate: 0,
     chars: 0, charsAdded: 0, bytes: 0,
     aliasesAdded: 0, triggersAdded: 0,
+    // [4.5.42 修 ★断链] 索引档封卷统计（原封卷逻辑挂在 index.js 的死函数上，这里是真入口）
+    indexRollovers: 0, indexSealedFull: 0,
     triggerStats: { derived: 0, weakFiltered: 0, genericFiltered: 0, kept: 0 },
     genericTriggerMaxTopics: GENERIC_TRIGGER_MAX_TOPICS_FALLBACK,
     genericTriggers: [],
@@ -687,6 +689,108 @@ function bumpDropped(report, counts) {
   report.dropped.comment += counts.comment;
   report.dropped.rule += counts.rule;
   report.linesTotal += counts.lines;
+}
+
+// ═══ [4.5.42 修 ★断链] 索引档封卷 · md 导入回放侧 ═══
+// **这一版真正的封卷入口在这里，不在 index.js 的 writeLiteralsToDb。**
+//
+// 事故复盘（2026-11-27 真机取证）：
+//   · 真库 T-0263(865句) / T-0474(3578句) / T-0475(3332句) 的句子 **100% 来自 `src=knowledge/字面量*.md`**，
+//     audit 表里 `sentence.append actor=plugin` 共 **6792 次** —— 全部是本文件 L~885 的 md 导入回放写的。
+//   · `index.js` 的 `writeLiteralsToDb` / `writeLiteralsIdempotent` 自 **v4.5.0（a5a59f7，2026-11-05
+//     「漏网归档链移除」）起就没有任何调用方了** —— 字面量通道原本寄生在检查点归档流程里，
+//     那次重构删掉整条链时把它连带删了（`let litRes` / `const litEntries` / `litRes = writeLiteralsIdempotent(...)` 全变 `-` 行）。
+//   · 后果：4.5.39~4.5.41 三轮做的索引档封卷（`pickWritableLiteralTopic` + `rolloverIndexShard`）
+//     是**永不执行的死代码**。所有单测都绿（直接调函数），线上从未触发（monitor 里 p5/index-roll 零事件）。
+//
+// 本函数在**每个文件事务开始之前**做容量预检（不能放进事务内：seedTopic/setState 需跨身份，
+// 且封卷是结构性变更，失败不应连带回滚该文件的句子写入）。
+const INDEX_ROLLOVER_LIMIT = 190000;   // 与 index.js 同值（软阈值 = 硬上限 200000 的 95%，留 10K 安全带）
+const INDEX_NAME_RE = /(?:精确)?字面量索引|记忆索引/;
+
+/** 主题当前 live 正文字数 */
+function _liveChars(store, topicId) {
+  try {
+    const rt = store.readTopic(topicId);
+    return ((rt && rt.sentences) || []).reduce((n, s) => n + String((s && s.text) || '').length, 0);
+  } catch (e) { return 0; }
+}
+
+/** 卷名：优先延续「…明细 N」序号，否则按季度 */
+function _nextShardName(oldName, attempt) {
+  const n = Number(attempt) || 0;
+  const m = String(oldName || '').match(/^(.*明细\s*)(\d+)(\D*)$/);
+  if (m) return m[1] + (Number(m[2]) + 1 + n) + m[3];
+  const d = new Date();
+  const q = Math.floor(d.getMonth() / 3) + 1;
+  const base = String(oldName || '').replace(/\s*·\s*\d{4}Q[1-4](?:-\d+)?$/, '');
+  return base + ' · ' + d.getFullYear() + 'Q' + q + (n > 0 ? '-' + (n + 1) : '');
+}
+
+/**
+ * 选出该文件应写入的索引卷；必要时封旧卷并开新卷。
+ * 返回 { ok, topicId, topicName, rollovers, sealedFull } 或 { ok:false, why }
+ * 只在 `opts.indexAutoRollover !== false` 时调用（默认开）。
+ */
+function _resolveIndexTarget(store, preferredTopicId, opts) {
+  const out = { ok: true, topicId: preferredTopicId, topicName: null, rollovers: 0, sealedFull: 0 };
+  try {
+    const rows = store.topics() || [];
+    const allLit = rows.filter((t) => t && !t.mergedInto && String(t.state || '') !== 'archived' && INDEX_NAME_RE.test(String(t.name || '')));
+    if (!allLit.length) return out;   // 无索引类主题 ⇒ 不干预（普通主题导入照常）
+
+    const actives = allLit.filter((t) => String(t.state || '') === 'active')
+      .map((t) => ({ topic: t, chars: _liveChars(store, t.id) }));
+    // ① 顺手封存已超软阈值的卷（真机 T-0474=199955 / T-0475=199978 就是这样被漏掉的）
+    for (const x of actives) {
+      if (x.chars < INDEX_ROLLOVER_LIMIT) continue;
+      try {
+        store.setState(x.topic.id, 'dormant', { actor: 'runtime', reason: 'index-rollover:seal-full' });
+        out.sealedFull++;
+      } catch (e) { /* 单个失败不影响主流程 */ }
+    }
+    const writable = actives.find((x) => x.chars < INDEX_ROLLOVER_LIMIT);
+    if (writable) { out.topicId = writable.topic.id; out.topicName = writable.topic.name; return out; }
+
+    // ② 无可用 active 卷 ⇒ 以编号最大的 active（或 dormant）卷为基座开新卷
+    const base = actives.slice().sort((a, b) => String(b.topic.id).localeCompare(String(a.topic.id)))[0]
+      || allLit.filter((t) => String(t.state || '') === 'dormant')
+        .sort((a, b) => String(b.id).localeCompare(String(a.id))).map((t) => ({ topic: t, chars: 0 }))[0];
+    if (!base) return out;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const name = _nextShardName(base.topic.name, attempt);
+      let r = null;
+      try {
+        // 双身份：seedTopic 必须 plugin（runtime.seed=false）；setState 必须 runtime（plugin.setState=false）
+        r = store.seedTopic({ name, triggers: [], src: 'index-rollover', actor: 'plugin' });
+      } catch (e) { return { ok: false, why: 'seed:' + ((e && (e.code || e.message)) || String(e)) }; }
+      if (!r || !r.id) return { ok: false, why: 'seed:empty-id' };
+      const st = String(r.state || '');
+      if (r.created !== true && (String(r.id) === String(base.topic.id) || st === 'dormant' || st === 'archived')) {
+        continue;   // 撞已封存卷 ⇒ 递增卷名重试（绝不复用）
+      }
+      // 建完必须显式转 active（否则落 needs_review ⇒ 下轮找不到 ⇒ 无限建卷）
+      if (String(r.state || '') !== 'active') {
+        try { store.setState(r.id, 'active', { actor: 'runtime', reason: 'index-rollover' }); }
+        catch (e) { return { ok: false, why: 'activate:' + ((e && (e.code || e.message)) || String(e)) }; }
+      }
+      try {
+        const pid = (typeof store._mergeParentOf === 'function') ? store._mergeParentOf(base.topic.id) : null;
+        if (pid) store.linkParent(r.id, pid, { actor: 'runtime' });
+      } catch (e) { /* 非致命 */ }
+      try { store.setLevel(r.id, 'detail', { actor: 'runtime' }); } catch (e) { /* 非致命 */ }
+      try {
+        store.appendSentence({ topic: r.id, text: '> 接续自 ' + base.topic.id + '「' + base.topic.name + '」（旧卷已封存为 dormant）', src: 'index-rollover', actor: 'runtime' });
+      } catch (e) { /* 首句失败不阻断 */ }
+      // 最后封旧卷（单步失败只影响下次判断，不撤销新卷）
+      try { store.setState(base.topic.id, 'dormant', { actor: 'runtime', reason: 'index-rollover-seal' }); } catch (e) { /* 忽略 */ }
+      try { store._metaSet('index.nextShard:' + base.topic.id, r.id); } catch (e) { /* 忽略 */ }
+      try { store._metaSet('index.prevShard:' + r.id, base.topic.id); } catch (e) { /* 忽略 */ }
+      out.topicId = r.id; out.topicName = r.name || name; out.rollovers++;
+      return out;
+    }
+    return { ok: false, why: 'name-exhausted' };
+  } catch (e) { return { ok: false, why: 'throw:' + ((e && e.message) || String(e)) }; }
 }
 
 /**
@@ -823,6 +927,19 @@ export function importFiles(store, files, opts = {}) {
 
       if (report.txEnabled) report.txFiles++; else report.txFallbackFiles++;
       const snap = snapshotWriteCounters(report);
+      // ═══ [4.5.42 修 ★断链] 索引档封卷预检（**必须在 runFileAtomically 之外**）═══
+      //   ① 封卷含 seedTopic/setState 跨身份调用，不能塞进文件的句子写入事务；
+      //   ② 封卷是结构性变更，失败不应连带回滚该文件的句子；
+      //   ③ 只有「该文件会写入索引类主题」时才需要预检（其他主题不受 200K 限制）。
+      let indexTarget = null;
+      if (opts.indexAutoRollover !== false && !opts.dryRun && INDEX_NAME_RE.test(String(parsed.name || ''))) {
+        const _rt = _resolveIndexTarget(store, null, opts);
+        if (_rt && _rt.ok) {
+          indexTarget = _rt.topicId;
+          if (_rt.rollovers) { report.indexRollovers = (report.indexRollovers || 0) + _rt.rollovers; if (opts.onProgress) { try { opts.onProgress({ kind: 'index-rollover', topicId: _rt.topicId, name: _rt.topicName }); } catch (e) { /* 忽略 */ } } }
+          if (_rt.sealedFull) { report.indexSealedFull = (report.indexSealedFull || 0) + _rt.sealedFull; }
+        }
+      }
       try {
       runFileAtomically(store, () => {
       const m = seedTopicFor(store, { name: parsed.name, aliases, triggers, src: entry.rel, actor });
@@ -882,7 +999,10 @@ export function importFiles(store, files, opts = {}) {
         const sh = sha16(s);
         if (st.hist.has(sh)) { pf.skippedHistoricSha++; report.skippedHistoricSha++; continue; }
         if (opts.dryRun) { st.live.add(s); pf.added++; report.sentencesAdded++; report.charsAdded += s.length; continue; }
-        store.appendSentence({ topic: m.id, text: s, src: entry.rel, actor });
+        // [4.5.42 修 ★断链] 索引类文件写到封卷后的目标卷（indexTarget）；
+        //   非索引主题照旧写 m.id。空字面量卷已由上面的预检封存并切新卷。
+        const writeTopicId = (indexTarget && INDEX_NAME_RE.test(String(m.name || parsed.name || ''))) ? indexTarget : m.id;
+        store.appendSentence({ topic: writeTopicId, text: s, src: entry.rel, actor });
         st.live.add(s);
         pf.added++;
         report.sentencesAdded++;

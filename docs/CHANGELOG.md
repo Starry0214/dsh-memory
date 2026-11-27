@@ -10,6 +10,77 @@
 > 架构与设计决策另见 [设计文档.md](设计文档.md)。
 > （注：v2.4.1~v2.5.4 的逐版变更史记录于记忆库 knowledge/MEMORY-dsh-memory-v2.5.x-合并维护与dream修复.md 及 tools/记忆插件.md，本文件自 v2.5.5 起恢复同步。）
 
+## v4.5.42（2026-11-27）：**★★ 修 22 天断链 —— 索引档字面量通道自 v4.5.0 起就是死代码**
+
+> 这条不是审计报的，是**重启后到真机验证时发现的**。三轮审计（我 + agy×3，5 个交付包）全部漏掉，
+> 因为所有人都在审 `writeLiteralsToDb` **内部逻辑对不对**，没人问「**这个函数会不会被调用**」。
+
+### 事故复盘（真机取证链）
+
+**① 真库实测**：`T-0263`(865 句) / `T-0474`(3578 句) / `T-0475`(3332 句) 的句子 **100% 来自 `src=knowledge/字面量*.md`**，
+audit 表 `sentence.append actor=plugin` 共 **6792 次** —— 全部由 `import.mjs` 的 md 导入回放写入。
+
+**② 全仓引用扫描**：`writeLiteralsToDb` 只有 3 处（定义 / 被 `writeLiteralsIdempotent` 调 / `export`）；
+`writeLiteralsIdempotent` 在当前 `index.js` 里**除定义和 export 外零调用**。
+
+**③ git pickaxe 定位**：`git log -S 'litEntries'` → **`a5a59f7`（v4.5.0，2026-11-05「漏网归档链移除」）**。
+字面量通道原本**寄生在检查点归档流程里**（`litEntries` → `writeLiteralsIdempotent(MEMORY_ROOT, litEntries)`），
+那次重构删掉整条链时把它连带删了 —— `let litRes` / `const litEntries` / 调用行全部变成 diff 的 `-` 行。
+
+**④ 后果**：4.5.39 / 4.5.40 / 4.5.41 三轮做的索引档封卷
+（`pickWritableLiteralTopic` + `rolloverIndexShard` + `INDEX_ROLLOVER_LIMIT=190000`）
+**是永不执行的死代码**。
+
+- 所有单测都绿 —— 因为测试**直接调函数**（`G.rolloverIndexShard(...)`），绕过了"谁来调它"。
+- 线上从未触发 —— monitor 里 `p5` / `index-roll` / `index-seal` 事件**零条**。
+- `T-0474=199955` / `T-0475=199978` 一直 active，**一直在 45 字 / 22 字的边缘上**。
+
+> 这正好是审计报告 P2-11 怀疑的 `import.mjs:885` 缺口，当时判为「风险低中、可搁置」——
+> **实际它是唯一的活路径**。教训：审"路径覆盖"时必须先确认主路径是否还活着，不能只看次路径要不要加护栏。
+
+### 修法：把封卷搬到真实入口
+
+在 `memtopic/src/import.mjs` 里新增 `_resolveIndexTarget()` + `_liveChars()` + `_nextShardName()`，
+在 `importFiles` 的**每个文件事务开始之前**做容量预检（`runFileAtomically` 之外 ⇒ 不与句子写入共用事务），
+索引类文件改写封卷后的目标卷（`writeTopicId`）。
+
+四条不变量与 `index.js` 版完全一致（跨身份 / 显式激活 / 撞 dormant 递增 / 原子顺序），
+另外三个只在导入侧成立的条件：
+
+| 条件 | 理由 |
+|---|---|
+| `opts.indexAutoRollover !== false` | 开关关 ⇒ 完全回退旧行为（不封卷、不切卷） |
+| `!opts.dryRun` | dryRun 是"只看不改"，**绝不写库** |
+| `INDEX_NAME_RE.test(parsed.name)` | 非索引类主题不受 200K 限制，不干预 |
+
+### 真库副本验证（不是模拟）
+
+```
+封卷前：T-0263 active 30661 / T-0474 active 199955 / T-0475 active 199978
+执行 importFiles（真实路径，导入 2 条验证字面量）
+封卷后：T-0263 active 30695 ← 继续接写入（+34 字）
+        T-0474 dormant 199955 ← 已封存
+        T-0475 dormant 199978 ← 已封存
+        indexSealedFull=2  indexRollovers=0
+```
+
+### 门禁
+
+- 新增 `_import-index-rollover-selftest` **17/0** —— **从 `importFiles` 入口进**，走真实路径。
+  这是与旧 `_index-rollover-selftest`（直接调 `writeLiteralsToDb`）的**根本区别**：
+  旧测试测"函数逻辑对不对"，新测试测"**这条路径会不会真的被执行**"。
+- 4 个基线红门不变，新增 0。
+
+### 遗留（下一步，非阻塞）
+
+`index.js` 里的 `writeLiteralsToDb` / `writeLiteralsIdempotent` / `rolloverIndexShard` / `pickWritableLiteralTopic`
+现在**确认是死代码**（保留作参考实现与单测靶子）。两个选择，待定：
+1. **删除**（减少混淆，但会失去一套已审过的实现与 26 条测试）；
+2. **复活**（在检查点归档流程里重新接回字面量通道 —— 那才是它原本的位置，但需要先确认当前检查点流程该不该产出字面量）。
+
+倾向 **2 的上位问题先答**：当前字面量究竟该由谁产出（md 导入回放 vs 检查点归档）？
+答案确定后再决定删或接。
+
 ## v4.5.41（2026-11-27）：**4.5.40 复审修复 —— 熔断机制一次根治 + 封卷在真机失效的真因**
 
 > 4.5.40 提交后再送独立审计（第 2 轮，审修复本身 + 裁决实现者自查的 H-1/H-2/H-3）。

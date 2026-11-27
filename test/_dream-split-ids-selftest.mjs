@@ -88,10 +88,10 @@ console.log("\n── 版本位 ──");
 const pkg = JSON.parse(fs.readFileSync(path.join(path.dirname(PLUG), "package.json"), "utf8"));
 const vt = fs.readFileSync(path.join(path.dirname(PLUG), "version.txt"), "utf8").trim();
 const chg = fs.readFileSync(path.join(path.dirname(PLUG), "docs", "CHANGELOG.md"), "utf8");
-ok(/const PLUGIN_VERSION = "4\.5\.41";/.test(src), "T18a index.js = 4.5.41");
-ok(pkg.version === "4.5.41", "T18b package.json = 4.5.41", pkg.version);
-ok(vt === "4.5.41", "T18c version.txt = 4.5.41", vt);
-ok(/## v4\.5\.41/.test(chg), "T18d CHANGELOG 有 v4.5.41 段");
+ok(/const PLUGIN_VERSION = "4\.5\.42";/.test(src), "T18a index.js = 4.5.42");
+ok(pkg.version === "4.5.42", "T18b package.json = 4.5.42", pkg.version);
+ok(vt === "4.5.42", "T18c version.txt = 4.5.42", vt);
+ok(/## v4\.5\.42/.test(chg), "T18d CHANGELOG 有 v4.5.42 段");
 
 // ── T10~T13 行为级：真实 store 端到端 ──
 console.log("\n── 行为级（真实 store）──");
