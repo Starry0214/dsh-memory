@@ -47,9 +47,13 @@ async function waitFor(fn, ms, step) {
 ok(/name: "memory_split_topic"/.test(src), "A1 工具已注册");
 ok(/sentence_texts: \{ type: "array", items: \{ type: "string" \}/.test(src), "A2 参数是 sentence_texts（文本选句）");
 ok(/【仅 dream 整合子代理】/.test(src), "A3 描述标明仅 dream 可用");
-// [4.5.39] 原断言用精确串 `toolName !== "memory_split_topic" && toolName !== "memory_review_topic"`，
-//   加入 memory_move_sentences 后必然失配。改为「断言该工具在闸条件里」+「断言不提前 next()」，容忍后续新增工具。
-ok(/toolName !== "memory_split_topic"/.test(src) && /toolName !== "memory_review_topic"/.test(src) && /return next\(\)/.test(src), "B1 pre-execute 闸已注册（split + review 同闸）");
+// [4.5.39] 原断言用精确串 `toolName !== "memory_split_topic" && toolName !== "memory_review_topic"`，加入新工具后失配。
+// [4.5.40 修 P1-5] 上一版改成「两串各自出现」的松散断言，保护力下降（散落不同位置、甚至在注释里也能通过）。
+//   现改为**单条跨条件正则 + 剥注释**：必须同一条 if 守卫里同时含两者且随后 return next()。
+ok((() => {
+  const stripped = src.replace(/\/\*[\s\S]*?\*\//g, "").split("\n").map((l) => l.replace(/^\s*\/\/.*$/, "")).join("\n");
+  return /if\s*\([^)\n]*toolName\s*!==\s*"memory_split_topic"[^)\n]*toolName\s*!==\s*"memory_review_topic"[^)\n]*\)\s*return\s+next\(\)/.test(stripped);
+})(), "B1 pre-execute 闸已注册（split + review 同一条 if 守卫）");
 ok(/const g = sid \? SUBAGENT_GUARDS\.get\(sid\) : null;[\s\S]{0,120}String\(g\.kind\) === "dream"/.test(src), "B2 闸只放 kind==='dream'（不用 hintKindOf==='plugin'）");
 ok(/split-denied/.test(src), "B3 拒绝时有可观测日志");
 ok(/code: "DREAM_ONLY"/.test(src), "C 工具内二次身份闸");

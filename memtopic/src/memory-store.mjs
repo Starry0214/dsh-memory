@@ -2175,9 +2175,14 @@ export class MemoryStore {
     const dstLive = this._liveSentences(dst.id);
     const dstChars = dstLive.reduce((n, r) => n + String(r.text || '').length, 0);
     const movedChars = picked.reduce((n, r) => n + String(r.text || '').length, 0);
-    // 目标容量前置校验：按目标自身档位判（detail 40K / main 9K），超了直接拒 —— 绝不把目标顶爆
+    // 目标容量前置校验：按目标自身档位判（索引 200K / 明细 40K / 主 9K），超了直接拒 —— 绝不把目标顶爆
+    // [4.5.40 修 P1-3] 原实现只判 `detail ? 40000 : 9000`，漏了索引档——
+    //   索引主题的 level **也是 detail**（rolloverIndexShard 用 setLevel(newId,'detail')），
+    //   于是索引档作为 target 会被误按 40K 拒写，与 memory_split_topic 的三档口径不一致。
     const dstLevel = this.levelOf(dst.id);
-    const dstLimit = dstLevel === 'detail' ? 40000 : 9000;
+    const dstName = String(dst.name || '');
+    const dstIsIndex = /(?:精确)?字面量索引|记忆索引/.test(dstName);
+    const dstLimit = dstIsIndex ? 200000 : (dstLevel === 'detail' ? 40000 : 9000);
     if (dstChars + movedChars > dstLimit) {
       throw new MemError('TARGET_WOULD_OVERFLOW', `迁移后目标主题将达 ${dstChars + movedChars}/${dstLimit}（超限），请改用 memory_split_topic 新建子主题`,
         { dstChars, movedChars, dstLimit, dstLevel });

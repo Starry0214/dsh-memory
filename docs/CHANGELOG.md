@@ -10,6 +10,55 @@
 > 架构与设计决策另见 [设计文档.md](设计文档.md)。
 > （注：v2.4.1~v2.5.4 的逐版变更史记录于记忆库 knowledge/MEMORY-dsh-memory-v2.5.x-合并维护与dream修复.md 及 tools/记忆插件.md，本文件自 v2.5.5 起恢复同步。）
 
+## v4.5.40（2026-11-27）：**4.5.39 独立审计修复 —— 3 个 P0 静默失效 + 5 个 P1**
+
+> 4.5.39 提交后送独立审计（CRA，读 diff + 关键函数，不看实现者结论），查出 3 个**会静默失效甚至反向运行**的 P0。
+> 全部确认成立并修复；其中 P0-1 是「老化加权加错对象」，实际效果与设计目标**完全相反**。
+
+### P0（全部确认成立，逐个独立验证过）
+
+| # | 缺陷 | 后果 | 修法 |
+|---|---|---|---|
+| **P0-1** | `DREAM_LAST_RENDERED_OVERLIMIT = overTopics.slice(0, maxAct)` 只记录**已经排进前 2 的 act**，`rest` 里的主题永远进不了快照 ⇒ 它们 `stuckRounds` 恒为 0 ⇒ 老化加分从不生效；**反而给「已获机会但没动」的 act 加分** | **把前 2 名焊死在榜首，与防饥饿设计完全相反** | 快照拆成 `{act, rest}`：act ⇒ `stuckRounds` 归零；rest ⇒ `+1`（老化唯一来源）。`ratio2Rounds` 只对 act 累计（rest 没给机会，累计等于惩罚未被选中） |
+| **P0-2** | 写轨迹采集读 `r.applied[i].topicId` —— 但 `applied` 是**字符串数组**（`"topic:T-0390(replace 逐句 diff −3/+1)"`），取 `.topicId` 恒 `undefined` ⇒ **100% 静默跳过** | `DREAM_ROUND_REPLACE` 永远空 ⇒ `ratio>2` 主题 2 轮后**必然误熔断转拆**。附带：动作枚举漏了 `edit` | 改用返回体已有的 `r.topicIds`（`applyDreamPatchesToDb` 内部本来就维护 `topicHits` 并挂在返回值上）；压缩动作识别改为匹配 `applied` 后缀 `/\((?:replace\|edit)/` |
+| **P0-3** | ① `rolloverIndexShard` 复用已有 `active` 卷（`created:false`）时**无条件重写首句** ⇒ 每次重入堆一条重复「> 接续自 …」；② 调用方三处硬编码 `chars: 0` | 若复用了一个已含 185K 的卷，批量写入会误判还有 190K 空间 ⇒ **一路写穿 200,000** | 首句只在 `wasCreated \|\| topicLiveChars()===0` 时写；`rolloverIndexShard` 回传真实 `chars`，三处调用方全部继承 |
+
+> **审计报告建议的一条路走不通（已核实）**：它提议「从 `applied` 字符串正则捞 `T-\d+`」。
+> 实际 `applied` 前缀是 `v.rel`（导出视图路径）或 `topic:<主题名>`，**根本不含 topicId** ⇒ 正则捞不到。
+> 正解是复用 `r.topicIds`。此结论已写进 `_p02-track-collect-selftest` 的 P5 断言，防止未来误改回去。
+
+### P1
+
+| # | 缺陷 | 修法 |
+|---|---|---|
+| **P1-1** | `bumpOverLimitTracks` 的 `converged` 用渲染前快照 `x.chars`（此刻必然 > limit）⇒ **恒 false（死代码）**；且「往超限主题又 append」也会误清零 | 改用 `topicLiveChars()` 实时字数判收敛；act 的 `stuckRounds` 归零不再依赖 `didWrite` |
+| **P1-2** | `ageBonusCap=1.40` 太小：同桶 `C(ratio=4.40,stuck=0)=204.40` vs `D(ratio=1.03,stuck=4)=202.43` ⇒ D **永远轮不上** | `ageBonusPerRound: 0.35→0.50`、`ageBonusCap: 1.40→4.00`（任意滞留 8 轮必能反超实测 ratio 极差 3.37） |
+| **P1-3** | `MemoryStore.moveSentences` 目标容量只判 `detail ? 40000 : 9000`，但**索引档 level 也是 detail** ⇒ 索引主题作 target 被误按 40K 拒 | 先判名字 `/(?:精确)?字面量索引\|记忆索引/` ⇒ 200000，再按 level 分档（与 `memory_split_topic` 三档口径一致） |
+| **P1-4** | `memory_move_sentences` 分批搬时，第一批已搬走的 id 既不在源、也不在 `deleted.index`（`moveSentence` 改 `topic_id` 而非软删）⇒ 被误判「幻觉 id」**整批拒绝** | 漂移守卫新增可选 `dstLiveSet` 参数：已在目标里的 id 归入 `alreadyInTarget` 放行，搬剩余有效 id。**仅 move 传；split 不传**（split 目标是新建的，必须 fail-closed） |
+| **P1-5** | 4.5.39 为迁就新工具把 B1/B 断言改成「两串各自出现」的松散正则 ⇒ 散落不同位置甚至注释里也能通过，**保护力下降** | 改为单条跨条件正则（`if (… memory_split_topic … memory_review_topic …) return next()`），并在**剥注释**后的源码上匹配 |
+
+### P2 附带修复
+
+- **P2-2**：`renderOverLimitTopicsForPrompt` 的 `if (t0.level === "project")` 分支漏了 `_useV2` 守卫 ⇒ 开关关闭时该分支文案不回落 4.5.38。已补 `_useV2 &&`。
+
+### 未采纳（记录判断）
+
+- **P2-1 `import.mjs:885` 路径覆盖缺口**：md 导入回放直接 `store.appendSentence`，绕过封卷。
+  审计评估「风险低中，仅当历史 md 回放命中 `knowledge/字面量.md` 且目标卷已顶格」。本轮**不改**（改 `appendSentence` 会波及 20+ 调用方），
+  留作后续；若实际触发再加 store 层可选 `beforeAppend` hook（默认 `undefined` ⇒ 零影响）。
+- **P2-5 模块级状态并发前提**：`DREAM_LAST_RENDERED_OVERLIMIT` 等依赖单 dream 实例串行，未来支持并发 dream 时需按 `runId` 隔离。本轮不改。
+
+### 门禁
+
+- 新增 `_p02-track-collect-selftest`（11/0）：含「复现原 bug」断言（旧读法对字符串数组 100% 失效）+「`applied` 不含 topicId」防回归
+- `_overlimit-gov-v2-selftest` 37/0（Q8/Q9/Q10 按 act/rest 语义重写，含 Q8c「连续 3 轮 rest ⇒ stuck=3」）
+- `_index-rollover-selftest` 21/0（新增 R15a~R15d：复用 active 卷不重写首句 / chars 真实 / 批量不击穿 200K）
+- `_dream-split-ids-selftest` 36/0（新增 T20a~T20c：分批重叠放行 / split 仍 fail-closed）
+- 4 个基线红门不变，新增 0
+
+> **过程事故记录**：本轮用 `pwsh` 的 `ReadAllText/WriteAllText` 做版本号批量替换时**损坏了 `index.js`**（1843100 字节但内容只剩 1 字符），
+> 已 `git checkout` 恢复 4.5.39 提交版并**逐条重新应用全部 9 处修复**。教训：改大文件只用 `edit` 工具，禁止整文件读写往返。
+
 ## v4.5.39（2026-11-27）：**超限治理 V2 —— 修 queue 饥饿 / 逐字抄写接口 / 索引档顶格击穿**
 
 > 起因：4.5.38 落地后仍有 11 个主题超限，且「拆了也不收敛」——T-0267 拆两次（11-13、11-19）后源主题仍 60078 字。

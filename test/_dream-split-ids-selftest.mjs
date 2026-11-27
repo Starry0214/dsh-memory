@@ -88,10 +88,10 @@ console.log("\n── 版本位 ──");
 const pkg = JSON.parse(fs.readFileSync(path.join(path.dirname(PLUG), "package.json"), "utf8"));
 const vt = fs.readFileSync(path.join(path.dirname(PLUG), "version.txt"), "utf8").trim();
 const chg = fs.readFileSync(path.join(path.dirname(PLUG), "docs", "CHANGELOG.md"), "utf8");
-ok(/const PLUGIN_VERSION = "4\.5\.39";/.test(src), "T18a index.js = 4.5.39");
-ok(pkg.version === "4.5.39", "T18b package.json = 4.5.39", pkg.version);
-ok(vt === "4.5.39", "T18c version.txt = 4.5.39", vt);
-ok(/## v4\.5\.39/.test(chg), "T18d CHANGELOG 有 v4.5.39 段");
+ok(/const PLUGIN_VERSION = "4\.5\.40";/.test(src), "T18a index.js = 4.5.40");
+ok(pkg.version === "4.5.40", "T18b package.json = 4.5.40", pkg.version);
+ok(vt === "4.5.40", "T18c version.txt = 4.5.40", vt);
+ok(/## v4\.5\.40/.test(chg), "T18d CHANGELOG 有 v4.5.40 段");
 
 // ── T10~T13 行为级：真实 store 端到端 ──
 console.log("\n── 行为级（真实 store）──");
@@ -158,6 +158,28 @@ const g13 = (() => {
   return G.resolveIdsWithDriftGuard(wrap, TID, [sids[5], sids[6], sids[7], sids[8], sids[9]].map(String), sents());
 })();
 ok(!g13.ok && g13.code === "SENTENCE_NOT_FOUND", "T13 漂移 >20% ⇒ 中止", "drift=" + (g13 && g13.driftRatio));
+
+// ── T20 [4.5.40 修 P1-4] 分批部分重叠：已搬去目标的 id 应静默跳过，而非误判幻觉整批拒 ──
+const r20a = store.seedTopic({ name: "P1-4源主题", triggers: ["p14src"], src: "t", actor: "plugin" });
+const T20S = r20a.id;
+try { store.setState(T20S, "active", { actor: "runtime", reason: "t" }); } catch (e) {}
+const r20b = store.seedTopic({ name: "P1-4目标主题", triggers: ["p14dst"], src: "t", actor: "plugin" });
+const T20D = r20b.id;
+try { store.setState(T20D, "active", { actor: "runtime", reason: "t" }); } catch (e) {}
+try { store.setLevel(T20D, "detail", { actor: "runtime" }); } catch (e) {}
+const s20 = [];
+for (let i = 0; i < 6; i++) s20.push(String(store.appendSentence({ topic: T20S, text: "分批句" + i + "：" + "分".repeat(50), actor: "runtime" }).sentenceId));
+// 第一批：搬 [0,1,2]
+store.moveSentences(T20S, T20D, { sentenceIds: s20.slice(0, 3), actor: "runtime" });
+// 第二批：传 [1,2,3,4]（1,2 已在目标里）
+const dstLiveSet20 = new Set(store.readTopic(T20D).sentences.map((s) => String(s.id)));
+const g20 = G.resolveIdsWithDriftGuard(wrap, T20S, s20.slice(1, 5), store.readTopic(T20S).sentences, dstLiveSet20);
+ok(g20.ok === true, "T20a 第二批含已搬 id ⇒ 不整批拒绝（P1-4）", "ok=" + g20.ok);
+ok((g20.alreadyInTarget || []).length === 2 && g20.validIds.length === 2,
+  "T20b 已搬的 2 个归入 alreadyInTarget，剩余 2 个正常搬", "inTarget=" + (g20.alreadyInTarget || []).length + " valid=" + g20.validIds.length);
+// T20c：不传 dstLiveSet ⇒ 仍按 fail-closed 拒（split 场景必须保持这个严格性）
+const g20c = G.resolveIdsWithDriftGuard(wrap, T20S, s20.slice(1, 5), store.readTopic(T20S).sentences);
+ok(!g20c.ok && g20c.code === "SENTENCE_NOT_FOUND", "T20c split 场景（不传 dstLiveSet）仍 fail-closed", g20c.code);
 
 // T19 端到端：sentence_ids 拆分 + 收敛判据
 const r2 = store.seedTopic({ name: "阶段4收敛测试", triggers: ["阶段4收敛"], src: "t", actor: "plugin" });

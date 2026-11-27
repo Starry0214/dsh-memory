@@ -195,7 +195,41 @@ const w9 = G.writeLiteralsToDb("/tmp", batch);
 ok(w9.ok && w9.rollovers >= 1, "R9 批量中途跨阈值 ⇒ 原地封卷切换", "rollovers=" + w9.rollovers + " wrote=" + w9.wrote);
 ok(stateOf2(store3, NEAR) === "dormant", "R9b 原卷已封存", stateOf2(store3, NEAR));
 
-// ── R14 封卷动作可审计 ──
+// ── R15 [4.5.40 修 P0-3] 复用 active 卷时不重复写首句 + chars 继承真实值 ──
+// 场景：先建一个 active 卷（有内容），再直接调 rolloverIndexShard 让它命中该 active 卷
+const tmp4 = fs.mkdtempSync(path.join(os.tmpdir(), "rollsel4-"));
+fs.mkdirSync(path.join(tmp4, ".memtopic"), { recursive: true });
+const store4 = new MemoryStore(new SqliteBackend(path.join(tmp4, ".memtopic", "mem.db")));
+sandbox.TOPICDB = { enabled: true, ready: true, store: store4 };
+rebuild();
+// 造基座卷 + 一个已存在且 active 的「明细 2」（预置 180K 内容，模拟复用时已很满）
+const BASE4 = mkIdxOn(store4, "精确字面量索引（复用测试 · 明细 1）", ["- base " + "b".repeat(40)]);
+const EXIST4 = mkIdxOn(store4, "精确字面量索引（复用测试 · 明细 2）", []);
+// 往明细2塞 180K
+{
+  const fill = [];
+  let n = 0, tot = 0;
+  while (tot < 180000) { const s = "- f" + (n++) + " " + "x".repeat(40); fill.push(s); tot += s.length; }
+  for (const s of fill) store4.appendSentence({ topic: EXIST4, text: s, actor: "runtime" });
+}
+const stateBefore4 = stateOf2(store4, EXIST4);
+const charsBefore4 = liveChars4(store4, EXIST4);
+const sentCntBefore4 = store4.readTopic(EXIST4).sentences.length;
+// rolloverIndexShard 会生成「明细 2」⇒ norm 命中已存在的 EXIST4（active）⇒ created:false, st=active ⇒ 复用
+const rr15 = G.rolloverIndexShard(store4, store4.be.getTopicById(BASE4));
+const charsAfter4 = liveChars4(store4, EXIST4);
+const sentCntAfter4 = store4.readTopic(EXIST4).sentences.length;
+ok(String(rr15.id) === String(EXIST4), "R15a 命中已存在 active 卷（created=false 复用）", "id=" + rr15.id + " stateBefore=" + stateBefore4);
+ok(charsAfter4 === charsBefore4 && sentCntAfter4 === sentCntBefore4,
+  "R15b 复用 active 卷不重复写首句（P0-3）", "chars " + charsBefore4 + "→" + charsAfter4 + " / 句数 " + sentCntBefore4 + "→" + sentCntAfter4);
+ok(Number(rr15.chars) === charsAfter4, "R15c 回传真实字数而非 0（P0-3）", "rr.chars=" + rr15.chars + " actual=" + charsAfter4);
+// R15d：批量写入继承真实 chars ⇒ 不会把 180K 的卷当空卷写到 200K 以上
+const w15 = G.writeLiteralsToDb("/tmp", Array.from({ length: 30 }, (_, i) => ({ literal: "FILL-" + i + "-" + "y".repeat(40), sid: "cc" + i, date: "2026-11-27" })));
+const afterW15 = liveChars4(store4, EXIST4);
+ok(w15.ok && afterW15 <= 200000, "R15d 批量写入不击穿 200K（chars 继承生效）", "卷1=" + afterW15 + " rollovers=" + (w15.rollovers || 0));
+
+function liveChars4(st, id) { try { return st.readTopic(id).sentences.reduce((n, s) => n + String(s.text || "").length, 0); } catch (e) { return 0; } }
+
 let sawSeal = false;
 try {
   const rows = store3.be.db.prepare("SELECT op, topic_id, new_text, detail FROM audit WHERE op='topic.state'").all();
@@ -204,5 +238,5 @@ try {
 ok(sawSeal, "R14 封卷动作有 topic.state 审计（可回溯）");
 
 console.log("\n结果：" + R.pass + " PASS / " + R.fail + " FAIL");
-for (const d of [tmpRoot, tmp2, tmp3]) { try { fs.rmSync(d, { recursive: true, force: true }); } catch (e) {} }
+for (const d of [tmpRoot, tmp2, tmp3, tmp4]) { try { fs.rmSync(d, { recursive: true, force: true }); } catch (e) {} }
 process.exit(R.fail === 0 ? 0 : 1);

@@ -511,12 +511,23 @@ function rolloverIndexShard(store, baseTopic) {
   }
 
   // ── 写首句（在封旧卷之前，避免双失）──
+  // [4.5.40 修 P0-3] 只在**新建卷**或**目标卷还是空的**时写首句。
+  //   原实现无条件 append：若 seedTopic 命中上次已建好且 active 的卷（created:false），
+  //   会重复追加一条「> 接续自 …」，多次重入就堆一串重复首句。
   const headText = "> 接续自 " + baseTopic.id + "「" + baseTopic.name + "」（旧卷已封存为 dormant）";
-  try { store.appendSentence({ topic: target.id, text: headText, src: "index-rollover", actor: "runtime" }); }
-  catch (e) {
-    const why = "append:" + ((e && (e.code || e.message)) || String(e));
-    emit("index-rollover-fail", "step=append id=" + target.id + " base=" + baseTopic.id + " err=" + why);
-    return { ok: false, why: why };
+  let finalChars = 0;
+  try { finalChars = topicLiveChars(store, target.id); } catch (eFC) { finalChars = 0; }
+  if (wasCreated || finalChars === 0) {
+    try {
+      store.appendSentence({ topic: target.id, text: headText, src: "index-rollover", actor: "runtime" });
+      finalChars += headText.length;
+    } catch (e) {
+      const why = "append:" + ((e && (e.code || e.message)) || String(e));
+      emit("index-rollover-fail", "step=append id=" + target.id + " base=" + baseTopic.id + " err=" + why);
+      return { ok: false, why: why };
+    }
+  } else {
+    emit("index-rollover-reuse", "id=" + target.id + " chars=" + finalChars + " 复用已有卷，跳过重复首句");
   }
 
   // ── ⑤ 最后封旧卷（单步失败只告警：新卷已激活且首句已落库，下轮自然写新卷）──
@@ -528,7 +539,8 @@ function rolloverIndexShard(store, baseTopic) {
   try { store._metaSet("index.nextShard:" + baseTopic.id, target.id); } catch (e) { /* 忽略 */ }
   try { store._metaSet("index.prevShard:" + target.id, baseTopic.id); } catch (e) { /* 忽略 */ }
   emit("index-rollover", "base=" + baseTopic.id + " -> new=" + target.id + " name=" + newName + " created=" + wasCreated);
-  return { ok: true, id: target.id, name: target.name || newName, created: wasCreated };
+  // [4.5.40 修 P0-3] 回传**真实字数**，供调用方继承（原调用方硬编码 chars:0，会把已含 185K 的复用卷当空卷写穿）
+  return { ok: true, id: target.id, name: target.name || newName, created: wasCreated, chars: finalChars };
 }
 
 /**
@@ -557,14 +569,15 @@ function pickWritableLiteralTopic(store, rows) {
       try { store.setState(x.topic.id, "dormant", { actor: "runtime", reason: "index-rollover:full" }); } catch (e) { /* 忽略 */ }
     }
     const rr = rolloverIndexShard(store, sorted[0].topic);
-    return rr.ok ? { topic: { id: rr.id, name: rr.name, state: "active" }, chars: 0 } : null;
+    // [4.5.40 修 P0-3] 继承真实字数（原硬编码 0 ⇒ 复用已含 185K 的卷会被当空卷写穿 200K）
+    return rr.ok ? { topic: { id: rr.id, name: rr.name, state: "active" }, chars: Number(rr.chars) || 0 } : null;
   }
   // 无任何 active 卷（全部已封存）⇒ 以编号最大的 dormant 卷为基座开新活卷
   const dormants = allLit.filter((t) => String(t.state || "") === "dormant")
     .sort((a, b) => String(b.id).localeCompare(String(a.id)));
   if (dormants.length) {
     const rr = rolloverIndexShard(store, dormants[0]);
-    return rr.ok ? { topic: { id: rr.id, name: rr.name, state: "active" }, chars: 0 } : null;
+    return rr.ok ? { topic: { id: rr.id, name: rr.name, state: "active" }, chars: Number(rr.chars) || 0 } : null;
   }
   return null;
 }
@@ -598,7 +611,9 @@ function writeLiteralsToDb(root, entries, opts) {
           try { monitorEvent("p5", "index-rollover-fail step=midbatch base=" + (cur.topic && cur.topic.id) + " err=" + rr.why); } catch (eM) { /* 忽略 */ }
           return { ok: false, why: "rollover:" + rr.why, wrote: added, existed: existed + bad, skipped: bad + (list.length - added - existed - bad) };
         }
-        cur = { topic: { id: rr.id, name: rr.name, state: "active" }, chars: 0 };
+        // [4.5.40 修 P0-3] 继承真实字数（原 chars:0 ⇒ 若 rollover 复用了一个已含 185K 的 active 卷，
+        //   本循环会误判还有 190K 空间，一路写穿 200K 上限）
+        cur = { topic: { id: rr.id, name: rr.name, state: "active" }, chars: Number(rr.chars) || 0 };
         rollovers++;
       }
       store.appendSentence({ topic: cur.topic.id, text: text, src: "knowledge/字面量.md", actor: "runtime" });
@@ -793,7 +808,7 @@ const PS_BACKUP = BACKUP_ROOT.replace(/\//g, "\\");
 //   为什么是 3.0 而不是 2.9：本批改的是**语义与契约**（错误可见性、水位/候选口径、账本保护、单元写失败可归因），
 //   不是叠加特性；且事后证明最关键的修复（`archivePendingEntry`）**覆盖面比设计时以为的更宽**。
 //   历史：v2.8.4（T1）时版本号曾停在 2.5.6，导致"重启后无法据版本判断加载了哪份字节" ⇒ 三处版本落点必须同步。
-const PLUGIN_VERSION = "4.5.39";
+const PLUGIN_VERSION = "4.5.40";
 // v2.8.4（T1·**构建指纹**）：版本号是人写的常量，**不能**回答用户重启后最关心的那个问题——"这次重启到底加载了哪份字节？"
 //   事故背景（2026-09-18）：同步了新构建、重启后横幅仍打 `就绪 v2.5.6`，用户据此无法确认加载是否成功。
 //   ⇒ 加载时自读本文件，把 **字节数 + sha256 前 8 位** 打进就绪行；与磁盘副本一比即知新旧（只读自身，零副作用）。
@@ -3406,13 +3421,16 @@ const INDEX_ROLLOVER_LIMIT = 190000;
 // 超限治理排队参数（overlimitGovV2 开启时生效）：
 //   maxAct 保持 2：剔除 dormant+detail 后 active 超限仅 4 个，2 个/轮 × 2 轮即可收敛。
 //   ageBonus：连续 N 轮未处理的加权，确保第 3/4 名能轮转进前 2（防头部固化）。
-//   convergeStuckLimit：ratio>2 的主题若连续 N 轮 replace=0，第 N+1 轮熔断转拆。
+//   [4.5.40 修 P1-2] 原 0.35/轮 + cap 1.40 **救不了同桶高 ratio 主题压死低 ratio 主题**：
+//     同 bucket 2 时 C(ratio=4.40, stuck=0)=204.40 vs D(ratio=1.03, stuck=4)=202.43 ⇒ D 永远轮不上。
+//     改为 0.50/轮 + cap 4.00 ⇒ 任意滞留 8 轮必能反超 3.37 的 ratio 差（实测 ratio 极差 1.03~4.40）。
+//   convergeStuckLimit：ratio>2 的主题若连续 N 轮 replace/edit 均为 0 ⇒ 第 N+1 轮熔断转拆。
 //     依据：全库 sentence.replace / sentence.append = 462 / 36357 ≈ 1.27% ⇒「提炼收敛」这条路
 //     事实上从不发生，而 ratio>2 分支却在劝它"不要拆"，等于把高危主题永久冻结。
 const OVERLIMIT_CFG = Object.freeze({
   maxAct: 2,
-  ageBonusPerRound: 0.35,
-  ageBonusCap: 1.40,
+  ageBonusPerRound: 0.50,
+  ageBonusCap: 4.00,
   convergeStuckLimit: 2,
 });
 // dream 轮内拆分冲刺状态：同一主题未达标时允许把本轮额度从 2 放宽到 4。
@@ -4850,36 +4868,59 @@ function readOverLimitTrack(store, topicId) {
 }
 /**
  * 一轮 dream 结束后推进滞留轮次（**唯一写入口**）。
+ * [4.5.40 修 P0-1/P1-1] 语义重写，三条铁律：
+ *   ① **act 与 rest 分开算**：act（本轮已渲染进任务书、已获机会）⇒ stuckRounds 归零；
+ *      rest（本轮仍在等）⇒ stuckRounds +1（这是老化加速分的唯一来源）。
+ *      原实现只对 act 记账 ⇒ rest 永远 0 分、act 白涨分 ⇒ 头部焊死，与设计目标完全相反。
+ *   ② **converged 必须用实时字数**：原用渲染前快照 `x.chars`（此刻必然 > limit）判「已收敛」⇒ 恒 false（死代码）。
+ *   ③ **ratio>2 熔断计数也区分 act/rest**：只有 act（真给过机会）才该累计「给了机会却不压缩」的轮数；
+ *      rest 连机会都没有，累计它等于惩罚「没被选中」。
  * @param {object} store
- * @param {Array} rendered  本轮实际渲染进任务书的超限主题（listOverLimitTopicsFromDb 的前 N 个）
- * @param {Set<string>} written  本轮发生了写入（replace/append/delete/split/move）的主题 ID
- * @param {Map<string,number>} replaceCounts  本轮各主题的 replace 次数（用于 ratio>2 熔断判据）
+ * @param {{act:Array, rest:Array}|Array} rendered  本轮超限快照（兼容旧数组形态）
+ * @param {Set<string>} written  本轮发生了写入的主题 ID
+ * @param {Map<string,number>} replaceCounts  本轮各主题的压缩次数（replace + edit）
  */
 function bumpOverLimitTracks(store, rendered, written, replaceCounts) {
   if (!store || typeof store._metaSet !== "function") return { bumped: 0 };
   if (PLUGIN_CFG.overlimitGovV2 === false) return { bumped: 0 };
-  const list = Array.isArray(rendered) ? rendered : [];
+  // 兼容旧形态（纯数组 ⇒ 全部视为 act，不产生 rest 老化）
+  const snap = Array.isArray(rendered)
+    ? { act: rendered, rest: [] }
+    : (rendered && typeof rendered === "object" ? { act: rendered.act || [], rest: rendered.rest || [] } : { act: [], rest: [] });
   const wr = (written instanceof Set) ? written : new Set();
   const rc = (replaceCounts instanceof Map) ? replaceCounts : new Map();
   let bumped = 0;
-  for (const x of list) {
+  const write = (id, next) => {
+    try { store._metaSet(OVERLIMIT_TRACK_KEY(id), JSON.stringify(next)); bumped++; } catch (e) { /* 单条记账失败不影响其它主题 */ }
+  };
+  // ── rest：本轮没轮到 ⇒ 滞留 +1（涨分，推动下轮轮转进前 2）──
+  for (const x of snap.rest) {
     const id = String((x && x.topicId) || "");
     if (!id) continue;
     const prev = readOverLimitTrack(store, id);
-    const didWrite = wr.has(id);
+    write(id, {
+      stuckRounds: prev.stuckRounds + 1,
+      ratio2Rounds: prev.ratio2Rounds,          // 没被渲染 ⇒ 不动熔断计数
+      lastReplaceCount: 0,
+    });
+  }
+  // ── act：本轮已给机会 ⇒ 滞留归零；只累计「给了机会但没压缩」的熔断轮数 ──
+  for (const x of snap.act) {
+    const id = String((x && x.topicId) || "");
+    if (!id) continue;
+    const prev = readOverLimitTrack(store, id);
     const nReplace = Number(rc.get(id) || 0);
-    // 已收敛（本轮写过且不再超限）⇒ 清零；被渲染但没动 ⇒ 滞留 +1
-    const converged = didWrite && Number(x.chars || 0) <= Number(x.limit || 0);
-    const next = {
-      stuckRounds: converged ? 0 : (didWrite ? 0 : prev.stuckRounds + 1),
-      // ratio>2 熔断计数：只统计「本轮该主题 replace 次数为 0」的连续轮数
+    let liveChars = null;
+    try { liveChars = topicLiveChars(store, id); } catch (eLC) { liveChars = null; }
+    const limit = Number(x.limit || 0);
+    // 收敛 = 实时字数已回到本档上限内（**不能用渲染前快照 x.chars**：那一刻必然 > limit ⇒ 恒 false）
+    const converged = (liveChars != null && limit > 0) ? (liveChars <= limit) : false;
+    write(id, {
+      stuckRounds: 0,   // act 已获机会 ⇒ 滞留清零；真正推动轮转的是 rest 的累加
       ratio2Rounds: (Number(x.ratio) > 2 && nReplace === 0) ? prev.ratio2Rounds + 1 : 0,
       lastReplaceCount: nReplace,
-    };
-    try {
-      store._metaSet(OVERLIMIT_TRACK_KEY(id), JSON.stringify(next));
-      bumped++;
-    } catch (e) { /* 单条记账失败不影响其它主题 */ }
+    });
+    if (converged) { try { store._metaSet(OVERLIMIT_TRACK_KEY(id) + ".convergedAt", String(Date.now())); } catch (eCV) { /* 忽略 */ } }
   }
   return { bumped: bumped };
 }
@@ -5969,11 +6010,18 @@ function buildDreamPromptLibrary(extras) {
   const overTopics = TOPICDB.enabled ? listOverLimitTopicsFromDb(store, { limit: PROJECT_CHAR_HARD, rows: _allRows, excludeNotes: true }) : [];
   // [4.5.39] 记录本轮实际渲染进任务书的超限主题（前 MAX_ACT 个），供 settleDream 推进滞留轮次。
   //   必须在**构建任务书时**抓，不能在 settleDream 里重算（那时数据已变，抢不到"本轮渲染了谁"）。
+  // [4.5.40 修 P0-1] 原实现只存 `slice(0, maxAct)`（= 已经排进前 2 的 act），而 `rest` 里的主题
+  //   **永远进不了这个快照** ⇒ 它们的 stuckRounds 永远是 0 ⇒ 老化加分从不生效，
+  //   反而给「本轮已获机会但没动」的 act 加分 ⇒ **把前 2 名焊死在榜首，完全反向**。
+  //   现在拆成 act / rest 两份：act = 本轮已给机会（stuck 归零，只累计 ratio2 熔断）；
+  //   rest = 本轮仍在等（stuck +1，涨分推动下轮轮转进前 2）。
   try {
-    DREAM_LAST_RENDERED_OVERLIMIT = overTopics.slice(0, OVERLIMIT_CFG.maxAct).map((x) => ({
-      topicId: x.topicId, chars: x.chars, limit: x.limit, ratio: x.ratio,
-    }));
-  } catch (eRL) { DREAM_LAST_RENDERED_OVERLIMIT = []; }
+    const _pick = (x) => ({ topicId: x.topicId, chars: x.chars, limit: x.limit, ratio: x.ratio });
+    DREAM_LAST_RENDERED_OVERLIMIT = {
+      act: overTopics.slice(0, OVERLIMIT_CFG.maxAct).map(_pick),
+      rest: overTopics.slice(OVERLIMIT_CFG.maxAct).map(_pick),
+    };
+  } catch (eRL) { DREAM_LAST_RENDERED_OVERLIMIT = { act: [], rest: [] }; }
   let candTopics = [];
   try {
     // [CRA A+][2026-11-03] 候选主题改为「按最近变更排序」并排除自动索引类主题。
@@ -6377,7 +6425,8 @@ function renderOverLimitTopicsForPrompt(topicList, store) {
       ? "用 memory_split_topic({ topic, name, sentence_ids }) 按语义分片，**直接传 memory_read 行首的 [#id]，不要抄写原文**"
       : "用 memory_split_topic({ topic, name, sentence_texts }) 按语义分片（原文逐字）";
     // [4.5.39] project 容器单点提示（52 个 project 里只有 1 个超限，不加全局规则）
-    if (t0.level === "project") {
+    // [4.5.40 修 P2-2] 补 _useV2 守卫：开关关闭时该分支也必须逐字回退 4.5.38 文案
+    if (_useV2 && t0.level === "project") {
       txt += head + "该主题是 **project 容器节点**（level=project），本不该承载明细正文。"
         + "优先把它自己的流水下沉到旗下语义对口的 detail 子主题："
         + "先 memory_read 看子主题清单，再用 memory_move_sentences({ source, target, sentence_ids }) 下沉；"
@@ -21764,13 +21813,23 @@ compatOn(ctx, "session/event", (session, event) => {
    // 分级容错策略（不靠 updatedAt 一刀切，那样活跃大主题会活锁）：
    //   · 少量并发软删（≤20% 且都能在 deleted.index 里查到）⇒ 剔除后按剩余 id 继续，回传 skippedDriftedIds；
    //   · 出现"查无此人"的 id（LLM 幻觉/抄错）或漂移 >20% 或剔完没剩 ⇒ fail-closed 中止，要求重新 read。
-   function resolveIdsWithDriftGuard(store, topicId, rawIds, sents) {
+   // [4.5.40 修 P1-4] `dstLiveSet`：目标主题当前 live 句 id 集合。
+   //   用途：`memory_move_sentences` 分批搬时，第一批搬走的句子已不在源主题、也不在 deleted.index
+   //   （moveSentence 改 topic_id 而非软删）⇒ 会被误判成「幻觉 id」整批拒绝。
+   //   传入 dstLiveSet 后，这类 id 归入 `alreadyInTarget` 放行，搬剩余有效 id。
+   //   ⚠ 仅 move 场景传；**split 场景不传**（split 的目标主题是新建的，不存在"已在目标里"，必须 fail-closed）。
+   function resolveIdsWithDriftGuard(store, topicId, rawIds, sents, dstLiveSet) {
      const uniq = [...new Set((rawIds || []).map((x) => String(x == null ? "" : x).trim().replace(/^#/, "")).filter(Boolean))];
      if (!uniq.length) return { ok: false, code: "BAD_ARG", message: "sentence_ids 不能为空" };
      const liveSet = new Set((sents || []).map((s) => String(s.id)));
-     const validIds = [], missing = [];
-     for (const id of uniq) { if (liveSet.has(id)) validIds.push(id); else missing.push(id); }
-     if (!missing.length) return { ok: true, validIds: validIds, skippedDriftedIds: [] };
+     const dstSet = (dstLiveSet instanceof Set) ? dstLiveSet : new Set();
+     const validIds = [], missing = [], alreadyInTarget = [];
+     for (const id of uniq) {
+       if (liveSet.has(id)) validIds.push(id);
+       else if (dstSet.has(id)) alreadyInTarget.push(id);   // 已在目标里 ⇒ 幂等跳过，不算漂移
+       else missing.push(id);
+     }
+     if (!missing.length) return { ok: true, validIds: validIds, skippedDriftedIds: [], alreadyInTarget: alreadyInTarget };
      // 区分「真实并发软删」vs「幻觉编造 id」：前者能在 deleted.index 里查到
      let deletedSet = new Set();
      try {
@@ -21791,7 +21850,7 @@ compatOn(ctx, "session/event", (session, event) => {
          unknownIds: unknownIds, driftRatio: Number(driftRatio.toFixed(2)),
        };
      }
-     return { ok: true, validIds: validIds, skippedDriftedIds: missing };
+     return { ok: true, validIds: validIds, skippedDriftedIds: missing, alreadyInTarget: alreadyInTarget };
    }
 
    // ═══ [dream 语义分片][2026-11-03] memory_split_topic：dream 专用，按语义把指定句子拆到新主题 ═══
@@ -22016,11 +22075,20 @@ compatOn(ctx, "session/event", (session, event) => {
                  const dD = isDailyMemoryTopic(store, String(rd.id));
                  if (dD && dD.readonly) return JSON.stringify({ ok: false, code: "DAILY_MEMORY_READONLY", message: "「" + String(rd.name) + "」属于日记忆只读族，不能作为迁移目标" });
                } catch (eDd) { /* 同上 */ }
-               // ③ 漂移守卫（与 split 共用）
+               // ③ 漂移守卫（与 split 共用；**这里额外传目标 live 集**：
+               //    第一批已搬过去的句子不在源主题、也不在 deleted.index ⇒ 不传会被误判成幻觉 id 整批拒绝）
                const sentsS = (rs && rs.sentences) || [];
                if (!sentsS.length) return JSON.stringify({ ok: false, code: "EMPTY_TOPIC", message: "源主题没有正文句子" });
-               const dr = resolveIdsWithDriftGuard(store, rs.id, a.sentence_ids, sentsS);
+               const dstLiveSet = new Set(((rd && rd.sentences) || []).map((s) => String(s.id)));
+               const dr = resolveIdsWithDriftGuard(store, rs.id, a.sentence_ids, sentsS, dstLiveSet);
                if (!dr.ok) return JSON.stringify(dr);
+               if (!dr.validIds.length) {
+                 return JSON.stringify({
+                   ok: true, source: rs.id, target: rd.id, moved: 0, movedChars: 0, alreadyMoved: true,
+                   alreadyInTarget: dr.alreadyInTarget || [],
+                   note: "这些句子此前已全部下沉到该目标主题（幂等命中），本次无需迁移。",
+                 });
+               }
                // ④ 执行（actor=runtime：dream 本身无 split 权限，由插件代执行）
                const r = store.moveSentences(rs.id, rd.id, {
                  sentenceIds: dr.validIds.map(String), actor: "runtime",
@@ -22355,16 +22423,28 @@ if (toolSvc !== undefined && typeof toolSvc.register === "function") {
             if (!Array.isArray(patches)) return JSON.stringify({ ok: false, mode: "bad-schema", wrote: 0, errors: ["参数必须是 { patches: [...] } 数组"] });
             const r = applyPatches(patches, { allowDangling: !!(args && typeof args === "object" && !Array.isArray(args) && args.allowDangling === true), agent: (exec && exec.agent) || null });   // v2.6.4：指针闭合校验的显式逃生口 + [task-55] 调用方身份（闸1 判据）
             if (r.ok && r.wrote > 0) LAST_DREAM_WROTE_AT = Date.now();
-            // [4.5.39] 记录本轮写入轨迹（供 settleDream 推进滞留轮次 + ratio>2 熔断判据）
+            // [4.5.40 修 P0-2] 记录本轮写入轨迹（供 settleDream 推进滞留轮次 + ratio>2 熔断判据）
+            //   ⚠ 原实现读 `r.applied[i].topicId` —— **applied 是字符串数组**（形如 `"topic:T-0390(replace 逐句 diff −3/+1)"`），
+            //     对它取 .topicId 恒 undefined ⇒ 100% 被 `if (!_tid) continue` 静默跳过 ⇒ DREAM_ROUND_REPLACE 永远空 ⇒ 2 轮后必然误熔断。
+            //   正解：`applyDreamPatchesToDb` 内部**已经**在维护 `topicHits`（Set<topicId>，每一处成功写入都 add）
+            //     并把它挂在返回体 `topicIds` 上 ⇒ 直接复用，无需解析字符串。
+            //   仍缺的一项：动作类型（replace vs edit）。从 `applied` 的**后缀标记**判定（这是它唯一可靠的语义）：
+            //     `(replace 逐句 diff …)` / `(edit→replaceSentence)` / `(edit→append+delete)` 都算「压缩提炼」。
+            //     说明：applied 里的前缀是 `v.rel`（导出视图路径）或 `topic:<ref>`，**不含 topicId**，
+            //     所以不能靠正则从字符串里捞 T-xxxx（审计建议的这条路走不通）。
             try {
               if (r && r.ok && r.wrote > 0) {
-                const _acts = Array.isArray(r.details) ? r.details : (Array.isArray(r.applied) ? r.applied : []);
-                for (const _a of _acts) {
-                  const _tid = String((_a && (_a.topicId || _a.topic || _a.target)) || "");
-                  if (!_tid) continue;
-                  DREAM_ROUND_WRITTEN.add(_tid);
-                  if (String((_a && (_a.action || _a.op)) || "") === "replace") {
-                    DREAM_ROUND_REPLACE.set(_tid, (DREAM_ROUND_REPLACE.get(_tid) || 0) + 1);
+                const _ids = (Array.isArray(r.topicIds) && r.topicIds.length)
+                  ? r.topicIds.map(String)
+                  : (Array.isArray(r.topicId) ? r.topicId.map(String) : (r.topicId ? [String(r.topicId)] : []));
+                for (const _tid of _ids) { if (_tid) DREAM_ROUND_WRITTEN.add(_tid); }
+                // 压缩类动作计数：只统计真正改写内容的动作（replace / edit）
+                const _compressN = (Array.isArray(r.applied) ? r.applied : [])
+                  .filter((s) => /\((?:replace|edit)/.test(String(s || ""))).length;
+                if (_compressN > 0 && _ids.length) {
+                  // 无法逐主题精确归因时，按「每个本轮写入主题各 +1」保守计（宁可少熔断，不误熔断）
+                  for (const _tid of _ids) {
+                    DREAM_ROUND_REPLACE.set(_tid, (DREAM_ROUND_REPLACE.get(_tid) || 0) + _compressN);
                   }
                 }
               }
@@ -24045,13 +24125,17 @@ lessonFeedText + "\n" +
             //   放在这里而不是 listOverLimitTopicsFromDb 读路径：读路径被健康体检 + 任务书构建
             //   各调一次，在里面写会把轮数翻倍。
             try {
-              if (TOPICDB.enabled && TOPICDB.store && DREAM_LAST_RENDERED_OVERLIMIT.length) {
-                const _bt = bumpOverLimitTracks(TOPICDB.store, DREAM_LAST_RENDERED_OVERLIMIT, DREAM_ROUND_WRITTEN, DREAM_ROUND_REPLACE);
+              // [4.5.40 修 P0-1] 快照已改为 {act, rest} 结构 ⇒ 用 act/rest 判空，并分别统计
+              const _snapOL = (DREAM_LAST_RENDERED_OVERLIMIT && !Array.isArray(DREAM_LAST_RENDERED_OVERLIMIT))
+                ? DREAM_LAST_RENDERED_OVERLIMIT : { act: [], rest: Array.isArray(DREAM_LAST_RENDERED_OVERLIMIT) ? DREAM_LAST_RENDERED_OVERLIMIT : [] };
+              if (TOPICDB.enabled && TOPICDB.store && (_snapOL.act.length || _snapOL.rest.length)) {
+                const _bt = bumpOverLimitTracks(TOPICDB.store, _snapOL, DREAM_ROUND_WRITTEN, DREAM_ROUND_REPLACE);
                 if (_bt.bumped) {
                   try {
                     monitorEvent("dream", "overlimit-track bumped=" + _bt.bumped
                       + " written=" + DREAM_ROUND_WRITTEN.size
-                      + " rendered=" + DREAM_LAST_RENDERED_OVERLIMIT.map((x) => x.topicId).join("/"));
+                      + " act=" + _snapOL.act.map((x) => x.topicId).join("/")
+                      + " rest=" + _snapOL.rest.map((x) => x.topicId).join("/"));
                   } catch (eM) { /* 监控失败不影响结算 */ }
                 }
               }

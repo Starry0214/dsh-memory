@@ -51,8 +51,11 @@ ok(/name: "memory_review_topic"/.test(src), "A1 工具已注册");
 ok(/verdict: \{ type: "string", enum: \["keep", "merge"\]/.test(src), "A2 verdict 枚举 keep|merge");
 ok(/into: \{ type: "string", description: "verdict=merge 必填/.test(src), "A3 into 参数（merge 必填）");
 ok(/【仅 dream 整合子代理】裁决 needs_review/.test(src), "A4 描述标明仅 dream 可用");
-// [4.5.39] 精确串断言改为语义断言（加入 memory_move_sentences 后不再失配）
-ok(/toolName !== "memory_split_topic"/.test(src) && /toolName !== "memory_review_topic"/.test(src), "B pre-execute 闸覆盖 review（与 split 同闸）");
+// [4.5.40 修 P1-5] 回到「同一条 if 守卫」的强断言（上一版松散断言保护力不足），并剥注释防误匹配
+ok((() => {
+  const stripped = src.replace(/\/\*[\s\S]*?\*\//g, "").split("\n").map((l) => l.replace(/^\s*\/\/.*$/, "")).join("\n");
+  return /if\s*\([^)\n]*toolName\s*!==\s*"memory_split_topic"[^)\n]*toolName\s*!==\s*"memory_review_topic"[^)\n]*\)\s*return\s+next\(\)/.test(stripped);
+})(), "B pre-execute 闸覆盖 review（与 split 同一条 if 守卫）");
 ok(/memory_review_topic 仅 dream 整合子代理可用/.test(src), "C 工具内二次身份闸 DREAM_ONLY");
 ok(/DREAM_REVIEW_ROUND >= 6/.test(src) && /DREAM_REVIEW_ROUND = 0;/.test(src), "D 单轮上限 6 且每轮清零");
 ok(/code: "MERGE_OVERFLOW"/.test(src) && /dstChars \+ addChars > limitM/.test(src), "E 容量闸按本档上限");
