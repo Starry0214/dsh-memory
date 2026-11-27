@@ -10,6 +10,99 @@
 > 架构与设计决策另见 [设计文档.md](设计文档.md)。
 > （注：v2.4.1~v2.5.4 的逐版变更史记录于记忆库 knowledge/MEMORY-dsh-memory-v2.5.x-合并维护与dream修复.md 及 tools/记忆插件.md，本文件自 v2.5.5 起恢复同步。）
 
+## v4.5.44（2026-11-27）：**修 dream「未落盘」误判 —— 部分冲突导致整轮写入被判失败**
+
+> 第二次真机 dream 后发现的。报告说「未通过 memory_dream_patch 写入任何文件」，
+> 但 audit 表里明明有 **10 次 `sentence.append` + 1 次 `sentence.delete`** 全部成功。
+> 写入是真的，判定是假的。
+
+### 现场证据（2026-11-27 23:14）
+
+```
+audit 表 23:14:40~41：
+  10 × sentence.append  T-0172/T-0653/T-0273/T-0043/T-0010/T-0080/T-0230/T-0279/T-0271/T-0018
+   1 × sentence.delete  T-0390 (dreamPatchDelete=true)
+  → 全部成功，无回滚记录，内容是高质量技术结论（Word 表格三件套 / delete-guard 变量名坑 /
+    政务云防火墙真相 / 4.5.42+4.5.43 验证结果 …）
+
+monitor 却记：
+  23:15:36  dream  overlimit-track bumped=4 written=0 act=T-0390/T-0279 rest=T-0653/T-0271
+  23:15:36  note   compact-skip T-0774/T-0732/T-0769/T-0770/T-0692/T-0756/T-0762/T-0752/T-0611/T-0761
+                  doneOk=false（本轮未成功落盘）  ← 10 个笔记主题全跳过
+  23:15:36  note   dream-compact parsed=1 ok=0 fail=10
+```
+
+### 根因（排除法闭环）
+
+```
+L22523  if (r.ok && r.wrote > 0) LAST_DREAM_WROTE_AT = Date.now();
+L22532  if (r && r.ok && r.wrote > 0) { …采集写入主题… }
+L24169  let doneOk = LAST_DREAM_WROTE_AT >= startedAt;
+L16199  ok: conflicts.length === 0        ← dbReturn 的严格判据
+```
+
+观测到 `written=0` **且** `doneOk=false` ⇒ 那两个门必未进。
+而 `wrote ≥ 11 > 0`（10 append + 1 delete 实打实落库）
+⇒ **必然 `r.ok === false`** ⇒ `conflicts` 非空。
+
+即：**同批里有条目冲突（被回滚、零改动、无 audit 记录），把整轮的 `ok` 拉成 false，
+于是「已写 11 处」被当成「什么都没写」。**
+
+> 我在排查中一度从「audit 表没有回滚记录」推出「没有 conflicts」——那是**漏洞推论**：
+> 冲突条目本来就被回滚，不会产生 audit 记录。正确说法是「这 10 条不是 conflict，
+> 但**不能排除**另有条目 conflict」。靠排除法才闭环。
+
+### 这一误判的实际代价
+
+| 后果 | 说明 |
+|---|---|
+| **笔记收敛被整批跳过** | 10 个笔记主题全 `compact-skip` —— 本该提炼进长期库的内容没进去 |
+| **2 小时后重试** | 置 `lastFailAt`，白跑一轮（数万 tokens） |
+| **熔断拿不到真实数据** | `overlimit-track written=0` ⇒ 4.5.41 的熔断判据（按主题字数降幅）看到「本轮零写入」⇒ 熔断实际失效 |
+| **报告说谎** | 「未通过 memory_dream_patch 写入任何文件」与事实相反 |
+
+### 修法：把「整批是否全成功」与「有没有实际落盘」彻底分开
+
+`ok` 保留严格语义（G1 断言守住：**不把部分成功伪装成全成功**），但落盘判定与轨迹采集只看 `wrote`：
+
+```js
+// ① 时间戳门（L22523）
+- if (r.ok && r.wrote > 0) LAST_DREAM_WROTE_AT = Date.now();
++ if (Number(r && r.wrote) > 0) LAST_DREAM_WROTE_AT = Date.now();
+
+// ② 轨迹采集门（L22532）
+- if (r && r.ok && r.wrote > 0) { … }
++ if (r && Number(r.wrote) > 0) { … }
+
+// ③ topicIds 空时从 applied 标签兜底（防 md 通道/老路径丢轨迹）
++ if (!DREAM_ROUND_WRITTEN.size) {
++   for (const _a of (Array.isArray(r.applied) ? r.applied : [])) {
++     const _m = /^topic:(T-\d+)/.exec(String(_a));
++     if (_m) DREAM_ROUND_WRITTEN.add(_m[1]);
++   }
++ }
+```
+
+**④ 报告措辞按实际落盘数分档**（`_wroteTopicsSnap` 在 `clear()` **之前**快照，随 patch 下发 `wroteTopics`）：
+
+- 有落盘 ⇒ 「dream 整合**部分落盘**（已写 N 处；同批另有条目失败被回滚）——2 小时后自动重试补漏。（本轮落盘主题：…）」
+- 真零落盘 ⇒ 「dream 整合未落盘（未通过 memory_dream_patch 写入任何**内容**）」
+
+`cwarn` 同步分档。
+
+> 作者其实早在 split（`L22090`）与 review（`L22273`）路径单独设过 `LAST_DREAM_WROTE_AT`，
+> 注释明写「只拆分/只裁决的一轮也算有落盘，否则 settleDream 判失败 → 2h 重试死循环」——
+> **唯独 append/edit/replace 主路径漏了这层处理**。本版补上。
+
+### 门禁
+
+新增 `_dream-doneok-selftest` **15/0**（源码静态断言）：
+A1/A2 时间戳门只看 `wrote>0`；B1/B2 采集门同；C1/C2 `applied` 兜底解析且不覆盖已有值；
+D1 快照在 `clear()` 之前；D2 patch 带 `wroteTopics`；E1~E3 / F1~F2 措辞分档；
+**G1 `dbReturn.ok` 仍严格**（防止把部分成功伪装成全成功）；H1 split/review 既有时间戳未破坏（共 6 处）。
+
+4 个基线红门不变，新增 0。
+
 ## v4.5.43（2026-11-27）：**字面量通道复活 —— 检查点归档流程重新主动沉淀**
 
 > 承接 4.5.42 的发现（字面量通道自 v4.5.0 起是死代码）。用户拍板：字面量应由**检查点归档流程主动沉淀**，

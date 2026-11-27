@@ -828,7 +828,7 @@ const PS_BACKUP = BACKUP_ROOT.replace(/\//g, "\\");
 //   为什么是 3.0 而不是 2.9：本批改的是**语义与契约**（错误可见性、水位/候选口径、账本保护、单元写失败可归因），
 //   不是叠加特性；且事后证明最关键的修复（`archivePendingEntry`）**覆盖面比设计时以为的更宽**。
 //   历史：v2.8.4（T1）时版本号曾停在 2.5.6，导致"重启后无法据版本判断加载了哪份字节" ⇒ 三处版本落点必须同步。
-const PLUGIN_VERSION = "4.5.43";
+const PLUGIN_VERSION = "4.5.44";
 // v2.8.4（T1·**构建指纹**）：版本号是人写的常量，**不能**回答用户重启后最关心的那个问题——"这次重启到底加载了哪份字节？"
 //   事故背景（2026-09-18）：同步了新构建、重启后横幅仍打 `就绪 v2.5.6`，用户据此无法确认加载是否成功。
 //   ⇒ 加载时自读本文件，把 **字节数 + sha256 前 8 位** 打进就绪行；与磁盘副本一比即知新旧（只读自身，零副作用）。
@@ -21045,8 +21045,9 @@ compatOn(ctx, "tools/result", (exec, result) => {
 //     ⚠ 我第一版拆除时把它整条删了——那是**判断错误**：名单拆空后闸的行为＝"主代理一律拒绝"，是**有意义的行为**
 //     而非死代码；删掉等于退回"描述即权限"，而那正是 v2.6.9 加这道闸要解决的问题（其注释原文）。
 //   ②动机不变：全文件无调用方权限检查；描述层约束已被证明不生效。
-//   ③为什么不能开给主代理：本工具 execute 内有 `if (r.ok && r.wrote > 0) LAST_DREAM_WROTE_AT = Date.now();`
+//   ③为什么不能开给主代理：本工具 execute 内有 `if (Number(r && r.wrote) > 0) LAST_DREAM_WROTE_AT = Date.now();`
 //     —— 该时间戳参与 dream settle 的 `doneOk` 判定；主代理随手写入会**伪造"本轮已落盘"**，`dreamed` 账本同理。
+//     （[4.5.44] 该门已从 `r.ok && r.wrote>0` 放宽为只看 `wrote>0`，语义仍是「有落盘」；本条拒绝理由不受影响。）
 //   ④必须独立注册：D2 熔断处理器首行 `brkLevel < 2` 早退会短路，塞进去=静默失效（v2.6.8 工程席必改②）。
 //   ⑤签名 (exec, next)：首参**就是** exec（`ToolExecution{name, arguments, agent, signal}`）；写成 `{agent, exec}` 会双 undefined。
 compatOn(ctx, "tools/pre-execute", async (exec, next) => {
@@ -22520,7 +22521,16 @@ if (toolSvc !== undefined && typeof toolSvc.register === "function") {
             } catch (e) {}
             if (!Array.isArray(patches)) return JSON.stringify({ ok: false, mode: "bad-schema", wrote: 0, errors: ["参数必须是 { patches: [...] } 数组"] });
             const r = applyPatches(patches, { allowDangling: !!(args && typeof args === "object" && !Array.isArray(args) && args.allowDangling === true), agent: (exec && exec.agent) || null });   // v2.6.4：指针闭合校验的显式逃生口 + [task-55] 调用方身份（闸1 判据）
-            if (r.ok && r.wrote > 0) LAST_DREAM_WROTE_AT = Date.now();
+            // [4.5.44 修 ★误判] 「整批严格成功」与「有实际落盘」必须分开：
+            //   原文 `if (r.ok && r.wrote > 0)` 把「任一条冲突 ⇒ ok=false」升级成「整轮零落盘」，
+            //   真机实证 2026-11-27 23:14：10 条 append + 1 条 delete 全部成功落库（audit 有记录），
+            //   但因同批另有 conflict 致 ok=false ⇒ LAST_DREAM_WROTE_AT 不更新
+            //   ⇒ settleDream 判 doneOk=false ⇒ 10 个笔记主题全 compact-skip（笔记收敛被整批跳过）、
+            //     置 lastFailAt 2h 重试、overlimit-track written=0（熔断拿不到真实写入数据）。
+            //   正确语义：只要 wrote>0 就是「本轮有落盘」；ok 只用于「是否有条目失败」的措辞与后续提示。
+            //   作者在 split（L22090）/ review（L22273）路径早就单独设过时间戳，注释明写
+            //   「只拆分/只裁决的一轮也算有落盘，否则 settleDream 判失败 → 2h 重试死循环」——主路径漏了这层。
+            if (Number(r && r.wrote) > 0) LAST_DREAM_WROTE_AT = Date.now();
             // [4.5.40 修 P0-2] 记录本轮写入的主题（供 settleDream 统计 written 数）。
             //   ⚠ 原实现读 `r.applied[i].topicId` —— **applied 是字符串数组**（`"topic:T-0390(replace 逐句 diff −3/+1)"`），
             //     取 .topicId 恒 undefined ⇒ 100% 静默跳过。改用返回体已有的 `r.topicIds`（内部 topicHits 一直在维护）。
@@ -22529,11 +22539,23 @@ if (toolSvc !== undefined && typeof toolSvc.register === "function") {
             //   现在熔断判据改为「该主题自身字数净减 ≥10%」（见 bumpOverLimitTracks），
             //   完全不需要动作类型 ⇒ 不再采集，也不再需要 DREAM_ROUND_REPLACE。零契约风险（不动 applyDreamPatchesToDb）。
             try {
-              if (r && r.ok && r.wrote > 0) {
+              // [4.5.44 修 ★误判] 采集门同步放宽：原 `r && r.ok && r.wrote > 0` 在「部分冲突」时
+              //   连写入轨迹都丢弃 ⇒ DREAM_ROUND_WRITTEN 空 ⇒ overlimit-track 见 written=0
+              //   ⇒ 4.5.41 的熔断判据（按主题字数降幅）拿不到「本轮写过谁」⇒ 熔断实际失效。
+              //   改为只看 wrote>0：写了就算写过，与整批是否全成功无关。
+              if (r && Number(r.wrote) > 0) {
                 const _ids = (Array.isArray(r.topicIds) && r.topicIds.length)
                   ? r.topicIds.map(String)
                   : (Array.isArray(r.topicId) ? r.topicId.map(String) : (r.topicId ? [String(r.topicId)] : []));
                 for (const _tid of _ids) { if (_tid) DREAM_ROUND_WRITTEN.add(_tid); }
+                // 兜底：内部返回体没给 topicIds（如 md 通道 / 老路径）时，从 applied 标签解析 `topic:<ref>`
+                //   —— applied 形如 "topic:T-0390(replace 逐句 diff −3/+1)"，正则取 T-\d+ 即可。
+                if (!DREAM_ROUND_WRITTEN.size) {
+                  for (const _a of (Array.isArray(r.applied) ? r.applied : [])) {
+                    const _m = /^topic:(T-\d+)/.exec(String(_a));
+                    if (_m) DREAM_ROUND_WRITTEN.add(_m[1]);
+                  }
+                }
               }
             } catch (eTR1) { /* 轨迹采集失败不影响写入 */ }
             // [topicdb] v3.5.1（task-10 B2）→ [task-43 P3] 语义已升级：flag 开时 patch **直接写主题库**；
@@ -23525,7 +23547,17 @@ if (toolSvc !== undefined && typeof toolSvc.register === "function") {
       if (patch && (patch.status === "running" || patch.reason)) { line = "已发起 dream 整合（后台子代理，物理写守卫保留）：整合已启动，进度实时同步到本会话。"; tStat = "running"; }   // v2.5.4(B): running 纳入即时落表通道——管线后台化后「已发起」是用户唯一即时反馈；terminal 保持 false（禁止 followup 开核验回合），notice 通道本身零唤醒、不限流
       else if (patch && patch.status === "done") { line = "dream 整合完成：" + (patch.summary || "已落盘") + (patch.tokens ? "（消耗 " + patch.tokens + "）" : "") + _relsTxt; terminal = true; tStat = "done"; }
       else if (patch && patch.status === "skipped") { line = "dream 整合空轮跳过（无候选会话/无超限文件/无待沉淀条目/无待提炼笔记——记忆库已稳定，无需整合）"; terminal = true; tStat = "skipped"; }
-      else if (patch && patch.status === "stopped:incomplete") { line = "dream 整合未完全落盘（未通过 memory_dream_patch 写入任何文件）——2 小时后自动重试。" + (_rels.length ? _relsTxt : ""); terminal = true; tStat = "stopped"; }
+      // [4.5.44 修 ★误判] stopped:incomplete 原文写死「未通过 memory_dream_patch 写入任何文件」——
+      //   与事实相反的情形：同批有冲突致 doneOk=false，但 **wrote>0 实际写了 10+ 处**
+      //   （真机 2026-11-27 23:14 实证：10 append + 1 delete 全部落库，报告却说"未写入任何文件"）。
+      //   改为按事实源分档：有落盘 → 说明"部分失败但已落盘 N 处"；真零落盘 → 才说"未写入任何文件"。
+      else if (patch && patch.status === "stopped:incomplete") {
+        const _w = Number((patch && patch.wroteTopics) || 0) || (_topicsHit.length + _rels.length);
+        line = (_w > 0)
+          ? ("dream 整合部分落盘（已写 " + _w + " 处；同批另有条目失败被回滚）——2 小时后自动重试补漏。" + _relsTxt)
+          : ("dream 整合未落盘（未通过 memory_dream_patch 写入任何内容）——2 小时后自动重试。");
+        terminal = true; tStat = "stopped";
+      }
       else if (patch && patch.status === "failed") { line = "dream 整合失败：" + (patch.error || "未知错误"); terminal = true; tStat = "failed"; }
       else if (patch && patch.steps) { line = "dream 整合进行中：第 " + patch.steps + " 步（上次工具 " + patch.lastTool + "，" + (patch.elapsedMin || 0) + " 分钟）"; }
       else if (patch && patch.health) { line = "dream 整合验收提示：" + patch.health; }
@@ -24231,6 +24263,9 @@ lessonFeedText + "\n" +
               }
             } catch (eTR) { cwarn("[dsh-memory] [4.5.39] 超限轮次记账异常（不影响结算）：", (eTR && eTR.message) || String(eTR)); }
             // 轮内状态清零（无论上面成功与否）
+            //   [4.5.44] 清零前先快照「本轮写过哪些主题」——DREAM_PATCH 在清零之后才发，
+            //   转播文案要据此区分「部分落盘」与「真零落盘」（真机 23:14 实证报告措辞与事实相反）。
+            const _wroteTopicsSnap = (DREAM_ROUND_WRITTEN && typeof DREAM_ROUND_WRITTEN.size === "number") ? DREAM_ROUND_WRITTEN.size : 0;
             try { DREAM_LAST_RENDERED_OVERLIMIT = { act: [], rest: [] }; DREAM_ROUND_WRITTEN.clear(); DREAM_SPLIT_LAST_TOPIC = ""; } catch (eClr) { /* 忽略 */ }
 
             // [P3-3 记账][2026-11-02] dream 一轮的真实消耗入账（u/startedAt/doneOk 全现成）。
@@ -24263,7 +24298,8 @@ lessonFeedText + "\n" +
                 durMin: u ? u.durMin : Math.round(((Date.now() - startedAt) / 60000) * 10) / 10,
                 tokens: (u && u.usageEmpty !== true) ? ("totalIn " + (u.totalIn || u.input) + " (cache " + u.cache + ") / out " + u.output) : null,
                 summary: tidyTruncatedMarkdown(outText.slice(0, 200) + (outText.length > 200 ? "…" : "")),
-                writtenRels: _wr
+                writtenRels: _wr,
+                wroteTopics: _wroteTopicsSnap   // [4.5.44] 转播文案据此区分「部分落盘」/「真零落盘」
               });
             }
             const settleListener = DREAM_LISTENER;   // v2.4.16: 结算转播用——done 已转播后主流程立即置 null，先捕获再结算
@@ -24275,7 +24311,13 @@ lessonFeedText + "\n" +
             const st = readIntegrateState() || {};
             st.lastIntegrateAt = Date.now();
             if (doneOk) { st.lastSuccessAt = Date.now(); st.integrateCount = (st.integrateCount || 0) + 1; delete st.lastFailAt; recordDreamedHashes(st); } // v2.3.3: 成功轮必须清除 lastFailAt，否则残留触发 2h 无限重试（每次烧数万 tokens）；v2.3.4: 成功即记全量 hash——下次只读内容变更过的
-            else { st.lastFailAt = Date.now(); cwarn("[dsh-memory] 本次整合未通过 memory_dream_patch 落盘任何文件——2 小时后自动重试，请关注 progress.health"); }
+            // [4.5.44 修 ★误判] 措辞按实际落盘数分档（原写死"未落盘任何文件"，在「有冲突但已写 N 处」时说谎）。
+            else {
+              st.lastFailAt = Date.now();
+              cwarn(_wroteTopicsSnap > 0
+                ? "[dsh-memory] 本次整合部分落盘（已写 " + _wroteTopicsSnap + " 个主题；同批另有条目失败被回滚）——2 小时后自动重试补漏，请关注 progress.health"
+                : "[dsh-memory] 本次整合未通过 memory_dream_patch 落盘任何内容——2 小时后自动重试，请关注 progress.health");
+            }
             // [时效纪律 2026-11-04] 成功轮顺带刷新「结论时效索引」（库内机械扫描，零 token、恒 1 句、内容没变不写）。
             //   放在这里而不是 dream 任务书里：机械活不该让模型干（它只会漏），且不占 dream 预算。
             if (doneOk) {
