@@ -389,11 +389,21 @@ export class MemoryStore {
   // ======================================================================
   topics() {
     const at = this.nowMs();
-    const dv = (this.be && typeof this.be.dataVersion === 'function') ? this.be.dataVersion() : -1;
-    // 只在后端提供 dataVersion 且不在活跃事务内时命中快照；按 10s 时间片对齐以兼容时钟推进测试
-    const cacheKey = (dv >= 0 && this._txDepth === 0) ? `${dv}:${this._writeEpoch}:${Math.floor(at / 10000)}` : null;
+    const beVer = (this.be && typeof this.be.cacheVersion === 'function')
+      ? this.be.cacheVersion()
+      : ((this.be && typeof this.be.dataVersion === 'function') ? String(this.be.dataVersion()) : null);
+    // [opt-4.5.45] 后端联合版本(data_version + _localWriteEpoch) + store写计数 + 天桶(对齐 daysInState)，0ms 失效且不依赖 10s 时间片
+    const cacheKey = (beVer != null && this._txDepth === 0) ? `${beVer}:${this._writeEpoch}:${Math.floor(at / 86400000)}` : null;
     if (cacheKey && this._topicsCache && this._topicsCache.key === cacheKey) {
-      return this._topicsCache.rows.map((r) => ({ ...r }));
+      return this._topicsCache.rows.map((r) => ({
+        ...r,
+        aliases: Array.isArray(r.aliases) ? r.aliases.slice() : [],
+        triggers: Array.isArray(r.triggers) ? r.triggers.slice() : [],
+        activeTriggers: Array.isArray(r.activeTriggers) ? r.activeTriggers.slice() : [],
+        genericTriggers: Array.isArray(r.genericTriggers) ? r.genericTriggers.slice() : [],
+        effectiveTriggers: Array.isArray(r.effectiveTriggers) ? r.effectiveTriggers.slice() : [],
+        retiredTriggers: Array.isArray(r.retiredTriggers) ? r.retiredTriggers.slice() : [],
+      }));
     }
     const rows0 = this.be.listTopics();
     // [perf 2026-11-09] 单遍批量读：①全量 meta 一次（_metaOverride）②全库句子一条 SQL 分组（_liveSentencesByTopic）。
@@ -460,7 +470,18 @@ export class MemoryStore {
         promoteWrites: this._promoteWrites(t),
       };
     });
-    if (cacheKey) this._topicsCache = { key: cacheKey, rows: out };
+    if (cacheKey) {
+      this._topicsCache = { key: cacheKey, rows: out };
+      return out.map((r) => ({
+        ...r,
+        aliases: Array.isArray(r.aliases) ? r.aliases.slice() : [],
+        triggers: Array.isArray(r.triggers) ? r.triggers.slice() : [],
+        activeTriggers: Array.isArray(r.activeTriggers) ? r.activeTriggers.slice() : [],
+        genericTriggers: Array.isArray(r.genericTriggers) ? r.genericTriggers.slice() : [],
+        effectiveTriggers: Array.isArray(r.effectiveTriggers) ? r.effectiveTriggers.slice() : [],
+        retiredTriggers: Array.isArray(r.retiredTriggers) ? r.retiredTriggers.slice() : [],
+      }));
+    }
     return out;
     } finally { this._metaOverride = prevMeta; }
   }

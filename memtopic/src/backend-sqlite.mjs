@@ -59,6 +59,12 @@ CREATE TABLE IF NOT EXISTS audit (
 );
 CREATE INDEX IF NOT EXISTS idx_audit_topic ON audit(topic_id);
 CREATE INDEX IF NOT EXISTS idx_audit_at ON audit(at);
+
+CREATE TABLE IF NOT EXISTS historic_shas (
+  topic_id TEXT NOT NULL,
+  sha      TEXT NOT NULL,
+  PRIMARY KEY (topic_id, sha)
+);
 `;
 
 export class SqliteBackend {
@@ -66,14 +72,13 @@ export class SqliteBackend {
     this.kind = 'sqlite';
     this.file = file;
     this._txDepth = 0;              // 事务嵌套深度（Lead 裁决B：嵌套不重复 BEGIN）
+    this._localWriteEpoch = 0;      // [opt-4.5.45] 同连接写计数（与 PRAGMA data_version 配合消除同连接缓存陈旧）
     this.db = new DatabaseSync(file);
     this.db.exec(SCHEMA);
-    this._hasFts5 = false;
     this._ensureSupersedesColumn();
-    this._initFts5();
   }
 
-  /** [opt-p2] 幂等补列：为旧库安全添加 sentences.supersedes_id（不破坏既有明文契约与表结构） */
+  /** [opt-p2] 幂等补列：为旧库安全添加 sentences.supersedes_id（SQLite O(1) 元数据操作，不重写表） */
   _ensureSupersedesColumn() {
     try {
       const cols = this.db.prepare('PRAGMA table_info(sentences)').all();
@@ -82,42 +87,6 @@ export class SqliteBackend {
       }
       this.db.exec('CREATE INDEX IF NOT EXISTS idx_sent_supersedes ON sentences(supersedes_id)');
     } catch { /* noop */ }
-  }
-
-  /** [opt-p1] 尝试启用 FTS5 trigram 外部内容索引（零依赖；若当前 SQLite 构建不支持则静默回落分批 LIKE） */
-  _initFts5() {
-    try {
-      this.db.exec(`
-        CREATE VIRTUAL TABLE IF NOT EXISTS sentences_fts USING fts5(
-          body,
-          content='sentences',
-          content_rowid='id',
-          tokenize='trigram'
-        );
-        CREATE TRIGGER IF NOT EXISTS trg_sentences_fts_ai AFTER INSERT ON sentences BEGIN
-          INSERT INTO sentences_fts(rowid, body) VALUES (new.id, new.body);
-        END;
-        CREATE TRIGGER IF NOT EXISTS trg_sentences_fts_ad AFTER DELETE ON sentences BEGIN
-          INSERT INTO sentences_fts(sentences_fts, rowid, body) VALUES('delete', old.id, old.body);
-        END;
-        CREATE TRIGGER IF NOT EXISTS trg_sentences_fts_au AFTER UPDATE OF body ON sentences BEGIN
-          INSERT INTO sentences_fts(sentences_fts, rowid, body) VALUES('delete', old.id, old.body);
-          INSERT INTO sentences_fts(rowid, body) VALUES (new.id, new.body);
-        END;
-      `);
-      // 首次启用且库里已有旧数据时自动回填一次索引
-      const sentCnt = Number((this.db.prepare('SELECT COUNT(*) AS n FROM sentences').get() || {}).n) || 0;
-      if (sentCnt > 0) {
-        const synced = this.getMeta('fts5.trigram.v1');
-        if (synced !== '1') {
-          this.db.exec("INSERT INTO sentences_fts(sentences_fts) VALUES('rebuild');");
-          this.setMeta('fts5.trigram.v1', '1');
-        }
-      }
-      this._hasFts5 = true;
-    } catch {
-      this._hasFts5 = false;
-    }
   }
 
   close() { try { this.db.close(); } catch { /* noop */ } }
@@ -181,6 +150,7 @@ export class SqliteBackend {
     this.db.prepare('INSERT INTO topics (id,name,norm,aliases,triggers,state,created_at,updated_at,last_hit_at,write_count) VALUES (?,?,?,?,?,?,?,?,?,?)')
       .run(t.id, t.name, t.norm, JSON.stringify(t.aliases || []), JSON.stringify(t.triggers || []),
         t.state || 'active', t.createdAt, t.updatedAt, t.lastHitAt || null, t.writeCount || 0);
+    this._localWriteEpoch += 1;
   }
   updateTopic(id, patch) {
     const cur = this.getTopicById(id);
@@ -192,6 +162,7 @@ export class SqliteBackend {
     this.db.prepare('UPDATE topics SET name=?,norm=?,aliases=?,triggers=?,state=?,updated_at=?,last_hit_at=?,write_count=? WHERE id=?')
       .run(next.name, nextNorm, JSON.stringify(next.aliases), JSON.stringify(next.triggers), next.state,
         next.updatedAt, next.lastHitAt || null, next.writeCount || 0, id);
+    this._localWriteEpoch += 1;
   }
 
   // ---- sentences ----
@@ -228,42 +199,20 @@ export class SqliteBackend {
     const uniq = [...new Set((Array.isArray(tokens) ? tokens : []).map((x) => String(x == null ? '' : x)).filter((x) => x.trim()))];
     const map = new Map();
     if (!uniq.length) return map;
+    // [opt-4.5.45] 分批 LIKE（≤80 token/批，彻底避免 SQLite Expression tree is too large；回滚 FTS5 trigram 避免 +74% 体积与 2.3x 写放大）
     const seenIds = new Set();
     const collected = [];
-    const addRows = (rows) => {
+    const esc = (t) => t.replace(/[\\%_]/g, (m) => '\\' + m);
+    const CHUNK = 80;
+    for (let i = 0; i < uniq.length; i += CHUNK) {
+      const batch = uniq.slice(i, i + CHUNK);
+      const where = batch.map(() => "body LIKE ? ESCAPE '\\'").join(' OR ');
+      const params = batch.map((t) => '%' + esc(t) + '%');
+      const rows = this.db.prepare('SELECT id,topic_id,ord,body,src,updated_at FROM sentences WHERE ' + where).all(...params);
       for (const r of rows) {
         if (seenIds.has(r.id)) continue;
         seenIds.add(r.id);
         collected.push(r);
-      }
-    };
-    // [opt-p1] 长度>=3 的 token 走 FTS5 trigram 倒排索引；1-2 字短词或无 FTS5 时走分批 LIKE（≤80/批，彻底防 Expression tree is too large）
-    const ftsTokens = this._hasFts5 ? uniq.filter((t) => t.length >= 3) : [];
-    const likeTokens = this._hasFts5 ? uniq.filter((t) => t.length < 3) : uniq;
-    const CHUNK = 80;
-    if (ftsTokens.length) {
-      try {
-        for (let i = 0; i < ftsTokens.length; i += CHUNK) {
-          const batch = ftsTokens.slice(i, i + CHUNK);
-          const matchExpr = batch.map((t) => '"' + t.replace(/"/g, '""') + '"').join(' OR ');
-          const rows = this.db.prepare(
-            'SELECT s.id,s.topic_id,s.ord,s.body,s.src,s.updated_at FROM sentences s JOIN sentences_fts f ON s.id = f.rowid WHERE sentences_fts MATCH ?'
-          ).all(matchExpr);
-          addRows(rows);
-        }
-      } catch {
-        // FTS5 异常时降级为 LIKE
-        likeTokens.push(...ftsTokens);
-      }
-    }
-    if (likeTokens.length) {
-      const esc = (t) => t.replace(/[\\%_]/g, (m) => '\\' + m);
-      for (let i = 0; i < likeTokens.length; i += CHUNK) {
-        const batch = likeTokens.slice(i, i + CHUNK);
-        const where = batch.map(() => "body LIKE ? ESCAPE '\\'").join(' OR ');
-        const params = batch.map((t) => '%' + esc(t) + '%');
-        const rows = this.db.prepare('SELECT id,topic_id,ord,body,src,updated_at FROM sentences WHERE ' + where).all(...params);
-        addRows(rows);
       }
     }
     collected.sort((a, b) => (a.topic_id < b.topic_id ? -1 : a.topic_id > b.topic_id ? 1 : (a.ord - b.ord)));
@@ -293,6 +242,7 @@ export class SqliteBackend {
   insertSentence(s) {
     const id = Number(this.db.prepare('INSERT INTO sentences (topic_id,ord,sha,body,chars,created_at,updated_at,src) VALUES (?,?,?,?,?,?,?,?)')
       .run(s.topicId, s.ord, s.sha, s.text, s.chars, s.createdAt, s.updatedAt, s.src || null).lastInsertRowid);
+    this._localWriteEpoch += 1;
     return id;
   }
   getSentenceSha(id) {
@@ -301,16 +251,19 @@ export class SqliteBackend {
   }
   updateSentence(id, { text, sha, chars, updatedAt }) {
     this.db.prepare('UPDATE sentences SET body=?,sha=?,chars=?,updated_at=? WHERE id=?').run(text, sha, chars, updatedAt, id);
+    this._localWriteEpoch += 1;
   }
 
   /** task-45：物理移动单句到另一主题（splitTopic 用；不动 sha 墓碑） */
   moveSentence(id, { topicId, ord }) {
     const r = this.db.prepare('UPDATE sentences SET topic_id=?, ord=? WHERE id=?').run(topicId, ord, id);
+    if (r.changes > 0) this._localWriteEpoch += 1;
     return r.changes > 0;
   }
   /** [opt-p2] 标记新句取代旧句（历史链可追溯） */
   setSentenceSupersedes(newId, oldId) {
     const r = this.db.prepare('UPDATE sentences SET supersedes_id=? WHERE id=?').run(Number(oldId), Number(newId));
+    if (r.changes > 0) this._localWriteEpoch += 1;
     return r.changes > 0;
   }
   /** [opt-p2] 返回所有已被新句取代的旧句 id 列表 */
@@ -326,6 +279,7 @@ export class SqliteBackend {
     this.db.prepare('INSERT INTO audit (at,op,topic_id,sentence_id,old_sha,new_sha,old_text,new_text,actor,detail) VALUES (?,?,?,?,?,?,?,?,?,?)')
       .run(a.at, a.op, a.topicId || null, a.sentenceId || null, a.oldSha || null, a.newSha || null,
         a.oldText == null ? null : a.oldText, a.newText == null ? null : a.newText, a.actor || null, a.detail ? JSON.stringify(a.detail) : null);
+    this._localWriteEpoch += 1;
   }
   listAudit(limit = 50) {
     return this.db.prepare('SELECT * FROM audit ORDER BY id DESC LIMIT ?').all(limit).map(row2audit);
@@ -334,47 +288,73 @@ export class SqliteBackend {
     const rows = this.db.prepare('SELECT old_sha,new_sha FROM audit WHERE topic_id=? AND (old_sha IS NOT NULL OR new_sha IS NOT NULL)').all(topicId);
     const s = new Set();
     for (const r of rows) { if (r.old_sha) s.add(r.old_sha); if (r.new_sha) s.add(r.new_sha); }
+    try {
+      const hrows = this.db.prepare('SELECT sha FROM historic_shas WHERE topic_id=?').all(topicId);
+      for (const r of hrows) if (r.sha) s.add(r.sha);
+    } catch { /* noop */ }
     return s;
   }
 
   // ---- meta ----
   getMeta(k) { const r = this.db.prepare('SELECT value FROM meta WHERE key=?').get(k); return r ? r.value : null; }
-  setMeta(k, v) { this.db.prepare('INSERT INTO meta (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(k, String(v)); }
-  deleteMeta(k) { this.db.prepare('DELETE FROM meta WHERE key=?').run(k); }
+  setMeta(k, v) { this.db.prepare('INSERT INTO meta (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(k, String(v)); this._localWriteEpoch += 1; }
+  deleteMeta(k) { this.db.prepare('DELETE FROM meta WHERE key=?').run(k); this._localWriteEpoch += 1; }
 
   // ---- [opt-p0] 并发版本感知 / 审计表裁剪 / 轻维护 ----
-  /** 返回 SQLite PRAGMA data_version（跨进程写入亦递增），供读路径快照缓存判失效 */
+  /** 返回 SQLite PRAGMA data_version（跨进程写入递增） */
   dataVersion() {
     try {
       const r = this.db.prepare('PRAGMA data_version').get();
       return r ? Number(r.data_version ?? Object.values(r)[0]) || 0 : 0;
     } catch { return 0; }
   }
+  /** [opt-4.5.45] 联合版本号：跨连接 data_version + 同连接 _localWriteEpoch，确保直写后端也能 0ms 失效缓存 */
+  cacheVersion() {
+    return `${this.dataVersion()}:${this._localWriteEpoch}`;
+  }
   /** 轻维护：更新查询规划器统计信息（WAL 模式下极快且不阻塞） */
   optimize() {
     try { this.db.exec('PRAGMA optimize'); return true; } catch { return false; }
   }
   /**
-   * 裁剪过期审计记录，防止 audit 表无限膨胀拖慢 historicShas 与数据库体积。
-   * 仅删除同时满足「超过 maxAgeDays 天」或「超出 maxRows 上限」的旧行；返回删除行数。
+   * 安全裁剪过期审计记录：删除前先把被删行的 (topic_id, old_sha/new_sha) 持久化到 historic_shas 表，
+   * 保证防旧句复活契约（historicShas）永不被削弱。返回删除行数。
    */
-  pruneAudit({ maxAgeDays = 90, maxRows = 50000, nowMs = Date.now() } = {}) {
+  pruneAudit({ maxAgeDays = 180, maxRows = 50000, nowMs = Date.now() } = {}) {
     let deleted = 0;
-    const days = Number(maxAgeDays);
-    if (Number.isFinite(days) && days > 0) {
-      const cutoff = Math.floor(nowMs - days * 86400000);
-      const r = this.db.prepare('DELETE FROM audit WHERE at < ?').run(cutoff);
-      deleted += Number(r.changes) || 0;
-    }
-    const cap = Number(maxRows);
-    if (Number.isFinite(cap) && cap > 0) {
-      const cntRow = this.db.prepare('SELECT COUNT(*) AS n FROM audit').get();
-      const total = Number(cntRow && cntRow.n) || 0;
-      if (total > cap) {
-        const excess = total - Math.floor(cap);
-        const r = this.db.prepare('DELETE FROM audit WHERE id IN (SELECT id FROM audit ORDER BY id ASC LIMIT ?)').run(excess);
-        deleted += Number(r.changes) || 0;
+    const preserveAndDelete = (whereSql, param) => {
+      this.db.prepare(
+        `INSERT OR IGNORE INTO historic_shas (topic_id, sha)
+         SELECT topic_id, old_sha FROM audit WHERE ${whereSql} AND topic_id IS NOT NULL AND old_sha IS NOT NULL`
+      ).run(param);
+      this.db.prepare(
+        `INSERT OR IGNORE INTO historic_shas (topic_id, sha)
+         SELECT topic_id, new_sha FROM audit WHERE ${whereSql} AND topic_id IS NOT NULL AND new_sha IS NOT NULL`
+      ).run(param);
+      const r = this.db.prepare(`DELETE FROM audit WHERE ${whereSql}`).run(param);
+      return Number(r.changes) || 0;
+    };
+    this.begin();
+    try {
+      const days = Number(maxAgeDays);
+      if (Number.isFinite(days) && days > 0) {
+        const cutoff = Math.floor(nowMs - days * 86400000);
+        deleted += preserveAndDelete('at < ?', cutoff);
       }
+      const cap = Number(maxRows);
+      if (Number.isFinite(cap) && cap > 0) {
+        const cntRow = this.db.prepare('SELECT COUNT(*) AS n FROM audit').get();
+        const total = Number(cntRow && cntRow.n) || 0;
+        if (total > cap) {
+          const excess = total - Math.floor(cap);
+          deleted += preserveAndDelete('id IN (SELECT id FROM audit ORDER BY id ASC LIMIT ?)', excess);
+        }
+      }
+      if (deleted > 0) this._localWriteEpoch += 1;
+      this.commit();
+    } catch (e) {
+      this.rollback();
+      throw e;
     }
     return deleted;
   }
