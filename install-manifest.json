@@ -1,6 +1,6 @@
 {
-  "version": "4.5.45",
-  "generatedAt": "2026-11-28T18:31:24.165Z",
+  "version": "4.5.46",
+  "generatedAt": "2026-11-28T18:40:53.184Z",
   "files": [
     {
       "path": "AGENTS.template.md",
@@ -9,8 +9,8 @@
     },
     {
       "path": "client/lib/client.js",
-      "bytes": 51931,
-      "sha256": "65f2287435223d197b2613391c8fe877886b2e8de7fa8f0220b8ccecc78a7671"
+      "bytes": 63368,
+      "sha256": "ff071cbb66d04db479eecfcef1d6bd1e93e5bffe99ddaf83580160256b236dd6"
     },
     {
       "path": "client/lib/index.js",
@@ -24,8 +24,8 @@
     },
     {
       "path": "index.js",
-      "bytes": 1865230,
-      "sha256": "ee87538c4643658140798f8b518a6ee1d5ec047b2ce8c826936fbeb4d760301f"
+      "bytes": 1871008,
+      "sha256": "48b6f7ec1dba606b2cf0feaa6160bc16d3dbe4512c96b57f976bcee8a9d951a9"
     },
     {
       "path": "memtopic/src/backend-ledger.mjs",
@@ -36,6 +36,16 @@
       "path": "memtopic/src/backend-sqlite.mjs",
       "bytes": 17763,
       "sha256": "7e5fbb30e20664525ce5faa95eb56c40c48656725c1e339acc1a61954040beff"
+    },
+    {
+      "path": "memtopic/src/cloud-llm-assist.mjs",
+      "bytes": 9023,
+      "sha256": "41076da2c14637cbec137416a672d56576fb0fcd2663e20c1fa0eb6c486f2df2"
+    },
+    {
+      "path": "memtopic/src/cloud-rerank.mjs",
+      "bytes": 4181,
+      "sha256": "ac3faa4da034c7afb2a41e80905b298551c079b79c4e4d1d1dcacf0514413ddf"
     },
     {
       "path": "memtopic/src/curation-apply.mjs",
@@ -79,8 +89,8 @@
     },
     {
       "path": "memtopic/src/semantic-ollama.mjs",
-      "bytes": 10173,
-      "sha256": "b4cc1316ba328c752ae2dd40c6b43b80ee3aa5994bd2a5fc5c2fda188781cfad"
+      "bytes": 10544,
+      "sha256": "121982981ec320140e59acfffd864e09d6b9a02bc0d348b8a2c5fedc4e00adbc"
     },
     {
       "path": "memtopic/src/split-oversized.mjs",
@@ -120,7 +130,7 @@
     {
       "path": "package.json",
       "bytes": 628,
-      "sha256": "0af1f997607ca7708fefcb8bc48949b397c2ecbf9c1290002d1faee401ece965"
+      "sha256": "3762652ba3f777c7e009909d39c8537179510be7633e438fdedb3f1952e31674"
     },
     {
       "path": "src/db-maintenance.js",
@@ -156,12 +166,12 @@
     {
       "path": "version.txt",
       "bytes": 7,
-      "sha256": "0dc23e1de068a10f9504c3ebb8a35aed17239cdc2f9bef7bddef7037985eecd7"
+      "sha256": "0be67d0601bfcc0e7c4acf890bc50a03a9752c9fbcc43a01a296b6ed6f6996d6"
     }
   ],
   "zip": {
-    "name": "dsh-memory-4.5.45.zip",
-    "bytes": 1705461,
-    "sha256": "464990c1e9c4eb18005c6ba5dfa4153626fce47ddf7719f7196d6903c41cabaa"
+    "name": "dsh-memory-4.5.46.zip",
+    "bytes": 1715598,
+    "sha256": "5a772e2b371585a28dcf4ac1097a8466d6861f304d69c9d83f94c2a4a163647d"
   }
 }
