@@ -105,6 +105,86 @@ async function postChatCompletion(cfg, messages, { maxTokens = 128, temperature 
   }
 }
 
+/**
+ * [4.5.46 加固] 从 LLM 自由文本里稳健提取关键词列表。
+ *   LLM 返回格式极不稳定，实测会见到：
+ *     - 纯 JSON 数组          ["故障","排查"]        / ["故障", "排查"]
+ *     - markdown 代码块       ```json\n["故障"]\n```
+ *     - 带前缀说明           关键词：["故障","排查"]
+ *     - 编号/项目符号         1. 故障  2. 排查       / - 故障\n- 排查
+ *     - 空格或顿号分隔        故障 排查 接口         / 故障、排查、接口
+ *   原实现只做 `split(/[\s,，、;；\n]+/)`，遇到 JSON 会把 `["故障"` 这种带括号引号的
+ *   碎片直接当关键词（实测得到 `["[\"故障\"", "\"排查\""]`）。这里按可靠性从高到低逐级尝试。
+ */
+export function parseKeywordList(text, maxKeywords = 5) {
+  const raw = String(text == null ? '' : text).trim();
+  if (!raw) return [];
+
+  // 单个词条清洗：去首尾包裹符号 / 结尾标点 / 编号前缀，过滤过短过长与纯标点。
+  //   注意：不用大字符类塞所有符号（易被转义/引号混淆），改用具体规则分步剥。
+  const cleanOne = (s) => {
+    let x = String(s == null ? '' : s).trim();
+    // 1) 剥首尾成对或散落的包裹符号：引号、反引号、各类括号
+    x = x.replace(/^["'`\u201c\u201d\u2018\u2019\s]+/, '')
+         .replace(/["'`\u201c\u201d\u2018\u2019\s]+$/, '')
+         .replace(/^[\[【(（{<]+/, '')
+         .replace(/[\]】)）}>]+$/, '');
+    // 2) 剥结尾标点
+    x = x.replace(/[、,，.。;；:：!?！？\s]+$/, '');
+    // 3) 剥编号/项目符号前缀："1." "2、" "- " "* " "• "
+    x = x.replace(/^(?:[-*•·]|\d+[.)、])\s*/, '');
+    // 4) 剥内层可能残留的包裹（如「排查」的书名号/直角引号）
+    x = x.replace(/^[「『《<]+/, '').replace(/[」』》>]+$/, '');
+    return x.trim();
+  };
+  // 单字停用词：这些单字是虚词/无检索价值，其余单字（如「甲」「A」）必须保留
+  //   —— 原实现用 `length >= 2` 一刀切，会把模型返回的单字实词整组丢光。
+  //   注意：不把单字母（a/i）列入，因为术语单字母（A/B 方案、C 语言）有检索价值。
+  const STOP_1 = new Set(['的', '了', '和', '与', '或', '是', '在', '有', '就', '都', '而', '及', '等']);
+  const clean = (arr) => [...new Set(
+    (Array.isArray(arr) ? arr : [])
+      .map(cleanOne)
+      .filter((x) => x.length >= 1 && x.length <= 40 && !/^[\s\p{P}]+$/u.test(x))
+      .filter((x) => !(x.length === 1 && STOP_1.has(x.toLowerCase()))),
+  )].slice(0, Math.max(1, Number(maxKeywords) || 5));
+
+  // ① 直接 JSON.parse（最常见：模型严格输出数组）
+  try {
+    const v = JSON.parse(raw);
+    if (Array.isArray(v)) {
+      const r = clean(v);
+      if (r.length) return r;
+    }
+    if (v && typeof v === 'object') {
+      for (const key of ['keywords', 'terms', 'queries', 'result', 'data']) {
+        if (Array.isArray(v[key])) { const r = clean(v[key]); if (r.length) return r; }
+      }
+    }
+  } catch { /* 继续降级 */ }
+
+  // ② 从文本里截取第一个成对 [...] 再 parse（处理 ```json 包裹 / 带前缀说明）
+  const startBr = raw.indexOf('[');
+  const endBr = raw.lastIndexOf(']');
+  if (startBr >= 0 && endBr > startBr) {
+    const seg = raw.slice(startBr, endBr + 1);
+    try {
+      const v = JSON.parse(seg);
+      if (Array.isArray(v)) { const r = clean(v); if (r.length) return r; }
+    } catch { /* 括号内不合法 JSON（如单引号）⇒ 进 ③ */ }
+    // ③ 剥掉最外层括号，按分隔符切（处理单引号数组等非标准 JSON）
+    const r = clean(seg.slice(1, -1).split(/[,，、;；\n]+/));
+    if (r.length) return r;
+  }
+
+  // ④ 兜底：按行切（处理编号列表/项目符号），再退到按分隔符切
+  const byLine = raw.split(/\n+/).map((x) => x.trim()).filter(Boolean);
+  if (byLine.length > 1) {
+    const r = clean(byLine);
+    if (r.length) return r;
+  }
+  return clean(raw.split(/[,，、;；\s]+/));
+}
+
 export async function expandZeroHitQuery(query, rawCfg = {}) {
   const cfg = normalizeExpansionCfg(rawCfg);
   const q = String(query || '').trim();
@@ -112,12 +192,12 @@ export async function expandZeroHitQuery(query, rawCfg = {}) {
   const text = await postChatCompletion(cfg, [
     {
       role: 'system',
-      content: `你是记忆检索关键词提取器。将用户口语问题改写为 ${cfg.maxKeywords} 个最可能出现在技术/项目笔记中的简短中文或英文关键词，用空格分隔，只输出关键词，不要解释。`,
+      content: `你是记忆检索关键词提取器。将用户口语问题改写为 ${cfg.maxKeywords} 个最可能出现在技术/项目笔记中的简短中文或英文关键词。只输出 JSON 数组，如 ["关键词1","关键词2"]，不要任何解释。`,
     },
     { role: 'user', content: q.slice(0, 300) },
   ], { maxTokens: 64, temperature: 0 });
   if (!text) return [];
-  return [...new Set(text.split(/[\s,，、;；\n]+/).map((x) => x.trim()).filter((x) => x.length >= 2))].slice(0, cfg.maxKeywords);
+  return parseKeywordList(text, cfg.maxKeywords);
 }
 
 export async function callMaintenanceLlm(messages, rawCfg = {}, opts = {}) {

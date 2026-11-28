@@ -43,6 +43,7 @@ jobs:
           node test/_opt-semantic-api-selftest.mjs
           node test/_opt-semantic-config-selftest.mjs
           node test/_opt-cloud-ai-selftest.mjs
+          node test/_opt-keyword-parse-selftest.mjs
 
       - name: Check payload & manifest sync
         # --check 已改为逐条目校验（sha/大小），跨 Node 版本的 zlib 压缩流差异不再假红。
