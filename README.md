@@ -153,6 +153,38 @@ curl -fsSL https://raw.githubusercontent.com/Starry0214/dsh-memory/main/install.
 
 显式指定 profile：`-ProfileName desktop`（sh：`--profile desktop`）。
 
+#### 离线安装（不改代码、不联网下载 payload）
+
+```powershell
+# 用仓库自带的 payload（zip 同目录或上一级需有 install-manifest.json）
+pwsh -File .\install.ps1 -LocalPayload 'E:\path\to\dsh-memory-plugin\payload\dsh-memory-4.5.46.zip'
+```
+
+⚠️ 两个实测坑（2026-11-29 验证）：
+
+| 坑 | 现象 | 正确做法 |
+|---|---|---|
+| 用 `powershell.exe`（5.1）跑 | 报一堆 `Missing closing ')'` / `Unexpected token` 的 parse error，源码里中文注释显示成乱码 | **用 `pwsh`（PowerShell 7+）**：`pwsh -File .\install.ps1 ...`。`install.ps1` 是 UTF-8 **带 BOM**，5.1 不认 |
+| `-LocalPayload` 给相对路径 | `ERR -LocalPayload 指向的路径不存在：.\payload\xxx.zip` | 给**绝对路径**。脚本内部会切换工作目录，相对路径解析不到 |
+
+离线安装同样会做 zip sha256 + 逐文件 sha256 双重校验，失败即中止、不会半装。
+
+#### 验证安装是否真生效
+
+```powershell
+# 1) 版本（跑 -CheckOnly 只读体检）
+pwsh -File .\install.ps1 -CheckOnly
+
+# 2) 字节级核对：直接比对安装文件与仓库源文件
+$repo = 'E:\path\to\dsh-memory-plugin'
+$inst = "$env:USERPROFILE\.dsh\profiles\web\plugins"
+(Get-FileHash "$repo\index.js" -Algorithm SHA256).Hash -eq (Get-FileHash "$inst\memory\index.js" -Algorithm SHA256).Hash
+(Get-FileHash "$repo\client\lib\client.js" -Algorithm SHA256).Hash -eq (Get-FileHash "$inst\dsh-memory-client\lib\client.js" -Algorithm SHA256).Hash
+```
+
+> 注意：`desktop` profile 可能**没有** `plugins/memory/` 目录——若它的 `cordis.patch.yml` 用绝对路径引用 `web` 那份（`file:///.../profiles/web/plugins/memory/index.js`），这是**设计如此**（多 profile 共用一份安装），不是漏装。以 `-CheckOnly` 输出的版本表为准。
+
+
 ### 首次使用
 
 重启后第一个会话会引导一次「记忆初始化」：AI 一次性问几件事（怎么称呼你、在做什么项目、日常干什么、协作人、偏好），写入主题库后每个新会话自动生效。
