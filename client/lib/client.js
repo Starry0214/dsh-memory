@@ -33,11 +33,11 @@ window.__ModuleLoader__.load({
 					daysDraft: null,
 					daysSaving: false,
 					configError: "",
-					// [4.5.46] 可选云端模型增强配置（全部默认关闭，仅存 apiKeyEnv 环境变量名，不落明文 Key）
-					semanticSearch: { enabled: false, protocol: "openai-compatible", baseUrl: "https://api.siliconflow.cn/v1", apiKeyEnv: "SILICONFLOW_API_KEY", model: "BAAI/bge-m3", sentenceLevel: false },
-					reranker: { enabled: false, baseUrl: "https://api.siliconflow.cn/v1", apiKeyEnv: "SILICONFLOW_API_KEY", model: "BAAI/bge-reranker-v2-m3", timeoutMs: 1800 },
-					queryExpansion: { enabled: false, baseUrl: "https://api.deepseek.com/v1", apiKeyEnv: "DEEPSEEK_API_KEY", model: "deepseek-chat" },
-					maintenanceLlm: { enabled: false, baseUrl: "https://api.deepseek.com/v1", apiKeyEnv: "DEEPSEEK_API_KEY", model: "deepseek-chat" }
+					// [4.5.46] 可选云端模型增强配置（全部默认全空/关闭，不绑定任何厂商，仅存 apiKeyEnv 环境变量名）
+					semanticSearch: { enabled: false, protocol: "openai-compatible", endpoint: "", baseUrl: "", apiKeyEnv: "", model: "", extraBody: null, extraHeaders: null, sentenceLevel: false },
+					reranker: { enabled: false, protocol: "openai-compatible", endpoint: "", baseUrl: "", apiKeyEnv: "", model: "", extraBody: null, extraHeaders: null, timeoutMs: 1800 },
+					queryExpansion: { enabled: false, protocol: "openai-compatible", endpoint: "", baseUrl: "", apiKeyEnv: "", model: "", extraBody: null, extraHeaders: null },
+					maintenanceLlm: { enabled: false, protocol: "openai-compatible", endpoint: "", baseUrl: "", apiKeyEnv: "", model: "", extraBody: null, extraHeaders: null }
 				}),
 				actions: {
 					// [2026-09-23] 草稿态 actions —— 输入期间只改草稿，不碰宿主值
@@ -185,19 +185,19 @@ window.__ModuleLoader__.load({
 						value: v.protocol || "openai-compatible", style: textInputStyle,
 						onChange: (e) => setDraftField(key, "protocol", e.target.value)
 					},
-						react.createElement("option", { value: "openai-compatible" }, "openai-compatible（云端/硅基流动等）"),
+						react.createElement("option", { value: "openai-compatible" }, "openai-compatible（通用 OpenAI v1 接口）"),
 						react.createElement("option", { value: "ollama" }, "ollama（本地）")
 					)) : null,
-					fieldRow("服务地址", react.createElement("input", {
-						type: "text", value: String(v.baseUrl || ""), placeholder: "https://api.siliconflow.cn/v1", style: textInputStyle,
-						onChange: (e) => setDraftField(key, "baseUrl", e.target.value)
+					fieldRow("完整地址", react.createElement("input", {
+						type: "text", value: String(v.endpoint || v.baseUrl || ""), placeholder: o.endpointPlaceholder || "https://your-api.example.com/v1/...", style: textInputStyle,
+						onChange: (e) => setDraftField(key, "endpoint", e.target.value)
 					})),
 					fieldRow("Key 环境变量", react.createElement("input", {
 						type: "text", value: String(v.apiKeyEnv || ""), placeholder: "仅填环境变量名（不填明文 Key）", style: textInputStyle,
 						onChange: (e) => setDraftField(key, "apiKeyEnv", e.target.value)
 					})),
 					fieldRow("模型名", react.createElement("input", {
-						type: "text", value: String(v.model || ""), placeholder: "BAAI/bge-m3", style: textInputStyle,
+						type: "text", value: String(v.model || ""), placeholder: "如 embedding / rerank / chat 模型名", style: textInputStyle,
 						onChange: (e) => setDraftField(key, "model", e.target.value)
 					})),
 					o.hasSentenceLevel ? fieldRow("长主题句级", react.createElement("label", { style: { display: "flex", alignItems: "center", gap: "6px", fontSize: "12px", color: "var(--dsw-alias-label-primary)" } },
@@ -228,22 +228,32 @@ window.__ModuleLoader__.load({
 					react.createElement("span", { style: descStyle }, open ? "收起 ▲" : "展开 ▼")
 				),
 				open ? react.createElement("div", { style: { marginTop: "10px" } },
-					renderCard("semanticSearch", "embedding", "1. 语义检索（Embedding）", "双协议（OpenAI 兼容云端 / 本地 Ollama），与 BM25 做 RRF 融合", semanticSearch, { hasProtocol: true, hasSentenceLevel: true }),
-					renderCard("reranker", "rerank", "2. 精排模型（Reranker）", "对召回的 top-15 主题做跨编码器精排（/v1/rerank），无需预建索引", reranker),
-					renderCard("queryExpansion", "expansion", "3. 零命中改写（Query Expansion）", "仅本地首轮 0 命中时扩写 3-5 个检索词二次召回，平时零开销", queryExpansion),
-					renderCard("maintenanceLlm", "maintenance", "4. 独立后台维护模型（Maintenance LLM）", "用廉价云端模型承担后台 Dream/冲突取代判定，与主对话模型解耦", maintenanceLlm)
+					renderCard("semanticSearch", "embedding", "1. 语义检索（Embedding）", "通用开放接口（OpenAI 兼容 / Ollama），与 BM25 做 RRF 融合", semanticSearch, { hasProtocol: true, hasSentenceLevel: true, endpointPlaceholder: "https://your-api.example.com/v1/embeddings" }),
+					renderCard("reranker", "rerank", "2. 精排模型（Reranker）", "对召回的 top-15 主题做跨编码器精排，无需预建索引", reranker, { endpointPlaceholder: "https://your-api.example.com/v1/rerank" }),
+					renderCard("queryExpansion", "expansion", "3. 零命中改写（Query Expansion）", "仅本地首轮 0 命中时扩写 3-5 个检索词二次召回，平时零开销", queryExpansion, { endpointPlaceholder: "https://your-api.example.com/v1/chat/completions" }),
+					renderCard("maintenanceLlm", "maintenance", "4. 独立后台维护模型（Maintenance LLM）", "用独立模型承担后台 Dream/冲突取代判定，与主对话模型解耦", maintenanceLlm, { endpointPlaceholder: "https://your-api.example.com/v1/chat/completions" })
 				) : null
 			);
 		}
 
-		// [4.5.46] 侧边栏独立记忆面板（方案 B：sidebar.right.pane.tab；含完整配置 + 云端增强 + 消耗统计）
+		// [4.5.46] 左侧主面板「记忆」（方案 A：ctx.slots main + sidebar.panellist；照抄 DSH app.asar Plugins/TaskManager 范本）
+		const PANEL_ID = "dsh-memory-panel";
 		function MemorySidebarPanel(props) {
-			return react.createElement("div", { style: { padding: "12px 14px", overflowY: "auto", height: "100%", boxSizing: "border-box" } },
+			return react.createElement("div", { style: { padding: "20px 24px", maxWidth: "820px", overflowY: "auto", height: "100%", boxSizing: "border-box" } },
 				react.createElement(MemorySettingsRow, props)
 			);
 		}
-		function MemorySidebarTabTitle() {
-			return react.createElement("span", null, "记忆");
+		function MemoryPanelIcon(props) {
+			const sz = (props && props.size) || 18;
+			return react.createElement("svg", {
+				width: sz, height: sz, viewBox: "0 0 24 24", fill: "none",
+				stroke: "currentColor", strokeWidth: 1.8, strokeLinecap: "round", strokeLinejoin: "round",
+				"aria-hidden": "true"
+			},
+				react.createElement("ellipse", { cx: "12", cy: "5", rx: "8", ry: "3" }),
+				react.createElement("path", { d: "M4 5v14c0 1.66 3.58 3 8 3s8-1.34 8-3V5" }),
+				react.createElement("path", { d: "M4 12c0 1.66 3.58 3 8 3s8-1.34 8-3" })
+			);
 		}
 
 		// 通用设置 → 记忆（一行一项：每个配置项独立一行，左标签右控件 + 分割线）
@@ -996,26 +1006,29 @@ window.__ModuleLoader__.load({
 			// 轮询 ops.json（2s；隐藏页暂停；apply 卸载时清 timer）
 			try { ctx.effect(() => { startOpsPolling(); return () => { stopOpsPolling(); }; }); } catch (ePoll) { /* 静默 */ }
 
-			// [4.5.46 侧边栏方案 B] 注册右侧栏独立「记忆」标签页（保留上方 settings.general.item 兼容旧入口）
-			//   说明：沙盒无 app.asar 无法核实 ctx.layout 主面板私有注册 API，按任务书 §4/§10 走官方公开槽位 sidebar.right.pane.tab。
+			// [4.5.46 侧边栏方案 A] 左侧主面板 + 侧边栏图标（照抄 DSH app.asar LayoutController / Plugins / TaskManager 范本）
+			//   main 必须用 function* + yield register，key 与 sidebar.panellist 的 id 一致；失败仅 warn，绝不拖垮设置页。
 			try {
-				ctx.slots.inject("sidebar.right.pane.tab", () => ctx.slots.register({
-					name: "sidebar.right.pane.tab",
-					id: "dsh-memory-panel",
+				ctx.slots.inject("main", function* () {
+					yield ctx.slots.register({
+						name: "main",
+						key: PANEL_ID,
+						locale: NS,
+						store: store,
+						inject: injected
+					}, MemorySidebarPanel);
+				});
+				ctx.slots.inject("sidebar.panellist", () => ctx.slots.register({
+					name: "sidebar.panellist",
+					id: PANEL_ID,
 					order: 40,
-					label: "记忆",
-					store: store,
-					inject: injected
-				}, MemorySidebarPanel));
-				ctx.slots.inject("sidebar.right.pane.tab.title", () => ctx.slots.register({
-					name: "sidebar.right.pane.tab.title",
-					id: "dsh-memory-panel",
-					order: 40
-				}, MemorySidebarTabTitle));
-			} catch (eSide) {
-				console.warn("[dsh-memory-client] 侧边栏记忆面板注册失败（忽略，设置页仍可用）:", eSide && eSide.message ? eSide.message : String(eSide));
+					locale: NS,
+					label: () => "记忆"
+				}, MemoryPanelIcon));
+			} catch (eMain) {
+				console.warn("[dsh-memory-client] 左侧记忆面板注册失败，回落到设置页入口:", eMain && eMain.message ? eMain.message : String(eMain));
 			}
-			console.log("[dsh-memory-client] 设置行与侧边栏记忆面板已注册（dsh-memory）");
+			console.log("[dsh-memory-client] 设置行与左侧记忆面板已注册（dsh-memory）");
 		}
 
 		// [memory-ops-toast] 自测钩子（纯内存队列，生产行为不变；仅供 test/_memory-toast-selftest.mjs）
