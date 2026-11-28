@@ -149,7 +149,16 @@ export async function fetchEmbedding(text, cfg = {}) {
     const emb = proto === 'ollama'
       ? (Array.isArray(data && data.embedding) ? data.embedding : null)
       : (Array.isArray(data && data.data && data.data[0] && data.data[0].embedding) ? data.data[0].embedding : null);
-    return emb && emb.length ? new Float32Array(emb) : null;
+    if (!emb || !emb.length) return null;
+    // [4.5.46 修复] 统一 L2 归一化后存储：不同厂商返回是否已归一化不一致（ollama 原样返回、
+    //   多数云端已归一化），不统一的话 topic_embeddings 里存的量纲随厂商变化，
+    //   任何后续对向量做合并/取平均/阈值调优都会失真。cosineSimilarity 自身虽也除模长，
+    //   但"存归一化向量"是更强的契约（可逐维比较、可直接点积）。
+    const f32 = new Float32Array(emb.length);
+    let norm = 0;
+    for (let i = 0; i < emb.length; i++) { const v = Number(emb[i]) || 0; f32[i] = v; norm += v * v; }
+    if (norm > 0) { const inv = 1 / Math.sqrt(norm); for (let i = 0; i < f32.length; i++) f32[i] *= inv; }
+    return f32;
   } catch {
     return null;
   } finally {

@@ -84,12 +84,13 @@ const base = `http://127.0.0.1:${port}`;
   ok(v2 === null, '4b 空文本直接返回 null 不打请求');
 }
 
-// ── 5. 默认配置合理性（默认关、默认 openai 兼容硅基流动）──
+// ── 5. 默认配置合理性（默认关、无任何厂商默认）──
 {
   ok(DEFAULT_SEMANTIC_CFG.enabled === false, '5a 默认关闭（不阻塞无 key 用户）');
-  ok(/siliconflow/.test(DEFAULT_SEMANTIC_CFG.baseUrl), '5b 默认指向硅基流动', DEFAULT_SEMANTIC_CFG.baseUrl);
-  ok(DEFAULT_SEMANTIC_CFG.apiKeyEnv === 'SILICONFLOW_API_KEY', '5c 默认从环境变量取 key');
-  ok(DEFAULT_SEMANTIC_CFG.model === 'BAAI/bge-m3', '5d 默认 bge-m3');
+  ok(DEFAULT_SEMANTIC_CFG.baseUrl === '', '5b 无内置 baseUrl（不指定厂商）', DEFAULT_SEMANTIC_CFG.baseUrl);
+  ok(DEFAULT_SEMANTIC_CFG.endpoint === '', '5c 无内置 endpoint', DEFAULT_SEMANTIC_CFG.endpoint);
+  ok(DEFAULT_SEMANTIC_CFG.apiKeyEnv === '', '5d 无内置 apiKeyEnv', DEFAULT_SEMANTIC_CFG.apiKeyEnv);
+  ok(DEFAULT_SEMANTIC_CFG.model === '', '5e 无内置 model', DEFAULT_SEMANTIC_CFG.model);
 }
 
 // ── 6. 向量编码/余弦自洽 ──
