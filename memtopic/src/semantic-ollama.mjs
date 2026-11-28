@@ -23,6 +23,7 @@ export const DEFAULT_SEMANTIC_CFG = Object.freeze({
   timeoutMs: 5000,
   topK: 15,
   minSimilarity: 0.35,
+  sentenceLevel: false,
 });
 
 export function cosineSimilarity(a, b) {
@@ -52,13 +53,18 @@ export function bufToFloat32(buf) {
   return new Float32Array(copy.buffer);
 }
 
-export function topicDigestText(topic) {
+export function topicDigestText(topic, { sampleSentences = null, sentenceLevel = false } = {}) {
   const name = String((topic && topic.name) || '');
   const aliases = Array.isArray(topic && topic.aliases) ? topic.aliases.join(' ') : '';
   const triggers = Array.isArray(topic && (topic.effectiveTriggers || topic.triggers))
     ? (topic.effectiveTriggers || topic.triggers).join(' ')
     : '';
-  return [name, aliases, triggers].filter(Boolean).join(' | ').slice(0, 512);
+  const base = [name, aliases, triggers].filter(Boolean).join(' | ');
+  if (sentenceLevel && Array.isArray(sampleSentences) && sampleSentences.length) {
+    const extra = sampleSentences.slice(-6).map((x) => String((x && x.text) || x || '').slice(0, 120)).filter(Boolean).join(' ; ');
+    return (base + ' || ' + extra).slice(0, 1024);
+  }
+  return base.slice(0, 512);
 }
 
 export function sha16Text(text) {
