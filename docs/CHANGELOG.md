@@ -10,6 +10,111 @@
 > 架构与设计决策另见 [设计文档.md](设计文档.md)。
 > （注：v2.4.1~v2.5.4 的逐版变更史记录于记忆库 knowledge/MEMORY-dsh-memory-v2.5.x-合并维护与dream修复.md 及 tools/记忆插件.md，本文件自 v2.5.5 起恢复同步。）
 
+## 安装器修复（2026-11-28，不改插件版本，仍是 v4.5.44）
+
+> 起因：外部提交了一个 `installer-fix-4.5.44.patch`。逐条独立复核后合入，
+> 并自己补了两处它漏掉的问题。**核心是一条 P0：macOS/Linux 全新安装 100% 必败。**
+
+### P0：`[3/8]` 逐文件校验收 4 列版 manifest 必失败
+
+```bash
+manifest_files() 输出 4 列：sha256 \t bytes \t path \t version   # install.sh L138/L144
+[3/8] 却只 read 3 个变量：                                        # 原 L526
+  while IFS=$'\t' read -r sh bytes rel; do
+    f="$stage/$rel"
+    if [ ! -f "$f" ]; then bad "缺少：$rel"; … die
+```
+
+bash 的 `read` 在变量少于字段数时，**最后一个变量吃掉剩余全部字段**（实测）：
+
+```
+输入  sha2 \t 200 \t tools/session-search.mjs \t 5.2.1
+rel = "tools/session-search.mjs\t5.2.1"     ← 第 4 列被并进来了
+⇒ [ -f "$stage/tools/session-search.mjs\t5.2.1" ] = 假 ⇒ 报"缺少" ⇒ exit 1
+```
+
+`install-manifest.json` 28 个文件里**只有** `tools/session-search.mjs` 带 `version`
+（`5.2.1`，由 `tools/sync-payload.mjs` 的 `CLI_VERSION` 抽取注入），
+所以这条路径在 macOS/Linux 上必然命中 —— 全新安装、升级都装不上。
+同一脚本 L322 / L580 本来就是 4 变量，只有 L526 漏了。
+
+**实测对照（同一 payload，同一台机器）**
+
+```
+原版   [3/8] ERR 缺少：tools/session-search.mjs	5.2.1  → exit 1
+修复版 [3/8] OK  payload 全部文件 sha256 匹配          → 走完全程
+```
+
+修复：`read -r sh bytes rel ver`。
+
+### 防降级保护（bash + PowerShell 两侧）
+
+问题：`install-manifest.json` 滞后于实际发版时（本仓当时停在 `4.5.31`，
+插件已是 `4.5.44`），安装器会**静默把新版降级覆盖成旧版**。
+
+实现位置：解析完 manifest 之后、下载/改动任何文件**之前**。
+已装版本探测顺序 `index.js`（`const PLUGIN_VERSION`）→ `package.json` → `version.txt`；
+已装版本 **高于** manifest 版本时：
+
+```
+默认        exit 2，并提示「跑 node tools/sync-payload.mjs」
+显式放行    --allow-downgrade / -AllowDowngrade
+            DSH_MEMORY_ALLOW_DOWNGRADE=1（true/yes 亦可）
+```
+
+版本比较用数字段逐段比（`ver_gt` / `Compare-CliVersion`），
+实测 `4.5.9 < 4.5.10`、段数不等（`4.5` == `4.5.0`、`4.5.44 < 4.5.44.1`）均正确。
+
+### 备份清单 5 项 → 11 项
+
+原先只备份 `index.js`、`package.json`、`memtopic`、`client`、`AGENTS.template.md`，
+**回滚会丢 P3 运行时模块和 vendor**（`index.js` 静态 import 它们，缺一个插件直接加载失败）。
+补齐为：`index.js`、`package.json`、`version.txt`、`AGENTS.template.md`、
+`p25-topics.js`、`p3-cost.js`、`p3-readside.js`、`p3-triggers.js`、`memtopic`、`client`、`vendor`。
+实测 11 项全部进入 `_backup-<stamp>/`。
+
+### `--help` 输出越界（外部 patch 没修干净，我修掉了）
+
+原实现 `sed -n '2,40p' "$0"` 把 `set -u`、`RAW_BASE=...` 等**代码行**当帮助打印。
+外部 patch 只是把行号改成 `2,42`，越界照旧（还多打一行）。
+改成按"开头连续注释块"截断：
+
+```bash
+awk 'NR>1 && /^#/ { sub(/^# ?/, ""); print; next } NR>1 { exit }' "$0"
+```
+
+### 顺手修的隐性死代码（我自己发现）
+
+`install.ps1: Get-InstalledPluginVersion` 在 `package.json` 存在但**没有 `version` 字段**时
+直接 `return ''`，导致后面新加的 `version.txt` 兜底**永远走不到**。
+已改成取到值才返回，实测「只有 version.txt」的场景 bash/ps1 两侧都能正确拒绝降级。
+
+### `tools/selftest-installer.sh` 换行符 + `.gitattributes`
+
+`selftest-installer.sh` 原为 CRLF（183 处），Linux/macOS 上直接 `bash` 跑会报
+`$'\r': command not found`。已转 LF 并新增 `.gitattributes` 锁 `*.sh text eol=lf`。
+
+### ⚠️ 跑 selftest 的环境陷阱（本机实测，非脚本缺陷）
+
+本机 PATH 首位是 `/c/Windows/system32/bash`（**WSL 存根**），
+而 `selftest-installer.sh` 内部用 `bash "$INSTALLER"` 拉起安装器 ⇒ 命中 WSL 存根
+⇒ 38 项里 **29 项假阴性**（A0/B0/C0 全 `exit=1`，"index.js 未安装"之类）。
+必须让来自 `/usr/bin` 的 bash 优先：
+
+```bash
+# Git Bash 里
+cd <repo>
+PATH=/usr/bin:$PATH bash tools/selftest-installer.sh
+# 期望：38 passed, 0 failed
+```
+
+### 发版产物
+
+`install-manifest.json` 从 `4.5.31` 同步到 `4.5.44`，补齐 `payload/dsh-memory-4.5.44.zip`
+（28 个文件 / 6,109,786 B raw / 1,690,599 B zip）。
+`node tools/sync-payload.mjs --check` → `CHECK OK`。
+payload 内无 `.db` / `.run/` / `*.bak` 条目（已核）。
+
 ## v4.5.44（2026-11-27）：**修 dream「未落盘」误判 —— 部分冲突导致整轮写入被判失败**
 
 > 第二次真机 dream 后发现的。报告说「未通过 memory_dream_patch 写入任何文件」，
