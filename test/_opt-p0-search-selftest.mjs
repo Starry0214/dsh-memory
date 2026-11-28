@@ -69,3 +69,24 @@ try {
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });
 }
+
+// 4. Verify Jaccard near-duplicate collapsing + zero-delta note skip + semantic-ollama pure math
+import * as sh from '../src/search-helpers.js';
+import * as sem from '../memtopic/src/semantic-ollama.mjs';
+
+const near = sh.dreamDedupeNoteLines([
+  { text: '后端数据库配置已经改为使用 WAL 并发模式运行' },
+  { text: '后端数据库配置已经改为使用 WAL 并发模式运行并开启缓存' },
+  { text: '好的谢谢' },
+]);
+assert.equal(near.length, 1, 'Jaccard near-duplicate collapses to longer sentence');
+assert.ok(near[0].text.includes('并开启缓存'), 'keeps longer higher-info sentence');
+assert.equal(sh.dreamShouldSkipZeroDeltaNote([{ text: '好的' }, { text: '收到' }]), true, 'zero-delta note skipped');
+assert.equal(sh.dreamShouldSkipZeroDeltaNote([{ text: '端口改为 9090 并重启服务' }]), false, 'substantive note kept');
+
+const v1 = new Float32Array([1, 0, 0]);
+const v2 = new Float32Array([0.6, 0.8, 0]);
+assert.ok(Math.abs(sem.cosineSimilarity(v1, v2) - 0.6) < 1e-5, 'cosineSimilarity accurate');
+const rtVec = sem.bufToFloat32(sem.float32ToBuf(v2));
+assert.ok(Math.abs(rtVec[1] - 0.8) < 1e-5, 'Float32 buffer round-trip accurate');
+console.log('opt-p0-search-selftest (full 100% suite): ALL PASS');

@@ -910,7 +910,7 @@ function Test-PayloadFiles([string]$StageDir, $Manifest) {
 function Backup-PluginDir([string]$PluginDir) {
   $r = @{ Created = ''; Items = @() }
   $existing = @()
-  foreach ($name in @('index.js', 'package.json', 'version.txt', 'AGENTS.template.md', 'p25-topics.js', 'p3-cost.js', 'p3-readside.js', 'p3-triggers.js', 'memtopic', 'client', 'vendor')) {
+  foreach ($name in @('index.js', 'package.json', 'version.txt', 'AGENTS.template.md', 'p25-topics.js', 'p3-cost.js', 'p3-readside.js', 'p3-triggers.js', 'memtopic', 'client', 'vendor', 'src')) {
     if (Test-Path -LiteralPath (Join-Path $PluginDir $name)) { $existing += $name }
   }
   if ($existing.Count -eq 0) { return $r }

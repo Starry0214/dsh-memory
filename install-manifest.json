@@ -1,11 +1,11 @@
 {
   "version": "4.5.45",
-  "generatedAt": "2026-11-28T16:57:43.332Z",
+  "generatedAt": "2026-11-28T17:10:30.050Z",
   "files": [
     {
       "path": "AGENTS.template.md",
-      "bytes": 9575,
-      "sha256": "96f499e028c2aaea3e27a1bef68ce3df9e87f948a0760b04befc8444f3c53359"
+      "bytes": 10182,
+      "sha256": "90152a39d9b2b128014bda78502138bece50a25a12e90dad65701b3f6ad2a1d8"
     },
     {
       "path": "client/lib/client.js",
@@ -24,8 +24,8 @@
     },
     {
       "path": "index.js",
-      "bytes": 1863884,
-      "sha256": "ee84ea67d306320bff2aa532f80beec9085b6decffaf7e4a3f2eb829c395ba14"
+      "bytes": 1862477,
+      "sha256": "fb1bbece10166323bbed70d95866a68d28cb49f0c9672656a634efb2092d8f49"
     },
     {
       "path": "memtopic/src/backend-ledger.mjs",
@@ -34,8 +34,8 @@
     },
     {
       "path": "memtopic/src/backend-sqlite.mjs",
-      "bytes": 17076,
-      "sha256": "8a5afdc211efdff9244915c34ce9f02667cee2f870e44b86e047ee4922eb903e"
+      "bytes": 20808,
+      "sha256": "17331337c95125e43cc1f84ef96041f504886765b277b319d0dd2d02f2f823e4"
     },
     {
       "path": "memtopic/src/curation-apply.mjs",
@@ -78,6 +78,11 @@
       "sha256": "c9e527cea9640c7f64d867c1d0f4ea7966b18a1aca06ba3f2a458e7986625ad8"
     },
     {
+      "path": "memtopic/src/semantic-ollama.mjs",
+      "bytes": 7514,
+      "sha256": "3178e3d4c66e5dd39385356ed7b72d1b560622f66b0238dbd7fa41e90abad3da"
+    },
+    {
       "path": "memtopic/src/split-oversized.mjs",
       "bytes": 6019,
       "sha256": "901df178f0e511887b0adfc07bb501f2298d71c9b23b0f2aea193fc3af72234f"
@@ -118,6 +123,16 @@
       "sha256": "0af1f997607ca7708fefcb8bc48949b397c2ecbf9c1290002d1faee401ece965"
     },
     {
+      "path": "src/db-maintenance.js",
+      "bytes": 1613,
+      "sha256": "170817b452002382b18cad2be6faea7a57b5ef0a1142613ab45acd6f4d4589bc"
+    },
+    {
+      "path": "src/search-helpers.js",
+      "bytes": 4041,
+      "sha256": "16bbcf9a1f4a3b2b92cca595b0e3c8d7525cdab40051b8a70be38e11f62ed2ac"
+    },
+    {
       "path": "tools/session-search.mjs",
       "bytes": 80877,
       "sha256": "2ac00676cb0d88e67c54b2d9e5c56f76fffe1dae017f5c68db1880e22536d1e4",
@@ -146,7 +161,7 @@
   ],
   "zip": {
     "name": "dsh-memory-4.5.45.zip",
-    "bytes": 1679750,
-    "sha256": "f1feb1a28493e825371aea886aff1ec355a9a7db5a55c28a648ab52ca3c3f1eb"
+    "bytes": 1686738,
+    "sha256": "a415ba3873c1069974e984d54d9178e3c67206036146cee09e5ba4b046aebd95"
   }
 }

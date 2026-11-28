@@ -325,6 +325,8 @@ import http from "node:http";
 import * as p3Cost from "./p3-cost.js";
 import * as p3Triggers from "./p3-triggers.js";
 import * as p3Readside from "./p3-readside.js";
+import * as searchHelpers from "./src/search-helpers.js";
+import * as dbMaint from "./src/db-maintenance.js";
 import * as p25Topics from "./p25-topics.js";
 // v2.0.9(M3): zstd 能力守卫——Node<22.17 无 zlib.zstdDecompressSync，消息流提取必失败，
 // silent 模式会走 skippedNoFlow 照常消号=批量静默丢失；探测失败则 silent 强制降级 remind（只提醒不消号）。
@@ -5243,50 +5245,8 @@ function noteTopicDistilled(store, topicRef) {
   return !!(st.ok && st.sentences.length > 0 && isNotePointerText(st.sentences[st.sentences.length - 1].text));
 }
 /** 未提炼口径 **A**（M3 定稿）：最后一条指针之后的句数；无指针 ⇒ 全部句数。 */
-/** [opt-4.5.45 满血版] Dream 前置本地规则过滤：精确去重 + 字符 bigram Jaccard(>=0.82) 近似重复合并 + 纯寒暄过滤 */
-const DREAM_TRIVIAL_NOTE_RE = /^(好的|收到|谢谢|明白|ok|done|继续|好|行|嗯|知道了)[。！!?.，,]*$/i;
-function _charBigrams(str) {
-  const clean = String(str || "").toLowerCase().replace(/[\s\u3000，。！？、；：,.!?;:()（）\[\]【】"']+/g, "");
-  const set = new Set();
-  for (let i = 0; i < clean.length - 1; i++) set.add(clean.slice(i, i + 2));
-  return set;
-}
-function _jaccardSim(a, b) {
-  if (!a.size || !b.size) return 0;
-  let inter = 0;
-  for (const x of a) if (b.has(x)) inter += 1;
-  return inter / (a.size + b.size - inter);
-}
-function dreamDedupeNoteLines(sentences, { jaccardThreshold = 0.82 } = {}) {
-  const ss = Array.isArray(sentences) ? sentences : [];
-  const seen = new Set();
-  const kept = [];       // [{ item, raw, bigrams }]
-  for (const item of ss) {
-    const raw = String((item && typeof item === "object") ? (item.text ?? "") : (item ?? "")).trim();
-    if (!raw || raw.length < 4 || DREAM_TRIVIAL_NOTE_RE.test(raw)) continue;
-    const key = raw.toLowerCase().replace(/[\s\u3000]+/g, " ");
-    if (seen.has(key)) continue;
-    const bg = _charBigrams(raw);
-    let mergedIdx = -1;
-    if (bg.size >= 4) {
-      for (let i = 0; i < kept.length; i++) {
-        if (_jaccardSim(bg, kept[i].bigrams) >= jaccardThreshold) { mergedIdx = i; break; }
-      }
-    }
-    seen.add(key);
-    if (mergedIdx >= 0) {
-      // 近似重复：保留更长（信息量更高）的一句
-      if (raw.length > kept[mergedIdx].raw.length) kept[mergedIdx] = { item, raw, bigrams: bg };
-    } else {
-      kept.push({ item, raw, bigrams: bg });
-    }
-  }
-  return kept.map((k) => k.item);
-}
-/** 若未提炼句全部是寒暄/空行/重复（零实质增量），返回 true 直接跳过送入 Dream 子代理 */
-function dreamShouldSkipZeroDeltaNote(unrefSentences) {
-  return dreamDedupeNoteLines(unrefSentences).length === 0;
-}
+const dreamDedupeNoteLines = searchHelpers.dreamDedupeNoteLines;
+const dreamShouldSkipZeroDeltaNote = searchHelpers.dreamShouldSkipZeroDeltaNote;
 
 function noteUnrefinedCount(sentences) {
   const ss = Array.isArray(sentences) ? sentences : [];
@@ -9952,32 +9912,8 @@ function topicDbEnsure() {
     fs.mkdirSync(path.dirname(dbFile), { recursive: true });
     const be = pick.kind === "sqlite" ? new bs.SqliteBackend(dbFile) : new bl.LedgerBackend(dbFile);
     const store = new mod.MemoryStore(be);
-    // [opt-4.5.45] 每 24 小时执行一次轻维护：安全裁剪过期 audit（已先备份 historic_shas）+ PRAGMA optimize
-    try {
-      if (be && typeof be.getMeta === "function" && typeof be.optimize === "function") {
-        const lastM = Number(be.getMeta("db.maint.lastAt") || 0);
-        const nowM = Date.now();
-        if (!Number.isFinite(lastM) || (nowM - lastM) >= 86400000) {
-          if (typeof be.pruneAudit === "function") be.pruneAudit({ maxAgeDays: 180, maxRows: 50000, nowMs: nowM });
-          be.optimize();
-          if (typeof be.setMeta === "function") be.setMeta("db.maint.lastAt", String(nowM));
-        }
-      }
-    } catch (eMaint) { /* 轻维护失败绝不阻断插件启动 */ }
-    // [opt-4.5.45 满血版] 若 .config.json 开启 semanticSearch.enabled，自动挂载本地 Ollama 语义向量打分器并后台增量同步
-    try {
-      const semCfg = PLUGIN_CFG && PLUGIN_CFG.semanticSearch;
-      if (semCfg && semCfg.enabled === true && pick.kind === "sqlite") {
-        import("./memtopic/src/semantic-ollama.mjs").then((semMod) => {
-          if (!semMod || typeof semMod.createOllamaSemanticScorer !== "function") return;
-          const scorer = semMod.createOllamaSemanticScorer(be, semCfg);
-          registerSemanticScorer(scorer);
-          if (scorer.index && typeof scorer.index.syncTopics === "function") {
-            scorer.index.syncTopics(store.topics(), { maxBatch: 20 }).catch(() => {});
-          }
-        }).catch(() => {});
-      }
-    } catch (eSemInit) { /* 语义模块可选，失败静默退回纯词面 BM25 */ }
+    dbMaint.runTopicDbMaintenance(be);
+    dbMaint.attachOptionalSemantic(be, store, PLUGIN_CFG && PLUGIN_CFG.semanticSearch, registerSemanticScorer);
     TOPICDB.api = mod; TOPICDB.store = store; TOPICDB.ready = true; TOPICDB.err = null;
     TOPICDB.close = () => { try { be.close(); } catch (e) { /* noop */ } };
     TOPICDB.dbFile = dbFile;
@@ -10025,30 +9961,7 @@ function topicDbQueryOf(args) {
   return "";
 }
 /** 极简分词（与 md 检索的 tokenize 同语义：空白/标点切分 + 中文整串保留） */
-// [opt-p0] 零依赖中文切词器（Node 18+/Electron 原生内置 Intl.Segmenter；不可用时自动退回标点切分）
-const _ZH_SEGMENTER = (typeof Intl !== "undefined" && typeof Intl.Segmenter === "function")
-  ? new Intl.Segmenter("zh-CN", { granularity: "word" })
-  : null;
-const _CJK_RUN_RE = /[\u4e00-\u9fff]{4,}/;
-const _ZH_STOP_WORDS = new Set(["的", "了", "和", "是", "在", "有", "我", "你", "他", "她", "它", "们", "这", "那", "吗", "呢", "吧", "啊", "把", "被", "给", "对", "与", "及", "或", "等", "个", "中", "上", "下"]);
-
-function topicDbTokens(q) {
-  const s = String(q || "").toLowerCase();
-  const parts = s.split(/[\s,，、;；:：|/\\()（）\[\]【】"']+/).filter(Boolean);
-  const out = new Set(parts);
-  if (_ZH_SEGMENTER) {
-    for (const part of parts) {
-      if (!_CJK_RUN_RE.test(part)) continue;
-      for (const seg of _ZH_SEGMENTER.segment(part)) {
-        if (!seg.isWordLike) continue;
-        const w = String(seg.segment || "").trim();
-        if (w.length >= 2 && !_ZH_STOP_WORDS.has(w)) out.add(w);
-      }
-    }
-  }
-  if (s.trim().length >= 2 && !out.size) out.add(s.trim());
-  return [...out].filter((x) => x.length >= 1);
-}
+const topicDbTokens = searchHelpers.topicDbTokens;
 // [topicdb][task-16] trigger 三视图（数据层 task-8 的判据要在用户可见面落地）：
 //   · topicDbTriggers      = **effectiveTriggers**（已剔除泛化词）⇒ 参与检索加权 / 冲突并列 / 注册表切片；
 //   · topicDbAllTriggers   = activeTriggers（含泛化词）⇒ 只用于 like 过滤（查找要能命中）与"全部"展示；

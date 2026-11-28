@@ -17,7 +17,7 @@ jobs:
       - name: Syntax check JS/MJS
         run: |
           node --check index.js
-          for f in p25-topics.js p3-cost.js p3-readside.js p3-triggers.js memtopic/src/*.mjs tools/eval-search.mjs tools/sync-payload.mjs tools/session-search.mjs; do
+          for f in p25-topics.js p3-cost.js p3-readside.js p3-triggers.js src/*.js memtopic/src/*.mjs tools/eval-search.mjs tools/sync-payload.mjs tools/session-search.mjs; do
             node --check "$f"
           done
       - name: Syntax check shell installers

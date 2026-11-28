@@ -605,7 +605,7 @@ for n in $TARGETS; do
   mkdir -p "$pdir"
   stamp="$(date +%Y%m%d_%H%M%S)"
   existing=""
-  for f in index.js package.json version.txt AGENTS.template.md p25-topics.js p3-cost.js p3-readside.js p3-triggers.js memtopic client vendor; do
+  for f in index.js package.json version.txt AGENTS.template.md p25-topics.js p3-cost.js p3-readside.js p3-triggers.js memtopic client vendor src; do
     [ -e "$pdir/$f" ] && existing="$existing $f"
   done
   if [ -n "$existing" ]; then
