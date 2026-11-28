@@ -5243,6 +5243,23 @@ function noteTopicDistilled(store, topicRef) {
   return !!(st.ok && st.sentences.length > 0 && isNotePointerText(st.sentences[st.sentences.length - 1].text));
 }
 /** 未提炼口径 **A**（M3 定稿）：最后一条指针之后的句数；无指针 ⇒ 全部句数。 */
+/** [opt-4.5.45] Dream 前置本地规则过滤：进 LLM 前去除规范化重复句与纯寒暄/极短噪音，节省子代理 token */
+const DREAM_TRIVIAL_NOTE_RE = /^(好的|收到|谢谢|明白|ok|done|继续|好|行|嗯|知道了)[。！!?.，,]*$/i;
+function dreamDedupeNoteLines(sentences) {
+  const ss = Array.isArray(sentences) ? sentences : [];
+  const seen = new Set();
+  const kept = [];
+  for (const item of ss) {
+    const raw = String((item && typeof item === "object") ? (item.text ?? "") : (item ?? "")).trim();
+    if (!raw || raw.length < 4 || DREAM_TRIVIAL_NOTE_RE.test(raw)) continue;
+    const key = raw.toLowerCase().replace(/[\s\u3000]+/g, " ");
+    if (seen.has(key)) continue;
+    seen.add(key);
+    kept.push(item);
+  }
+  return kept;
+}
+
 function noteUnrefinedCount(sentences) {
   const ss = Array.isArray(sentences) ? sentences : [];
   for (let i = ss.length - 1; i >= 0; i--) {
@@ -9904,6 +9921,18 @@ function topicDbEnsure() {
     fs.mkdirSync(path.dirname(dbFile), { recursive: true });
     const be = pick.kind === "sqlite" ? new bs.SqliteBackend(dbFile) : new bl.LedgerBackend(dbFile);
     const store = new mod.MemoryStore(be);
+    // [opt-4.5.45] 每 24 小时执行一次轻维护：安全裁剪过期 audit（已先备份 historic_shas）+ PRAGMA optimize
+    try {
+      if (be && typeof be.getMeta === "function" && typeof be.optimize === "function") {
+        const lastM = Number(be.getMeta("db.maint.lastAt") || 0);
+        const nowM = Date.now();
+        if (!Number.isFinite(lastM) || (nowM - lastM) >= 86400000) {
+          if (typeof be.pruneAudit === "function") be.pruneAudit({ maxAgeDays: 180, maxRows: 50000, nowMs: nowM });
+          be.optimize();
+          if (typeof be.setMeta === "function") be.setMeta("db.maint.lastAt", String(nowM));
+        }
+      }
+    } catch (eMaint) { /* 轻维护失败绝不阻断插件启动 */ }
     TOPICDB.api = mod; TOPICDB.store = store; TOPICDB.ready = true; TOPICDB.err = null;
     TOPICDB.close = () => { try { be.close(); } catch (e) { /* noop */ } };
     TOPICDB.dbFile = dbFile;
@@ -10014,7 +10043,7 @@ function markTopicHits(store, list, why) {
     if (!store || typeof store.markHit !== "function" || !Array.isArray(list) || !list.length) return 0;
     const now = Date.now();
     if (HIT_LAST.size > 2000) HIT_LAST.clear();   // 上限防长驻增长（同 PLUGIN_SUBAGENT_SIDS 手法）
-    let n = 0;
+    const pendingIds = [];
     for (const h of list) {
       const t = (h && h.topic) || h || {};
       const id = t && t.id;
@@ -10023,8 +10052,18 @@ function markTopicHits(store, list, why) {
       if (local != null && now - local < HIT_DEDUPE_MS) continue;          // 同进程 1h 内已记过
       const last = t.lastHitAt != null ? Number(t.lastHitAt) : null;
       if (last != null && now - last < HIT_DEDUPE_MS) { HIT_LAST.set(id, last); continue; }   // 跨重启也认
-      try { store.markHit(id, { actor: "runtime" }); HIT_LAST.set(id, now); n += 1; }
-      catch (e) { try { monitorEvent("intent", "markhit-error " + id + " " + String((e && e.message) || e).slice(0, 80)); } catch (e2) { } }
+      pendingIds.push(id);
+    }
+    let n = 0;
+    if (pendingIds.length) {
+      const runBatch = () => {
+        for (const id of pendingIds) {
+          try { store.markHit(id, { actor: "runtime" }); HIT_LAST.set(id, now); n += 1; }
+          catch (e) { try { monitorEvent("intent", "markhit-error " + id + " " + String((e && e.message) || e).slice(0, 80)); } catch (e2) { } }
+        }
+      };
+      if (typeof store.runInTransaction === "function") store.runInTransaction(runBatch);
+      else runBatch();
     }
     if (n) { try { monitorEvent("intent", "hit-renew " + String(why || "") + " n=" + n); } catch (e3) { } }
     return n;
@@ -10125,10 +10164,10 @@ function topicDbSearchTopics(store, q, { maxTopics = 6, semanticHits = null, now
     //   按设计该被 dream 提炼进长期主题后收敛；不压它就会把沉淀好的结论挤下去。
     //   ×0.6 只影响**排序**不影响**召回**（笔记仍可被搜到，只是不再轻易占第一）。
     //   想彻底关掉：把 NOTE_TOPIC_SEARCH_PENALTY 改成 1。
-    // [opt-p0] 温和时间/命中衰减（90 天半衰期，乘数钳制 [0.88, 1.12]，不遮蔽旧知识但优先近期确认结论）
+    // [opt-4.5.45] 温和时间衰减（90 天半衰期，乘数钳制 [0.88, 1.12]；只用 updatedAt，禁用 lastHitAt 避免正反馈与连搜分数漂移）
     if (score > 0) {
       const refNow = Number.isFinite(nowMs) ? nowMs : Date.now();
-      const freshTs = Math.max(Number(item.t.updatedAt) || 0, Number(item.t.lastHitAt) || 0);
+      const freshTs = Number(item.t.updatedAt) || 0;
       if (freshTs > 0 && refNow >= freshTs) {
         const ageDays = (refNow - freshTs) / 86400000;
         const decay = Math.exp(-Math.LN2 * (ageDays / 90));
@@ -10237,9 +10276,13 @@ function topicDbRenderSearch(store, q, { budget = TOPICDB_SEARCH_BUDGET, brief =
   let used = out.length + briefTip.length + 2;
   const fullBlocks = [];
   const restTopics = [];
+  const briefHeadOf = (t, score) => {
+    const stLbl = TOPIC_STATE_LABEL[t.state] || t.state;
+    return "[" + t.id + "] " + t.name + "（" + stLbl + "·" + t.sentences + "句·相关度" + score + "）";
+  };
   for (const { topic: t, score, hits: hs } of hits) {
     const body = hs.length ? hitLineOf(hs[0], BRIEF_LINE_CAP) : "  - （主题名/triggers 命中，无正文行摘录）";
-    const block = topicHeadOf(t, score) + "\n" + body;
+    const block = briefHeadOf(t, score) + "\n" + body;
     if (used + block.length + 2 <= budget) { fullBlocks.push(block); used += block.length + 2; }
     else restTopics.push("- topic:" + t.id + "「" + String(t.name).slice(0, 18) + "」相关度 " + score);
   }
@@ -15125,13 +15168,80 @@ function topicDbRegisterTools(toolSvc, deps = {}) {
       } catch (e) { return JSON.stringify(topicDbMemErr(e)); }
     },
   });
+
+  // [opt-4.5.45] memory_correct：显式事实纠错/取代（接入 store.supersedeSentence，旧句检索隐藏、审计保留）
+  compatTool(toolSvc, {
+    name: "memory_correct",
+    description: "用新结论取代主题中已过时或错误的旧句（旧句在检索中自动隐藏，但物理行与审计链完整保留）。适合用户明确纠错或配置/方案变更时即时更新。",
+    parameters: {
+      type: "object",
+      properties: {
+        topic: { type: "string", description: "主题 ID（如 T-0123）或主题名" },
+        oldSentenceId: { type: "number", description: "可选：要取代的旧句 ID（与 oldText 二选一）" },
+        oldText: { type: "string", description: "可选：要取代的旧句精确原文（与 oldSentenceId 二选一）" },
+        newText: { type: "string", description: "新的正确结论文本" },
+        reason: { type: "string", description: "可选：更正原因" }
+      },
+      required: ["topic", "newText"]
+    },
+    output: out,
+    async execute(args) {
+      const store = await readStore();
+      if (!store) return topicDbUnavailable();
+      try {
+        const a = (args && typeof args === "object") ? args : {};
+        const r = store.supersedeSentence({
+          topic: a.topic,
+          oldSentenceId: a.oldSentenceId != null ? Number(a.oldSentenceId) : null,
+          oldText: typeof a.oldText === "string" ? a.oldText : null,
+          newText: a.newText,
+          reason: typeof a.reason === "string" ? a.reason : "user-correct",
+          actor: "runtime",
+        });
+        let exportScheduled = false;
+        try { exportScheduled = topicDbScheduleAutoExport("correct") === true; } catch (eX) { }
+        return JSON.stringify({ ok: true, ...r, exportScheduled });
+      } catch (e) { return JSON.stringify(Object.assign(topicDbMemErr(e), { ok: false })); }
+    },
+  });
+
+  // [opt-4.5.45] memory_forget：显式遗忘/作废单条记忆句（写墓碑与审计，不破坏历史防复活）
+  compatTool(toolSvc, {
+    name: "memory_forget",
+    description: "显式作废/遗忘主题中某条过时或不再需要记住的句子（写入行级墓碑并留审计记录，检索不再出现）。",
+    parameters: {
+      type: "object",
+      properties: {
+        topic: { type: "string", description: "主题 ID（如 T-0123）或主题名" },
+        sentenceId: { type: "number", description: "可选：要作废的句子 ID" },
+        text: { type: "string", description: "可选：要作废的句子原文" },
+        reason: { type: "string", description: "可选：遗忘/作废原因" }
+      },
+      required: ["topic"]
+    },
+    output: out,
+    async execute(args) {
+      const store = await readStore();
+      if (!store) return topicDbUnavailable();
+      try {
+        const a = (args && typeof args === "object") ? args : {};
+        const sel = {};
+        if (a.sentenceId != null) sel.id = Number(a.sentenceId);
+        if (typeof a.text === "string" && a.text.trim()) sel.text = a.text;
+        const r = store.deleteSentence(a.topic, sel, { actor: "runtime", reason: typeof a.reason === "string" ? a.reason : "user-forget" });
+        let exportScheduled = false;
+        try { exportScheduled = topicDbScheduleAutoExport("forget") === true; } catch (eX) { }
+        return JSON.stringify({ ok: true, result: r, exportScheduled });
+      } catch (e) { return JSON.stringify(Object.assign(topicDbMemErr(e), { ok: false })); }
+    },
+  });
   return true;
 }
 
 // [topicdb] 暴露给回归脚本（与 __maintenanceInjectReminder 同款做法：行为断言必须能直调）
 export { TOPICDB as __topicdb, topicDbSync as __topicdbSync, topicDbEnsure as __topicdbEnsure,
   topicDbInjectionParts as __topicdbInjectionParts, topicDbRegisterTools as __topicdbRegisterTools,
-  topicDbRenderSearch as __topicdbRenderSearch, topicDbSearchTopics as __topicdbSearchTopics, topicDbTokens as __topicdbTokens, topicDbRegistrySlice as __topicdbRegistrySlice };   // [perf 自测] 快/慢路径等价断言用
+  topicDbRenderSearch as __topicdbRenderSearch, topicDbSearchTopics as __topicdbSearchTopics, topicDbTokens as __topicdbTokens, topicDbRegistrySlice as __topicdbRegistrySlice, registerSemanticScorer as __registerSemanticScorer, dreamDedupeNoteLines as __dreamDedupeNoteLines };   // [perf 自测] 快/慢路径等价断言用
 // [4.5.32 · 2026-11-24 · P3] 打分公式与写侧 trigger 自动并入的自测钩子（test/_search-bm25-selftest.mjs）
 export { suggestSplitPoints as __suggestSplitPoints };
 // [topicdb] v3.5.1（task-10）新增测试钩子：面板/stats 快照/预览语义/健康计数必须能被脚本直调断言
@@ -19989,25 +20099,9 @@ DREAM_TEST_HOOKS.limits = { main: PROJECT_CHAR_HARD, detail: DETAIL_TOPIC_CHAR_L
                 agent.inject(makeMessage(_p3r1));
                 injectedParts.push("读取纪律");
                 p3CostBump("startupInject", { n: 1, injectedChars: _p3r1.length, estTokens: p3Cost.estTokens(_p3r1.length) }, { sid: sidOfInject || "", trigger: "R1", ok: 1 });
-                // [P2.5 读侧] 上会话桥接：同工作区最近一个**别的会话**的检查点（≤1500 字，带「N 小时前」）
-                try {
-                  const _agR1 = agent && (agent.session || agent);
-                  const _cwR1 = String((_agR1 && ((_agR1.header && _agR1.header.cwd) || _agR1.cwd)) || "");
-                  const _sid8R1 = (typeof p25Topics.sid8Of === "function") ? String(p25Topics.sid8Of(String(sidOfInject || "")) || "") : "";
-                  if (_cwR1 && _sid8R1 && TOPICDB.enabled && TOPICDB.store) {
-                    const prev = p25ReadPreviousSession(TOPICDB.store, _cwR1, _sid8R1);
-                    if (prev && prev.text) {
-                      const br = p3Readside.buildPreviousSessionBridge({ prevCheckpoint: prev.text, wsKey: prev.wsKey, ageHours: prev.ageHours });
-                      if (br && br.text) {
-                        agent.inject(makeMessage("<system-reminder>\n" + br.text + "\n</system-reminder>"));
-                        injectedParts.push("上会话桥接");
-                        p3CostBump("startupInject", { n: 1, injectedChars: br.chars || br.text.length, estTokens: p3Cost.estTokens(br.chars || br.text.length) }, { sid: sidOfInject || "", trigger: "R1-bridge", ok: 1 });
-                      }
-                    }
-                  }
-                } catch (eP3br) { /* 桥接失败不影响纪律头/稳定层 */ }
               } catch (eP3r1) { /* 纪律头注入失败不影响稳定层 */ }
             }
+            // [opt-4.5.45 Prompt Cache 前缀优先] 静态稳定层紧跟静态读取纪律之后注入，动态上会话桥接置后，最大化跨会话 KV Cache 命中
             if (stableParts.length > 0 && TOPSESSION) {   // v2.3.8 F1: 子代理不吃稳定层注入（防 ghost 轮+省 5K tok/次）
               agent.inject(makeMessage(
                 "<system-reminder>\n以下为跨会话持久记忆（dsh-memory 稳定层，自动注入）。按需引用；更具体细节请调用 memory_search 工具。\n" + stableParts.join("\n\n") + "\n</system-reminder>"
@@ -20016,6 +20110,25 @@ DREAM_TEST_HOOKS.limits = { main: PROJECT_CHAR_HARD, detail: DETAIL_TOPIC_CHAR_L
             } else if (stableParts.length === 0) {
               cwarn("[dsh-memory] 稳定层为空（global/index 读取失败）");
             }   // v2.4.3.1：稳定层非空但 TOPSESSION=false（子代理故意零注入）→ 不再误报「读取失败」
+            if (TOPSESSION) {
+              // [P2.5 读侧] 动态上会话桥接放在静态稳定层之后（≤1500 字，带「N 小时前」）
+              try {
+                const _agR1 = agent && (agent.session || agent);
+                const _cwR1 = String((_agR1 && ((_agR1.header && _agR1.header.cwd) || _agR1.cwd)) || "");
+                const _sid8R1 = (typeof p25Topics.sid8Of === "function") ? String(p25Topics.sid8Of(String(sidOfInject || "")) || "") : "";
+                if (_cwR1 && _sid8R1 && TOPICDB.enabled && TOPICDB.store) {
+                  const prev = p25ReadPreviousSession(TOPICDB.store, _cwR1, _sid8R1);
+                  if (prev && prev.text) {
+                    const br = p3Readside.buildPreviousSessionBridge({ prevCheckpoint: prev.text, wsKey: prev.wsKey, ageHours: prev.ageHours });
+                    if (br && br.text) {
+                      agent.inject(makeMessage("<system-reminder>\n" + br.text + "\n</system-reminder>"));
+                      injectedParts.push("上会话桥接");
+                      p3CostBump("startupInject", { n: 1, injectedChars: br.chars || br.text.length, estTokens: p3Cost.estTokens(br.chars || br.text.length) }, { sid: sidOfInject || "", trigger: "R1-bridge", ok: 1 });
+                    }
+                  }
+                }
+              } catch (eP3br) { /* 桥接失败不影响纪律头/稳定层 */ }
+            }
             if (latest && latest.text && TOPSESSION) {   // v2.3.8 F1: 【最近一次会话压缩点】进子代理曾直接诱发 ghost 轮重写（756123d9 事故）
               // v2.6.7（W1）：摘要只报**字节**（被测量沿用「全文剥 dump」）——不在此打印字符，避免与
               //   checkSizeOverflow 的「剥 intent 面」字符数形成「同一文件两个字符数」的新漂移；
@@ -20633,8 +20746,23 @@ DREAM_TEST_HOOKS.limits = { main: PROJECT_CHAR_HARD, detail: DETAIL_TOPIC_CHAR_L
             try { monitorEvent("recall", "inject sid8=" + recallSid8(sid) + " chars=" + text.length + " kind=RT turn=" + turn + (text.indexOf("相关领域") >= 0 ? " clue=1" : "")); } catch (eM) { /* 忽略 */ }
           }
         }
-        // ── ② R3 兜底：recall 未注入 且 `turn - lastNudgeTurn >= 8` ⇒ 同一通道 append（**append 成功后才置** lastNudgeTurn）──
-        const r3Due = turn > 0 && (turn - lastNudge) >= RECALL_EVERY_N;
+        // ── ② R3 兜底：recall 未注入 且满足条件化 shouldNudge（非纯寒暄且近期未主动检索）⇒ 同一通道 append ──
+        const _r3UserText = (() => {
+          try {
+            const c = userMsg && userMsg.content;
+            if (typeof c === "string") return c;
+            if (Array.isArray(c)) return c.map((x) => (typeof x === "string" ? x : (x && x.text) || "")).join(" ");
+          } catch (eU) { }
+          return "";
+        })();
+        const r3Due = turn > 0 && (turn - lastNudge) >= RECALL_EVERY_N
+          && p3Readside.shouldNudge({
+            turn: RECALL_EVERY_N,
+            everyN: RECALL_EVERY_N,
+            lastNudgeTurn: 0,
+            lastSearchTurn: (st && Number.isFinite(st.lastSearchTurn) && (turn - st.lastSearchTurn) < RECALL_EVERY_N) ? RECALL_EVERY_N : null,
+            contextText: _r3UserText || undefined,
+          });
         if (recallInjected) {
           if (r3Due) recallSkipR3("R3-won", sid);   // 同轮已由 RT 占位（M-1：R3 让位也要留痕）
         } else if (r3Due) {
@@ -22688,7 +22816,16 @@ if (toolSvc !== undefined && typeof toolSvc.register === "function") {
             //   brief 会让其上下文变薄；只有顶层会话（模型主动检索）才默认 brief。
             try {
               const _ag = exec && exec.agent;
-              if (_ag && typeof isTopLevelSession === "function" && !isTopLevelSession(_ag)) _detail = true;
+              if (_ag && typeof isTopLevelSession === "function") {
+                if (!isTopLevelSession(_ag)) _detail = true;
+                else {
+                  const _sidMs = String((_ag.session && _ag.session.id) || "");
+                  if (_sidMs && typeof p3SessionState === "function") {
+                    const _stMs = p3SessionState(_sidMs);
+                    if (_stMs) _stMs.lastSearchTurn = Number(_stMs.turn) || 0;
+                  }
+                }
+              }
             } catch (eAg) { /* 身份判断失败 ⇒ 保持默认 */ }
             // v1.12.18.5: 宽松归一化——异构调用方参数形态兼容（字符串/数组/嵌套对象/位置字段），
             // 未命中时打印形状日志（首次排障用），避免搜索静默降级为用法回显。
