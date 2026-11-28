@@ -10,6 +10,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { performance } from 'node:perf_hooks';
 
 function parseArgs(argv) {
@@ -42,8 +43,8 @@ async function main() {
     console.error('queries.json 必须是非空数组');
     process.exit(1);
   }
-  const { SqliteBackend } = await import(path.resolve('memtopic/src/backend-sqlite.mjs'));
-  const { MemoryStore } = await import(path.resolve('memtopic/src/memory-store.mjs'));
+  const { SqliteBackend } = await import(pathToFileURL(path.resolve('memtopic/src/backend-sqlite.mjs')).href);
+  const { MemoryStore } = await import(pathToFileURL(path.resolve('memtopic/src/memory-store.mjs')).href);
   const be = new SqliteBackend(args.db);
   const store = new MemoryStore(be);
 

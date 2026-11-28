@@ -828,7 +828,7 @@ const PS_BACKUP = BACKUP_ROOT.replace(/\//g, "\\");
 //   为什么是 3.0 而不是 2.9：本批改的是**语义与契约**（错误可见性、水位/候选口径、账本保护、单元写失败可归因），
 //   不是叠加特性；且事后证明最关键的修复（`archivePendingEntry`）**覆盖面比设计时以为的更宽**。
 //   历史：v2.8.4（T1）时版本号曾停在 2.5.6，导致"重启后无法据版本判断加载了哪份字节" ⇒ 三处版本落点必须同步。
-const PLUGIN_VERSION = "4.5.44";
+const PLUGIN_VERSION = "4.5.45";
 // v2.8.4（T1·**构建指纹**）：版本号是人写的常量，**不能**回答用户重启后最关心的那个问题——"这次重启到底加载了哪份字节？"
 //   事故背景（2026-09-18）：同步了新构建、重启后横幅仍打 `就绪 v2.5.6`，用户据此无法确认加载是否成功。
 //   ⇒ 加载时自读本文件，把 **字节数 + sha256 前 8 位** 打进就绪行；与磁盘副本一比即知新旧（只读自身，零副作用）。
@@ -5899,8 +5899,10 @@ function dreamPrescreenNoteLinks(rows, noteRows, opts) {
     let lastPtr = -1;
     for (let i = 0; i < sents.length; i++) { const tx = (sents[i] && typeof sents[i] === "object") ? sents[i].text : sents[i]; if (isNotePointerText(tx)) lastPtr = i; }
     const unref = sents.slice(lastPtr + 1);
-    const snippet = dreamPrescreenSnippet(unref);
-    const noteText = unref.map((s) => String((s && typeof s === "object") ? (s.text || "") : (s || ""))).join("\n");
+    const dedupedUnref = dreamDedupeNoteLines(unref);
+    const effectiveUnref = dedupedUnref.length ? dedupedUnref : unref;
+    const snippet = dreamPrescreenSnippet(effectiveUnref);
+    const noteText = effectiveUnref.map((s) => String((s && typeof s === "object") ? (s.text || "") : (s || ""))).join("\n");
     // [I'-3] note 所属工作区（`笔记·<wsKey>/<sid8>` ⇒ wsKey）用于同工作区线加权
     const _noteName = String(nt.name || "");
     const wsKey = _noteName.replace(/^笔记·/, "").split("/")[0];

@@ -1,6 +1,6 @@
 {
-  "version": "4.5.44",
-  "generatedAt": "2026-11-28T15:47:32.681Z",
+  "version": "4.5.45",
+  "generatedAt": "2026-11-28T16:57:43.332Z",
   "files": [
     {
       "path": "AGENTS.template.md",
@@ -24,8 +24,8 @@
     },
     {
       "path": "index.js",
-      "bytes": 1856968,
-      "sha256": "0655bba64b5c259aa58a49e6410506d1160dc820f2c467d14e48e6ca2d13f73f"
+      "bytes": 1863884,
+      "sha256": "ee84ea67d306320bff2aa532f80beec9085b6decffaf7e4a3f2eb829c395ba14"
     },
     {
       "path": "memtopic/src/backend-ledger.mjs",
@@ -34,8 +34,8 @@
     },
     {
       "path": "memtopic/src/backend-sqlite.mjs",
-      "bytes": 17975,
-      "sha256": "d6f4ea92b89d1ab86688a93470853db1117d97a2d592285aab64127cc3f4ed14"
+      "bytes": 17076,
+      "sha256": "8a5afdc211efdff9244915c34ce9f02667cee2f870e44b86e047ee4922eb903e"
     },
     {
       "path": "memtopic/src/curation-apply.mjs",
@@ -69,8 +69,8 @@
     },
     {
       "path": "memtopic/src/memory-store.mjs",
-      "bytes": 157254,
-      "sha256": "ba5f128719528cb41bc5b0522cc98537c413cbbbe2da831763b2298be6e0426a"
+      "bytes": 158507,
+      "sha256": "da453a1f371a4a5f959ff0eab156427b2431a0b83df922d09e40f5a9f080ff11"
     },
     {
       "path": "memtopic/src/migrate.mjs",
@@ -115,7 +115,7 @@
     {
       "path": "package.json",
       "bytes": 628,
-      "sha256": "f749e32da8eda04f03c9e84c730aa52f6bb970342959930a1705760e03883c85"
+      "sha256": "0af1f997607ca7708fefcb8bc48949b397c2ecbf9c1290002d1faee401ece965"
     },
     {
       "path": "tools/session-search.mjs",
@@ -140,13 +140,13 @@
     },
     {
       "path": "version.txt",
-      "bytes": 6,
-      "sha256": "0866f6d4379bee2bc24ee7333a0e899a4367763b81e9d3006c93dcd519021c2a"
+      "bytes": 7,
+      "sha256": "0dc23e1de068a10f9504c3ebb8a35aed17239cdc2f9bef7bddef7037985eecd7"
     }
   ],
   "zip": {
-    "name": "dsh-memory-4.5.44.zip",
-    "bytes": 1677995,
-    "sha256": "e07afb8cfccf15632fc607427049cb633eccc778d27cf244795a17c6b4b9c062"
+    "name": "dsh-memory-4.5.45.zip",
+    "bytes": 1679750,
+    "sha256": "f1feb1a28493e825371aea886aff1ec355a9a7db5a55c28a648ab52ca3c3f1eb"
   }
 }

@@ -138,9 +138,8 @@ const fxFile = path.join(TMP, "fx.db");
   const BM25_K1 = 1.2, BM25_B = 0.75, HW_NAME = 3, HW_TRIG = 1, FLOOR = 0.15;
   const NOTE_PENALTY = 0.6;   // [4.5.33] 与线上同口径：会话笔记主题检索降权
   const isNoteName = (n) => /^笔记·/.test(String(n || ""));
-  function refSearch(q, maxTopics) {
-    const tokens = String(q || "").toLowerCase().split(/[\s,，、;；:：|/\\()（）\[\]【】"']+/).filter(Boolean);
-    const uniq = [...new Set(tokens)];
+  function refSearch(q, maxTopics, fixedNow) {
+    const uniq = mod.__topicdbTokens(q);
     if (!uniq.length) return { hits: [], conflicts: [] };
     const all = store.topics();
     const live = [];
@@ -160,7 +159,7 @@ const fxFile = path.join(TMP, "fx.db");
         const low = String(r.text).toLowerCase();
         const hit = uniq.filter((tk) => low.includes(tk));
         if (!hit.length) continue;
-        rowHits.push({ text: r.text, src: r.src || "", hit });
+        rowHits.push({ text: r.text, src: r.src || "", hit, updatedAt: Number(r.updatedAt) || 0, ord: Number(r.ord) || 0 });
         for (const tk of hit) seen.add(tk);
       }
       for (const tk of seen) dfMap.set(tk, (dfMap.get(tk) || 0) + 1);
@@ -178,8 +177,25 @@ const fxFile = path.join(TMP, "fx.db");
       for (const [tk, tf] of tfMap) score += idfOf(tk) * ((tf * (BM25_K1 + 1)) / (tf + norm));
       for (const tk of item.nameHits) score += HW_NAME * idfOf(tk);
       for (const tk of item.trigHits) score += HW_TRIG * idfOf(tk);
+      if (score > 0) {
+        const freshTs = Number(item.t.updatedAt) || 0;
+        if (freshTs > 0 && fixedNow >= freshTs) {
+          const ageDays = (fixedNow - freshTs) / 86400000;
+          score *= (0.88 + 0.24 * Math.exp(-Math.LN2 * (ageDays / 90)));
+        }
+      }
       if (score > 0 && isNoteName(item.t.name)) score *= NOTE_PENALTY;
-      if (score > 0) scored.push({ topic: item.t, score: Math.round(score * 100) / 100, hits: item.rowHits.slice(0, 3).map((x) => ({ text: x.text, src: x.src })) });
+      if (score > 0) {
+        const rankedRows = item.rowHits.length > 1
+          ? item.rowHits.slice().sort((a, b) => {
+              let sa = 0, sb = 0;
+              for (const tk of a.hit) sa += idfOf(tk);
+              for (const tk of b.hit) sb += idfOf(tk);
+              return (sb - sa) || (b.updatedAt - a.updatedAt) || (b.ord - a.ord);
+            })
+          : item.rowHits;
+        scored.push({ topic: item.t, score: Math.round(score * 100) / 100, hits: rankedRows.slice(0, 3).map((x) => ({ text: x.text, src: x.src })) });
+      }
     }
     scored.sort((a, b) => b.score - a.score || (b.topic.updatedAt || 0) - (a.topic.updatedAt || 0));
     const topScore = scored.length ? scored[0].score : 0;
@@ -188,10 +204,11 @@ const fxFile = path.join(TMP, "fx.db");
   }
   const norm = (r) => JSON.stringify((r.hits || []).map((h) => ({ id: h.topic.id, name: h.topic.name, score: h.score, hits: h.hits })));
   const queries = ["缓存", "性能", "索引 刷新", "归档", "合并", "墓碑", "主主题", "0.1 元", "不存在的词zzz", "缓存 归档 索引"];
+  const fixedNow = Date.now();
   let same = true; let bad = "";
   for (const q of queries) {
-    const fast = mod.__topicdbSearchTopics(store, q, { maxTopics: 8 });
-    const slow = refSearch(q, 8);
+    const fast = mod.__topicdbSearchTopics(store, q, { maxTopics: 8, nowMs: fixedNow });
+    const slow = refSearch(q, 8, fixedNow);
     if (norm(fast) !== norm(slow)) { same = false; bad = q + "\nfast=" + norm(fast).slice(0, 300) + "\nslow=" + norm(slow).slice(0, 300); break; }
   }
   ok(same, "D1 memory_search 主题检索：fast（批量+SQL 预过滤）与优化前参考实现逐字节等价", bad);
@@ -223,15 +240,15 @@ try {
     // 真机等价：对 5 个常见 query 与参考实现比对（只比 topic/score/hits）
     const norm2 = (r) => JSON.stringify((r.hits || []).map((h) => ({ id: h.topic.id, score: h.score, hits: h.hits })));
     let sameReal = true; let badReal = "";
+    const fixedNowReal = Date.now();
     for (const q of ["缓存", "记忆", "主题库", "session_search", "安装器"]) {
-      const fast = mod.__topicdbSearchTopics(store, q, { maxTopics: 8 });
-      // 参考：临时禁用快路径（store 上抹掉批量方法 ⇒ 走 readTopic 回落分支）
-      const savedSearch = store.searchSentencesByTokens;
-      const savedMerge = store.mergeViewTopicIds;
-      try { delete store.searchSentencesByTokens; delete store.mergeViewTopicIds; } catch (e) {}
-      const slow = mod.__topicdbSearchTopics(store, q, { maxTopics: 8 });
-      if (savedSearch) store.searchSentencesByTokens = savedSearch;
-      if (savedMerge) store.mergeViewTopicIds = savedMerge;
+      const fast = mod.__topicdbSearchTopics(store, q, { maxTopics: 8, nowMs: fixedNowReal });
+      // 参考：用自有属性遮蔽原型方法 ⇒ 真正进入 readTopic 回落分支（原 delete 对原型方法无效）
+      store.searchSentencesByTokens = undefined;
+      store.mergeViewTopicIds = undefined;
+      let slow;
+      try { slow = mod.__topicdbSearchTopics(store, q, { maxTopics: 8, nowMs: fixedNowReal }); }
+      finally { delete store.searchSentencesByTokens; delete store.mergeViewTopicIds; }
       if (norm2(fast) !== norm2(slow)) { sameReal = false; badReal = q + " fast=" + norm2(fast).slice(0, 200) + " slow=" + norm2(slow).slice(0, 200); break; }
     }
     ok(sameReal, "E3 真机 5 个 query：快路径与 readTopic 回落路径结果等价", badReal);

@@ -1,5 +1,17 @@
 [
   { "query": "安装脚本升级防降级", "expectTopics": ["安装器", "升级"] },
   { "query": "主题库超限拆分熔断", "expectTopics": ["超限治理", "dream"] },
-  { "query": "session-search CLI 版本保留", "expectTopics": ["session-search", "CLI"] }
+  { "query": "session-search CLI 版本保留", "expectTopics": ["session-search", "CLI"] },
+  { "query": "知识库匿名检索接口", "expectTopics": ["知识库", "检索"] },
+  { "query": "检查点预算截断规则", "expectTopics": ["检查点", "预算"] },
+  { "query": "记忆整合未落盘误判", "expectTopics": ["dream", "整合"] },
+  { "query": "会话笔记降权系数", "expectTopics": ["笔记", "BM25"] },
+  { "query": "字面量通道复活机制", "expectTopics": ["字面量", "通道"] },
+  { "query": "cordis.patch.yml 注册", "expectTopics": ["cordis", "注册"] },
+  { "query": "AGENTS.md 模板升级", "expectTopics": ["AGENTS", "模板"] },
+  { "query": "Prompt Cache 前缀缓存", "expectTopics": ["前缀", "缓存"] },
+  { "query": "记忆库 schema_version 迁移", "expectTopics": ["迁移", "schema"] },
+  { "query": "SQLite WAL 并发锁", "expectTopics": ["SQLite", "WAL"] },
+  { "query": "泛化 trigger 忽略策略", "expectTopics": ["trigger", "泛化"] },
+  { "query": "归档主题续期 last_hit_at", "expectTopics": ["归档", "续期"] }
 ]
