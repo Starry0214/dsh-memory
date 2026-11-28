@@ -9951,10 +9951,27 @@ function topicDbQueryOf(args) {
   return "";
 }
 /** 极简分词（与 md 检索的 tokenize 同语义：空白/标点切分 + 中文整串保留） */
+// [opt-p0] 零依赖中文切词器（Node 18+/Electron 原生内置 Intl.Segmenter；不可用时自动退回标点切分）
+const _ZH_SEGMENTER = (typeof Intl !== "undefined" && typeof Intl.Segmenter === "function")
+  ? new Intl.Segmenter("zh-CN", { granularity: "word" })
+  : null;
+const _CJK_RUN_RE = /[\u4e00-\u9fff]{4,}/;
+const _ZH_STOP_WORDS = new Set(["的", "了", "和", "是", "在", "有", "我", "你", "他", "她", "它", "们", "这", "那", "吗", "呢", "吧", "啊", "把", "被", "给", "对", "与", "及", "或", "等", "个", "中", "上", "下"]);
+
 function topicDbTokens(q) {
   const s = String(q || "").toLowerCase();
   const parts = s.split(/[\s,，、;；:：|/\\()（）\[\]【】"']+/).filter(Boolean);
   const out = new Set(parts);
+  if (_ZH_SEGMENTER) {
+    for (const part of parts) {
+      if (!_CJK_RUN_RE.test(part)) continue;
+      for (const seg of _ZH_SEGMENTER.segment(part)) {
+        if (!seg.isWordLike) continue;
+        const w = String(seg.segment || "").trim();
+        if (w.length >= 2 && !_ZH_STOP_WORDS.has(w)) out.add(w);
+      }
+    }
+  }
   if (s.trim().length >= 2 && !out.size) out.add(s.trim());
   return [...out].filter((x) => x.length >= 1);
 }
@@ -10018,7 +10035,11 @@ function markTopicHits(store, list, why) {
  *    逐行 n 计分与「前 3 条命中」顺序不变 ⇒ 结果与逐主题 readTopic **逐字节等价**。
  *    merge view（main/child：正文由别的主题 refs 聚合）仍走 readTopic（数量少），保住合并语义；
  *    后端无预过滤能力（或异常）⇒ 回落原逐主题路径。 */
-function topicDbSearchTopics(store, q, { maxTopics = 6 } = {}) {
+let _SEMANTIC_SCORER = null;
+/** [opt-p0/p2] 可插拔第二路语义召回钩子：(q, liveTopics) => Array<{ topicId: string, score: number }> */
+function registerSemanticScorer(fn) { _SEMANTIC_SCORER = (typeof fn === "function") ? fn : null; }
+
+function topicDbSearchTopics(store, q, { maxTopics = 6, semanticHits = null, nowMs = null } = {}) {
   const tokens = topicDbTokens(q);
   if (!tokens.length) return { hits: [], conflicts: [] };
   const all = store.topics();
@@ -10075,7 +10096,7 @@ function topicDbSearchTopics(store, q, { maxTopics = 6 } = {}) {
       const low = String(r.text).toLowerCase();
       const hit = tokens.filter((tk) => low.includes(tk));
       if (!hit.length) continue;
-      rowHits.push({ text: r.text, src: r.src || "", hit });
+      rowHits.push({ text: r.text, src: r.src || "", hit, updatedAt: Number(r.updatedAt) || 0, ord: Number(r.ord) || 0 });
       for (const tk of hit) seen.add(tk);
     }
     for (const tk of seen) dfMap.set(tk, (dfMap.get(tk) || 0) + 1);
@@ -10104,10 +10125,57 @@ function topicDbSearchTopics(store, q, { maxTopics = 6 } = {}) {
     //   按设计该被 dream 提炼进长期主题后收敛；不压它就会把沉淀好的结论挤下去。
     //   ×0.6 只影响**排序**不影响**召回**（笔记仍可被搜到，只是不再轻易占第一）。
     //   想彻底关掉：把 NOTE_TOPIC_SEARCH_PENALTY 改成 1。
+    // [opt-p0] 温和时间/命中衰减（90 天半衰期，乘数钳制 [0.88, 1.12]，不遮蔽旧知识但优先近期确认结论）
+    if (score > 0) {
+      const refNow = Number.isFinite(nowMs) ? nowMs : Date.now();
+      const freshTs = Math.max(Number(item.t.updatedAt) || 0, Number(item.t.lastHitAt) || 0);
+      if (freshTs > 0 && refNow >= freshTs) {
+        const ageDays = (refNow - freshTs) / 86400000;
+        const decay = Math.exp(-Math.LN2 * (ageDays / 90));
+        const factor = 0.88 + 0.24 * decay;
+        score *= factor;
+      }
+    }
     if (score > 0 && isNoteTopicName(item.t.name)) score *= NOTE_TOPIC_SEARCH_PENALTY;
-    if (score > 0) scored.push({ topic: item.t, score: Math.round(score * 100) / 100, hits: item.rowHits.slice(0, 3).map((x) => ({ text: x.text, src: x.src })) });
+    if (score > 0) {
+      // [opt-p0] 主题内命中句按行级 IDF 之和降序 + 新近度/ord 倒序重排，确保 brief 首句和 top-3 命中最高信噪比
+      const rankedRows = item.rowHits.length > 1
+        ? item.rowHits.slice().sort((a, b) => {
+            let sa = 0, sb = 0;
+            for (const tk of a.hit) sa += idfOf(tk);
+            for (const tk of b.hit) sb += idfOf(tk);
+            return (sb - sa) || (b.updatedAt - a.updatedAt) || (b.ord - a.ord);
+          })
+        : item.rowHits;
+      scored.push({ topic: item.t, score: Math.round(score * 100) / 100, hits: rankedRows.slice(0, 3).map((x) => ({ text: x.text, src: x.src })) });
+    }
   }
   scored.sort((a, b) => b.score - a.score || (b.topic.updatedAt || 0) - (a.topic.updatedAt || 0));
+  // [opt-p0/p2] 可选语义第二路 RRF 融合（默认 null，零额外开销）
+  let semList = Array.isArray(semanticHits) ? semanticHits : null;
+  if (!semList && typeof _SEMANTIC_SCORER === "function") {
+    try { semList = _SEMANTIC_SCORER(q, live.map((x) => x.t)); } catch (eSem) { semList = null; }
+  }
+  if (Array.isArray(semList) && semList.length) {
+    const RRF_K = 60;
+    const byId = new Map();
+    scored.forEach((entry, idx) => byId.set(entry.topic.id, { entry, rrf: 1 / (RRF_K + idx + 1) }));
+    const liveById = new Map(live.map((x) => [x.t.id, x.t]));
+    semList.forEach((sh, idx) => {
+      const tid = sh && (sh.topicId || sh.id);
+      if (!tid) return;
+      const add = 1 / (RRF_K + idx + 1);
+      const cur = byId.get(tid);
+      if (cur) cur.rrf += add;
+      else if (liveById.has(tid)) byId.set(tid, { entry: { topic: liveById.get(tid), score: 0, hits: [] }, rrf: add });
+    });
+    const merged = [...byId.values()].sort((a, b) => b.rrf - a.rrf || b.entry.score - a.entry.score);
+    scored.length = 0;
+    for (const m of merged) {
+      m.entry.score = Math.round(m.rrf * 10000) / 100;
+      scored.push(m.entry);
+    }
+  }
   // 相对地板（MiMo 同款）：只留 ≥ top×0.15 的；#1 恒保留（BM25 幅度随语料规模变，绝对阈值不可靠）
   const topScore = scored.length ? scored[0].score : 0;
   const cutoff = topScore > 0 ? topScore * SEARCH_SCORE_FLOOR : 0;
