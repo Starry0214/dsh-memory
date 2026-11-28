@@ -1,0 +1,90 @@
+name: dsh-memory CI Guard
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  # ── 第一道：纯 JS 语法 + 不依赖 node:sqlite 的纯逻辑自测 ──
+  #   这些在任何 Node 22 上都能跑，是合并门禁的硬基线。
+  verify-pure:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Syntax check JS/MJS
+        run: |
+          set -e
+          node --check index.js
+          for f in p25-topics.js p3-cost.js p3-readside.js p3-triggers.js \
+                   src/*.js memtopic/src/*.mjs \
+                   tools/eval-search.mjs tools/sync-payload.mjs tools/session-search.mjs; do
+            echo "checking $f"
+            node --check "$f"
+          done
+
+      - name: Syntax check shell installers
+        run: |
+          bash -n install.sh
+          bash -n tools/selftest-installer.sh
+
+      - name: Run pure-JS selftests (no SQLite dependency)
+        run: |
+          node test/_p3-readside-selftest.mjs
+          node test/_p3-cost-selftest.mjs
+          node test/_p3-triggers-selftest.mjs
+          node test/_opt-p0-search-selftest.mjs
+          node test/_opt-p1-readside-selftest.mjs
+
+      - name: Check payload & manifest sync
+        # --check 已改为逐条目校验（sha/大小），跨 Node 版本的 zlib 压缩流差异不再假红。
+        run: node tools/sync-payload.mjs --check
+
+  # ── 第二道：node:sqlite 依赖的自测 ──
+  #   Node 22 里 node:sqlite 是实验特性，必须加 --experimental-sqlite。
+  #   Node 24 起已稳定，故矩阵里两个版本都跑，确保兼容。
+  verify-sqlite:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: ['22', '24']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+
+      - name: Probe node:sqlite availability
+        id: probe
+        run: |
+          set +e
+          if node -e "require('node:sqlite')" >/dev/null 2>&1; then
+            FLAG=""
+          elif node --experimental-sqlite -e "require('node:sqlite')" >/dev/null 2>&1; then
+            FLAG="--experimental-sqlite"
+          else
+            FLAG="UNAVAILABLE"
+          fi
+          echo "flag=${FLAG}" >> "$GITHUB_OUTPUT"
+          echo "probed flag=[${FLAG}] node=$(node -v)"
+
+      - name: Skip notice when node:sqlite unavailable
+        if: steps.probe.outputs.flag == 'UNAVAILABLE'
+        run: echo "::warning::node:sqlite 在该 Node 版本不可用，跳过 SQLite 自测（非失败）"
+
+      - name: Run SQLite-dependent selftests
+        if: steps.probe.outputs.flag != 'UNAVAILABLE'
+        env:
+          SQLITE_FLAG: ${{ steps.probe.outputs.flag }}
+        run: |
+          set -e
+          echo "using flag=[${SQLITE_FLAG}]"
+          # 注意：flag 为空时 $SQLITE_FLAG 展开成空串，node 直接开跑（Node 24 稳定版行为）
+          node $SQLITE_FLAG test/_opt-fts-regression-selftest.mjs
+          node $SQLITE_FLAG test/_search-perf-selftest.mjs

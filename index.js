@@ -25192,6 +25192,15 @@ DREAM_ROUND_WROTE = null;   // v2.4.15(lesson-settle-hard): 证据缓冲同步�
         //   随漏网归档 tick 一起被删 ⇒ 静默停摆（函数成了只有导出的死代码）。这里挂回每小时 tick：
         //   函数内部自带候选筛选（无候选返回 `{ok:false, why:"no-candidate"}`，自动路径不打 warn），安全。
         try { sinkExpiredDailySummary(); } catch (e) { try { monitorEvent("sink", "tick-throw " + ((e && e.message) || String(e))); } catch (e2) {} }
+        // [4.5.45] TopicDB 24h 轻维护（安全 pruneAudit + PRAGMA optimize）。
+        //   原先只挂在 topicDbEnsure() 的加载路径上 ⇒ 语义是"每次启动检查一次"，长期不重启就永不执行。
+        //   这里挂进既有每小时 tick：函数内部自带 `db.maint.lastAt` 时间闸（默认 86400000ms），
+        //   每小时调用一次的成本是一次 getMeta 读，真正干活仍是每 24h 一次（不新增定时器）。
+        try {
+          if (TOPICDB && TOPICDB.enabled && TOPICDB.store && TOPICDB.store.be) {
+            dbMaint.runTopicDbMaintenance(TOPICDB.store.be);
+          }
+        } catch (e) { try { monitorEvent("dbmaint", "tick-throw " + ((e && e.message) || String(e))); } catch (e2) {} }
         // v3.1.0：索引自动刷新（主挂点）—— 异步 fire-and-forget，**不 await**（await 会把本 tick 串行化）；
         //   与上面几段各自 try/catch，任一抛不连坐。
         try {
