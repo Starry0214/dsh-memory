@@ -7,6 +7,10 @@ const { DatabaseSync } = require_('node:sqlite');
 
 const SCHEMA = `
 PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA busy_timeout = 5000;
+PRAGMA temp_store = MEMORY;
+PRAGMA cache_size = -16000;
 PRAGMA foreign_keys = ON;
 
 CREATE TABLE IF NOT EXISTS meta (
@@ -53,6 +57,8 @@ CREATE TABLE IF NOT EXISTS audit (
   actor       TEXT,
   detail      TEXT
 );
+CREATE INDEX IF NOT EXISTS idx_audit_topic ON audit(topic_id);
+CREATE INDEX IF NOT EXISTS idx_audit_at ON audit(at);
 `;
 
 export class SqliteBackend {
@@ -175,10 +181,10 @@ export class SqliteBackend {
     const esc = (t) => t.replace(/[\\%_]/g, (m) => '\\' + m);
     const where = uniq.map(() => "body LIKE ? ESCAPE '\\'").join(' OR ');
     const params = uniq.map((t) => '%' + esc(t) + '%');
-    const rows = this.db.prepare('SELECT id,topic_id,body,src FROM sentences WHERE ' + where + ' ORDER BY topic_id, ord').all(...params);
+    const rows = this.db.prepare('SELECT id,topic_id,ord,body,src,updated_at FROM sentences WHERE ' + where + ' ORDER BY topic_id, ord').all(...params);
     for (const r of rows) {
       if (!map.has(r.topic_id)) map.set(r.topic_id, []);
-      map.get(r.topic_id).push({ id: r.id, text: r.body, src: r.src || '' });
+      map.get(r.topic_id).push({ id: r.id, ord: r.ord, text: r.body, src: r.src || '', updatedAt: r.updated_at || 0 });
     }
     return map;
   }
@@ -238,6 +244,43 @@ export class SqliteBackend {
   getMeta(k) { const r = this.db.prepare('SELECT value FROM meta WHERE key=?').get(k); return r ? r.value : null; }
   setMeta(k, v) { this.db.prepare('INSERT INTO meta (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(k, String(v)); }
   deleteMeta(k) { this.db.prepare('DELETE FROM meta WHERE key=?').run(k); }
+
+  // ---- [opt-p0] 并发版本感知 / 审计表裁剪 / 轻维护 ----
+  /** 返回 SQLite PRAGMA data_version（跨进程写入亦递增），供读路径快照缓存判失效 */
+  dataVersion() {
+    try {
+      const r = this.db.prepare('PRAGMA data_version').get();
+      return r ? Number(r.data_version ?? Object.values(r)[0]) || 0 : 0;
+    } catch { return 0; }
+  }
+  /** 轻维护：更新查询规划器统计信息（WAL 模式下极快且不阻塞） */
+  optimize() {
+    try { this.db.exec('PRAGMA optimize'); return true; } catch { return false; }
+  }
+  /**
+   * 裁剪过期审计记录，防止 audit 表无限膨胀拖慢 historicShas 与数据库体积。
+   * 仅删除同时满足「超过 maxAgeDays 天」或「超出 maxRows 上限」的旧行；返回删除行数。
+   */
+  pruneAudit({ maxAgeDays = 90, maxRows = 50000, nowMs = Date.now() } = {}) {
+    let deleted = 0;
+    const days = Number(maxAgeDays);
+    if (Number.isFinite(days) && days > 0) {
+      const cutoff = Math.floor(nowMs - days * 86400000);
+      const r = this.db.prepare('DELETE FROM audit WHERE at < ?').run(cutoff);
+      deleted += Number(r.changes) || 0;
+    }
+    const cap = Number(maxRows);
+    if (Number.isFinite(cap) && cap > 0) {
+      const cntRow = this.db.prepare('SELECT COUNT(*) AS n FROM audit').get();
+      const total = Number(cntRow && cntRow.n) || 0;
+      if (total > cap) {
+        const excess = total - Math.floor(cap);
+        const r = this.db.prepare('DELETE FROM audit WHERE id IN (SELECT id FROM audit ORDER BY id ASC LIMIT ?)').run(excess);
+        deleted += Number(r.changes) || 0;
+      }
+    }
+    return deleted;
+  }
 }
 
 function row2topic(r) {
