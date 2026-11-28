@@ -22716,16 +22716,10 @@ if (toolSvc !== undefined && typeof toolSvc.register === "function") {
               cwarn("[dsh-memory] memory_search 收到无法解析的参数形状: " + argsShape + " → 返回用法回显");
               return "用法：memory_search(query)。query = 主题关键词 / 文件名 / 记忆条目（如 OA日志、智检API、长沙项目、金额）。";
             }
-            // 固定记忆库目标
+            // 固定记忆库目标（通用基础项；个人项目均由下方 loadKnowledgeTargets 动态目录扫描与 TopicDB 自动发现）
             const fixedTargets = [
               ["全局画像", "global.md"],
-              ["记忆索引", "index.md"],
-              ["长沙项目", "projects/长沙交易场地智能化系统升级改造.md"],
-              ["机器管项目", "projects/机器管招投标系统功能完善与性能提升项目.md"],
-              ["发改委项目", "projects/湖南省发改委行政监督平台升级项目.md"],
-              ["知识库管线工具", "tools/知识库处理管线.md"],
-              ["AI问答助手原型", "tools/AI问答助手原型.md"],
-              ["项目文档脚本", "tools/项目文档生成脚本组.md"]
+              ["记忆索引", "index.md"]
             ];
             // v2.2.5：动态候选集来自目录扫描（loadKnowledgeTargets 已自持，不再依赖 index.md 书写格式）。
             //   file 统一为相对 MEMORY_ROOT 路径；rel 统一为绝对路径。fixedTargets 短 label 优先，按 file 去重。

@@ -1,0 +1,35 @@
+name: dsh-memory CI Guard
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Syntax check JS/MJS
+        run: |
+          node --check index.js
+          for f in p25-topics.js p3-cost.js p3-readside.js p3-triggers.js memtopic/src/*.mjs tools/eval-search.mjs tools/sync-payload.mjs tools/session-search.mjs; do
+            node --check "$f"
+          done
+      - name: Syntax check shell installers
+        run: |
+          bash -n install.sh
+          bash -n tools/selftest-installer.sh
+      - name: Run pure-JS & optimization selftests
+        run: |
+          node test/_p3-readside-selftest.mjs
+          node test/_p3-cost-selftest.mjs
+          node test/_p3-triggers-selftest.mjs
+          node test/_opt-p0-search-selftest.mjs
+          node test/_opt-p1-readside-selftest.mjs
+      - name: Check payload & manifest sync
+        run: node tools/sync-payload.mjs --check
