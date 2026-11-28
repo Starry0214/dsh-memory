@@ -5,23 +5,6 @@ import { createRequire } from 'node:module';
 const require_ = createRequire(import.meta.url);
 const { DatabaseSync } = require_('node:sqlite');
 
-// [opt-4.5.45 满血版] 零依赖中文词级预分词器：供 FTS5 unicode61 索引 2 字中文词（体积 ~20%，替代膨胀 +74% 的 trigram）
-const _FTS_SEGMENTER = (typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function')
-  ? new Intl.Segmenter('zh-CN', { granularity: 'word' })
-  : null;
-export function segmentTextForFts(text) {
-  const raw = String(text == null ? '' : text).toLowerCase();
-  if (!raw.trim()) return '';
-  if (!_FTS_SEGMENTER) return raw;
-  const out = [];
-  for (const seg of _FTS_SEGMENTER.segment(raw)) {
-    if (!seg.isWordLike) continue;
-    const w = seg.segment.trim();
-    if (w) out.push(w);
-  }
-  return out.join(' ');
-}
-
 const SCHEMA = `
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
@@ -93,72 +76,16 @@ export class SqliteBackend {
     this.db = new DatabaseSync(file);
     this.db.exec(SCHEMA);
     this._ensureSupersedesColumn();
-    this._ftsState = 'uninit'; // 'uninit' | 'ready' | 'unavailable'（延迟到首次检索才初始化，保证 CLI 启动 1ms）
+    this._cleanupLegacyFts();
   }
 
-  /**
-   * [opt-4.5.45 满血版] 延迟初始化 FTS5 unicode61 预分词索引（支持 2 字中文词，无 trigram 膨胀）。
-   * 仅吞掉 `no such module: fts5` 等构建能力缺失错误；磁盘满/库损坏等严重 I/O 错误直接抛出不掩盖。
-   */
-  _ensureSegFts() {
-    if (this._ftsState === 'ready') return true;
-    if (this._ftsState === 'unavailable') return false;
+  /** [opt-4.5.45-r2] 若旧版实验建过 sentences_fts_tok，启动时幂等清理，避免残留失效索引占体积 */
+  _cleanupLegacyFts() {
     try {
-      this.db.exec(`
-        CREATE VIRTUAL TABLE IF NOT EXISTS sentences_fts_tok USING fts5(
-          tokens,
-          tokenize='unicode61'
-        );
-      `);
-      if (this.getMeta('fts5.seg.v1') !== '1') {
-        this.rebuildSegFts();
-      }
-      this._ftsState = 'ready';
-      return true;
-    } catch (e) {
-      const msg = String((e && e.message) || e).toLowerCase();
-      if (msg.includes('no such module') || msg.includes('fts5') || msg.includes('tokenizer')) {
-        this._ftsState = 'unavailable';
-        return false;
-      }
-      throw e;
-    }
-  }
-
-  /** 全量重建词级 FTS5 索引（仅首次或显式调用） */
-  rebuildSegFts() {
-    this.begin();
-    try {
-      this.db.exec('DELETE FROM sentences_fts_tok');
-      const rows = this.db.prepare('SELECT id, body FROM sentences').all();
-      const ins = this.db.prepare('INSERT INTO sentences_fts_tok(rowid, tokens) VALUES (?, ?)');
-      for (const r of rows) {
-        ins.run(r.id, segmentTextForFts(r.body));
-      }
-      this.setMeta('fts5.seg.v1', '1');
-      this.commit();
-    } catch (e) {
-      this.rollback();
-      throw e;
-    }
-  }
-
-  _syncFtsRow(id, text) {
-    if (this._ftsState !== 'ready') return;
-    try {
-      this.db.prepare('DELETE FROM sentences_fts_tok WHERE rowid=?').run(id);
-      if (text != null) this.db.prepare('INSERT INTO sentences_fts_tok(rowid, tokens) VALUES (?, ?)').run(id, segmentTextForFts(text));
-    } catch { /* non-fatal sync */ }
-  }
-
-  /** [opt-p2] 幂等补列：为旧库安全添加 sentences.supersedes_id（SQLite O(1) 元数据操作，不重写表） */
-  _ensureSupersedesColumn() {
-    try {
-      const cols = this.db.prepare('PRAGMA table_info(sentences)').all();
-      if (!cols.some((c) => c && c.name === 'supersedes_id')) {
-        this.db.exec('ALTER TABLE sentences ADD COLUMN supersedes_id INTEGER');
-      }
-      this.db.exec('CREATE INDEX IF NOT EXISTS idx_sent_supersedes ON sentences(supersedes_id)');
+      const hasMeta = this.getMeta('fts5.seg.v1');
+      const hasTbl = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sentences_fts_tok'").get();
+      if (hasTbl) this.db.exec('DROP TABLE IF EXISTS sentences_fts_tok');
+      if (hasMeta != null) this.deleteMeta('fts5.seg.v1');
     } catch { /* noop */ }
   }
 
@@ -272,43 +199,23 @@ export class SqliteBackend {
     const uniq = [...new Set((Array.isArray(tokens) ? tokens : []).map((x) => String(x == null ? '' : x)).filter((x) => x.trim()))];
     const map = new Map();
     if (!uniq.length) return map;
+    // [opt-4.5.45-r2 路线B] 纯分批 LIKE（≤80 token/批）：
+    //   1) 100% 等价于 readTopic + includes，消除 ICU 词典分词错配与连字符假阳性；
+    //   2) 零索引体积膨胀、零首次检索卡顿、零重启漏索引；
+    //   3) 分批避免 SQLite `Expression tree is too large`。
     const seenIds = new Set();
     const collected = [];
-    const addRows = (rows) => {
+    const esc = (t) => t.replace(/[\\%_]/g, (m) => '\\' + m);
+    const CHUNK = 80;
+    for (let i = 0; i < uniq.length; i += CHUNK) {
+      const batch = uniq.slice(i, i + CHUNK);
+      const where = batch.map(() => "body LIKE ? ESCAPE '\\'").join(' OR ');
+      const params = batch.map((t) => '%' + esc(t) + '%');
+      const rows = this.db.prepare('SELECT id,topic_id,ord,body,src,updated_at FROM sentences WHERE ' + where).all(...params);
       for (const r of rows) {
         if (seenIds.has(r.id)) continue;
         seenIds.add(r.id);
         collected.push(r);
-      }
-    };
-    const CHUNK = 80;
-    // [opt-4.5.45 满血版] >=2 字纯词项走 FTS5 unicode61 倒排索引（支持 2 字中文词）；含符号/单字子串走分批 LIKE 兜底
-    const useFts = this._ensureSegFts();
-    const PURE_WORD_RE = /^[\u4e00-\u9fffa-z0-9_]{2,}$/i;
-    const ftsTokens = useFts ? uniq.filter((t) => PURE_WORD_RE.test(t) && t.length <= 12) : [];
-    const likeTokens = useFts ? uniq.filter((t) => !(PURE_WORD_RE.test(t) && t.length <= 12)) : uniq;
-    if (ftsTokens.length) {
-      try {
-        for (let i = 0; i < ftsTokens.length; i += CHUNK) {
-          const batch = ftsTokens.slice(i, i + CHUNK);
-          const matchExpr = batch.map((t) => '"' + t.replace(/"/g, '""') + '"').join(' OR ');
-          const rows = this.db.prepare(
-            'SELECT id,topic_id,ord,body,src,updated_at FROM sentences WHERE id IN (SELECT rowid FROM sentences_fts_tok WHERE sentences_fts_tok MATCH ?)'
-          ).all(matchExpr);
-          addRows(rows);
-        }
-      } catch {
-        likeTokens.push(...ftsTokens);
-      }
-    }
-    if (likeTokens.length) {
-      const esc = (t) => t.replace(/[\\%_]/g, (m) => '\\' + m);
-      for (let i = 0; i < likeTokens.length; i += CHUNK) {
-        const batch = likeTokens.slice(i, i + CHUNK);
-        const where = batch.map(() => "body LIKE ? ESCAPE '\\'").join(' OR ');
-        const params = batch.map((t) => '%' + esc(t) + '%');
-        const rows = this.db.prepare('SELECT id,topic_id,ord,body,src,updated_at FROM sentences WHERE ' + where).all(...params);
-        addRows(rows);
       }
     }
     collected.sort((a, b) => (a.topic_id < b.topic_id ? -1 : a.topic_id > b.topic_id ? 1 : (a.ord - b.ord)));
@@ -338,7 +245,6 @@ export class SqliteBackend {
   insertSentence(s) {
     const id = Number(this.db.prepare('INSERT INTO sentences (topic_id,ord,sha,body,chars,created_at,updated_at,src) VALUES (?,?,?,?,?,?,?,?)')
       .run(s.topicId, s.ord, s.sha, s.text, s.chars, s.createdAt, s.updatedAt, s.src || null).lastInsertRowid);
-    this._syncFtsRow(id, s.text);
     this._localWriteEpoch += 1;
     return id;
   }
@@ -348,7 +254,6 @@ export class SqliteBackend {
   }
   updateSentence(id, { text, sha, chars, updatedAt }) {
     this.db.prepare('UPDATE sentences SET body=?,sha=?,chars=?,updated_at=? WHERE id=?').run(text, sha, chars, updatedAt, id);
-    this._syncFtsRow(id, text);
     this._localWriteEpoch += 1;
   }
 

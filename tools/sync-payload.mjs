@@ -323,20 +323,23 @@ function main() {
 
   if (o.check) {
     const problems = [];
+    const warnings = [];
+    let onDiskZipBuf = null;
     if (!fs.existsSync(zipPath)) problems.push(`missing ${path.relative(ROOT, zipPath)}`);
     else {
-      const onDisk = fs.readFileSync(zipPath);
-      if (!onDisk.equals(zipBuf)) problems.push('payload zip differs from a fresh build');
-      else {
-        const entriesOnDisk = inspectZip(onDisk);
-        if (entriesOnDisk.length !== entries.length) problems.push('zip entry count mismatch');
-        const srcByName = new Map(entries.map((e) => [e.path, e.data]));
-        for (const ent of entriesOnDisk) {
-          const raw = inflateEntry(onDisk, ent);
-          const src = srcByName.get(ent.name);
-          if (!src) problems.push(`unexpected entry in zip: ${ent.name}`);
-          else if (sha256(raw) !== sha256(src)) problems.push(`entry content mismatch: ${ent.name}`);
-        }
+      onDiskZipBuf = fs.readFileSync(zipPath);
+      // [opt-4.5.45-r2] 先校验 zip 内部条目清单与逐条目内容 sha256（跨 Node 大版本 zlib 压缩流不同属正常，不误报 FAIL）
+      const entriesOnDisk = inspectZip(onDiskZipBuf);
+      if (entriesOnDisk.length !== entries.length) problems.push('zip entry count mismatch');
+      const srcByName = new Map(entries.map((e) => [e.path, e.data]));
+      for (const ent of entriesOnDisk) {
+        const raw = inflateEntry(onDiskZipBuf, ent);
+        const src = srcByName.get(ent.name);
+        if (!src) problems.push(`unexpected entry in zip: ${ent.name}`);
+        else if (sha256(raw) !== sha256(src)) problems.push(`entry content mismatch: ${ent.name}`);
+      }
+      if (!onDiskZipBuf.equals(zipBuf)) {
+        warnings.push('payload zip compressed bytes differ from local Node zlib build (all entry contents match; expected across major Node versions)');
       }
     }
     if (!fs.existsSync(manifestPath)) problems.push('missing install-manifest.json');
@@ -344,15 +347,28 @@ function main() {
       const onDisk = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
       const cmp = (k) => JSON.stringify(onDisk[k]) !== JSON.stringify(manifest[k]);
       // generatedAt 是构建时间，天然每次不同 —— 不参与一致性判定（--fixed-time 时才比较）
-      for (const k of ['version', 'files', 'zip']) {
+      for (const k of ['version', 'files']) {
         if (cmp(k)) problems.push(`install-manifest.json differs from a fresh build (${k})`);
+      }
+      // zip 字段必须与磁盘上的真实 payload zip 严格自洽（确保安装器校验通过）
+      if (onDiskZipBuf) {
+        const diskZipMeta = { name: zipName, bytes: onDiskZipBuf.length, sha256: sha256(onDiskZipBuf) };
+        if (JSON.stringify(onDisk.zip) !== JSON.stringify(diskZipMeta)) {
+          problems.push('install-manifest.json zip metadata does not match on-disk payload zip');
+        }
+      } else if (cmp('zip')) {
+        problems.push('install-manifest.json differs from a fresh build (zip)');
       }
       if (o.stamp !== 'now' && cmp('generatedAt')) problems.push('install-manifest.json differs from a fresh build (generatedAt)');
     }
     if (!o.quiet) {
-      console.log(`payload : ${path.relative(ROOT, zipPath)}  ${zipBuf.length} bytes  sha256=${sha256(zipBuf)}`);
+      const shownBuf = onDiskZipBuf || zipBuf;
+      console.log(`payload : ${path.relative(ROOT, zipPath)}  ${shownBuf.length} bytes  sha256=${sha256(shownBuf)}`);
       console.log(`manifest: ${path.relative(ROOT, manifestPath)}`);
       console.log(`files   : ${entries.length} files, ${totalBytes} bytes`);
+    }
+    if (warnings.length && !o.quiet) {
+      for (const w of warnings) console.warn('WARN: ' + w);
     }
     if (problems.length) {
       console.error('CHECK FAILED:');
