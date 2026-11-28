@@ -487,6 +487,14 @@ export class MemoryStore {
         legacyByTopic.get(e.topicId).add(e.sha);
       }
     }
+    // [opt-p2] 已被新句取代的旧句默认在活句/检索视图隐藏（物理行与 audit 完整保留）
+    if (typeof this.be.listSupersededIds === 'function') {
+      for (const sid of this.be.listSupersededIds()) ids.add(sid);
+    }
+    const supMeta = this._jsonMeta('supersedes.index', []);
+    if (Array.isArray(supMeta)) {
+      for (const rec of supMeta) if (rec && rec.oldId != null) ids.add(rec.oldId);
+    }
     return { ids, legacyByTopic };
   }
 
@@ -1604,6 +1612,43 @@ export class MemoryStore {
   // ======================================================================
   // 9. 写：单句替换（CAS，唯一命中）
   // ======================================================================
+  /**
+   * [opt-p2] 事实取代链：写入新结论并指向被取代的旧句（旧句在默认检索/阅读中隐藏，但物理行与审计链完整保留）。
+   * 支持按 oldSentenceId 或 oldText（精确匹配活句）定位旧句。
+   */
+  supersedeSentence({ topic, oldSentenceId = null, oldText = null, newText, src = null, reason = null, actor = 'runtime', claimedActor, actualActor }) {
+    const ident = resolveActor({ claimed: claimedActor == null ? actor : claimedActor, actual: actualActor });
+    if (!can(ident.actor, 'write')) {
+      this._audit('perm.denied', { actor: ident.actor, detail: { action: 'supersedeSentence', claimed: ident.claimed } });
+      throw new MemError('PERM_DENIED', `身份「${ident.actor}」不能执行取代写入`, { actor: ident.actor });
+    }
+    const body = String(newText == null ? '' : newText).trim();
+    if (!body) throw new MemError('EMPTY_TEXT', '新正文不能为空');
+    return this.runInTransaction(() => {
+      const t = this.resolveTopic(topic, { create: false });
+      const live = this._liveSentences(t.id);
+      let target = null;
+      if (oldSentenceId != null) target = live.find((r) => r.id === Number(oldSentenceId));
+      else if (oldText != null) target = live.find((r) => r.text === String(oldText));
+      if (!target) throw new MemError('NOT_FOUND', '未找到要取代的活句', { topicId: t.id, oldSentenceId });
+      const appended = this.appendSentence({ topic: t.id, text: body, src, actor, claimedActor, actualActor });
+      const newId = appended.sentenceId;
+      if (typeof this.be.setSentenceSupersedes === 'function') {
+        this.be.setSentenceSupersedes(newId, target.id);
+      }
+      const list = this._jsonMeta('supersedes.index', []);
+      const next = Array.isArray(list) ? list.slice() : [];
+      next.push({ oldId: target.id, newId, topicId: t.id, at: this.nowMs(), reason: reason || null });
+      this._setJsonMeta('supersedes.index', next);
+      this._audit('sentence.supersede', {
+        at: this.nowMs(), topicId: t.id, sentenceId: newId, oldSha: target.sha, newSha: sha16(body),
+        oldText: target.text, newText: body, actor: ident.actor,
+        detail: { oldSentenceId: target.id, reason: reason || null },
+      });
+      return { topicId: t.id, oldSentenceId: target.id, newSentenceId: newId };
+    });
+  }
+
   replaceSentence({ topic, oldText, newText, actor = 'runtime', claimedActor, actualActor }) {
     const ident = resolveActor({ claimed: claimedActor == null ? actor : claimedActor, actual: actualActor });
     if (!can(ident.actor, 'write')) {

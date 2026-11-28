@@ -69,7 +69,19 @@ export class SqliteBackend {
     this.db = new DatabaseSync(file);
     this.db.exec(SCHEMA);
     this._hasFts5 = false;
+    this._ensureSupersedesColumn();
     this._initFts5();
+  }
+
+  /** [opt-p2] 幂等补列：为旧库安全添加 sentences.supersedes_id（不破坏既有明文契约与表结构） */
+  _ensureSupersedesColumn() {
+    try {
+      const cols = this.db.prepare('PRAGMA table_info(sentences)').all();
+      if (!cols.some((c) => c && c.name === 'supersedes_id')) {
+        this.db.exec('ALTER TABLE sentences ADD COLUMN supersedes_id INTEGER');
+      }
+      this.db.exec('CREATE INDEX IF NOT EXISTS idx_sent_supersedes ON sentences(supersedes_id)');
+    } catch { /* noop */ }
   }
 
   /** [opt-p1] 尝试启用 FTS5 trigram 外部内容索引（零依赖；若当前 SQLite 构建不支持则静默回落分批 LIKE） */
@@ -295,6 +307,18 @@ export class SqliteBackend {
   moveSentence(id, { topicId, ord }) {
     const r = this.db.prepare('UPDATE sentences SET topic_id=?, ord=? WHERE id=?').run(topicId, ord, id);
     return r.changes > 0;
+  }
+  /** [opt-p2] 标记新句取代旧句（历史链可追溯） */
+  setSentenceSupersedes(newId, oldId) {
+    const r = this.db.prepare('UPDATE sentences SET supersedes_id=? WHERE id=?').run(Number(oldId), Number(newId));
+    return r.changes > 0;
+  }
+  /** [opt-p2] 返回所有已被新句取代的旧句 id 列表 */
+  listSupersededIds() {
+    try {
+      const rows = this.db.prepare('SELECT DISTINCT supersedes_id AS sid FROM sentences WHERE supersedes_id IS NOT NULL').all();
+      return rows.map((r) => Number(r.sid)).filter((n) => Number.isFinite(n));
+    } catch { return []; }
   }
 
   // ---- audit ----

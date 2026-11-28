@@ -1,0 +1,5 @@
+[
+  { "query": "安装脚本升级防降级", "expectTopics": ["安装器", "升级"] },
+  { "query": "主题库超限拆分熔断", "expectTopics": ["超限治理", "dream"] },
+  { "query": "session-search CLI 版本保留", "expectTopics": ["session-search", "CLI"] }
+]
