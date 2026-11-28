@@ -9322,6 +9322,35 @@ function normalizeCfg(raw) {
   if (typeof cfg.indexAutoRollover !== "boolean") cfg.indexAutoRollover = DEFAULT_CFG.indexAutoRollover;
   // [4.5.43] 字面量通道复活开关归一（默认 true，关 ⇒ 检查点不再触发字面量抽取与写入）
   if (typeof cfg.checkpointLiteralDeposit !== "boolean") cfg.checkpointLiteralDeposit = DEFAULT_CFG.checkpointLiteralDeposit;
+  // [4.5.46] 语义检索（embedding）配置归一。默认关闭；开启后按 protocol 走 OpenAI 兼容或 Ollama。
+  //   密钥不落盘：apiKey 为空时由 apiKeyEnv 指向的环境变量提供（见 semantic-ollama.mjs fetchEmbedding）。
+  //   任何非法/缺失字段一律回落默认值，绝不因为配错就让检索路径抛错。
+  {
+    const raw = (cfg.semanticSearch && typeof cfg.semanticSearch === "object") ? cfg.semanticSearch : null;
+    const dflt = {
+      enabled: false,
+      protocol: "openai-compatible",
+      baseUrl: "https://api.siliconflow.cn/v1",
+      apiKeyEnv: "SILICONFLOW_API_KEY",
+      model: "BAAI/bge-m3",
+      timeoutMs: 5000,
+      topK: 15,
+      minSimilarity: 0.35,
+    };
+    const norm = { ...dflt };
+    if (raw) {
+      if (typeof raw.enabled === "boolean") norm.enabled = raw.enabled;
+      if (raw.protocol === "ollama" || raw.protocol === "openai-compatible") norm.protocol = raw.protocol;
+      if (typeof raw.baseUrl === "string" && /^https?:\/\//i.test(raw.baseUrl.trim())) norm.baseUrl = raw.baseUrl.trim().replace(/\/+$/, "");
+      if (typeof raw.apiKeyEnv === "string" && raw.apiKeyEnv.trim()) norm.apiKeyEnv = raw.apiKeyEnv.trim();
+      if (typeof raw.apiKey === "string" && raw.apiKey.trim()) norm.apiKey = raw.apiKey.trim();   // 明文 key（不推荐）
+      if (typeof raw.model === "string" && raw.model.trim()) norm.model = raw.model.trim();
+      if (Number(raw.timeoutMs) >= 300 && Number(raw.timeoutMs) <= 60000) norm.timeoutMs = Math.round(Number(raw.timeoutMs));
+      if (Number(raw.topK) >= 1 && Number(raw.topK) <= 100) norm.topK = Math.round(Number(raw.topK));
+      if (Number(raw.minSimilarity) >= 0 && Number(raw.minSimilarity) <= 1) norm.minSimilarity = Number(raw.minSimilarity);
+    }
+    cfg.semanticSearch = norm;
+  }
   return cfg;
 }
 
@@ -15210,6 +15239,8 @@ export { TOPICDB as __topicdb, topicDbSync as __topicdbSync, topicDbEnsure as __
   topicDbRenderSearch as __topicdbRenderSearch, topicDbSearchTopics as __topicdbSearchTopics, topicDbTokens as __topicdbTokens, topicDbRegistrySlice as __topicdbRegistrySlice, registerSemanticScorer as __registerSemanticScorer, dreamDedupeNoteLines as __dreamDedupeNoteLines };   // [perf 自测] 快/慢路径等价断言用
 // [4.5.32 · 2026-11-24 · P3] 打分公式与写侧 trigger 自动并入的自测钩子（test/_search-bm25-selftest.mjs）
 export { suggestSplitPoints as __suggestSplitPoints };
+// [4.5.46] 配置归一化自测钩子（test/_opt-semantic-config-selftest.mjs 断言非法值回落、不炸检索路径）
+export { normalizeCfg as __normalizeCfg };
 // [topicdb] v3.5.1（task-10）新增测试钩子：面板/stats 快照/预览语义/健康计数必须能被脚本直调断言
 export { topicDbStatsSnapshot as __topicdbStats, topicDbPanelBlock as __topicdbPanelBlock,
   topicDbPanelInject as __topicdbPanelInject, topicDbHealthTick as __topicdbHealthTick,

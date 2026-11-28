@@ -279,6 +279,38 @@ irm https://raw.githubusercontent.com/Starry0214/dsh-memory/main/fix-cordis-patc
 | `monitorEnabled` | `true` | 使用监控（提醒/检索统计） |
 | `memoryTopicDbEnabled` | `true`（新装） | 主题库开关，真值在 `.config.json`；关掉立即回退 md 模式 |
 
+### 语义检索（embedding，4.5.46 起可选）
+
+默认**关闭**。开启后在关键词/BM25 之外叠加一路向量召回（RRF 融合），用于「说法不同但意思相近」的检索。两种协议都支持，同一份配置切换：
+
+```json
+// ~/.dsh/memory/.config.json
+"semanticSearch": {
+  "enabled": true,
+  "protocol": "openai-compatible",
+  "baseUrl": "https://api.siliconflow.cn/v1",
+  "apiKeyEnv": "SILICONFLOW_API_KEY",
+  "model": "BAAI/bge-m3",
+  "timeoutMs": 5000,
+  "topK": 15,
+  "minSimilarity": 0.35
+}
+```
+
+| 字段 | 默认 | 说明 |
+|---|---|---|
+| `enabled` | `false` | 总开关；关时零开销（不建表、不发请求） |
+| `protocol` | `openai-compatible` | `openai-compatible`（硅基流动/百炼/智谱/Jina/OpenAI/Ollama 的 `/v1` 兼容层）或 `ollama`（原生 `/api/embeddings`） |
+| `baseUrl` | `https://api.siliconflow.cn/v1` | 服务地址；Ollama 本地用 `http://127.0.0.1:11434`（`ollama` 协议）或 `http://127.0.0.1:11434/v1`（兼容协议） |
+| `apiKeyEnv` | `SILICONFLOW_API_KEY` | **密钥不落盘**：这里填环境变量名，运行时从环境读取；也可直接写 `apiKey`（明文，不推荐） |
+| `model` | `BAAI/bge-m3` | 嵌入模型名 |
+| `timeoutMs` | `5000` | 单次请求超时；超时不阻塞检索（回落关键词路径） |
+| `topK` / `minSimilarity` | `15` / `0.35` | 向量召回条数上限与相似度下限 |
+
+> ⚠️ **DeepSeek 官方与 DeepSeek 协议中转都没有 embedding 端点**（`/v1/embeddings` 返回 404），必须接提供 embedding 的服务商或本地 Ollama。
+> 成本参考：硅基流动 `BAAI/bge-m3` 约 ¥0.07/M tokens；787 个主题全量索引约 47K tokens（≈¥0.003）。
+> 配置非法（如 `enabled: "yes"`、坏 URL）会静默回落默认值，不会让检索报错。
+
 安装脚本环境变量：
 
 | 变量 | 默认 | 说明 |
