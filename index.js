@@ -5243,21 +5243,49 @@ function noteTopicDistilled(store, topicRef) {
   return !!(st.ok && st.sentences.length > 0 && isNotePointerText(st.sentences[st.sentences.length - 1].text));
 }
 /** 未提炼口径 **A**（M3 定稿）：最后一条指针之后的句数；无指针 ⇒ 全部句数。 */
-/** [opt-4.5.45] Dream 前置本地规则过滤：进 LLM 前去除规范化重复句与纯寒暄/极短噪音，节省子代理 token */
+/** [opt-4.5.45 满血版] Dream 前置本地规则过滤：精确去重 + 字符 bigram Jaccard(>=0.82) 近似重复合并 + 纯寒暄过滤 */
 const DREAM_TRIVIAL_NOTE_RE = /^(好的|收到|谢谢|明白|ok|done|继续|好|行|嗯|知道了)[。！!?.，,]*$/i;
-function dreamDedupeNoteLines(sentences) {
+function _charBigrams(str) {
+  const clean = String(str || "").toLowerCase().replace(/[\s\u3000，。！？、；：,.!?;:()（）\[\]【】"']+/g, "");
+  const set = new Set();
+  for (let i = 0; i < clean.length - 1; i++) set.add(clean.slice(i, i + 2));
+  return set;
+}
+function _jaccardSim(a, b) {
+  if (!a.size || !b.size) return 0;
+  let inter = 0;
+  for (const x of a) if (b.has(x)) inter += 1;
+  return inter / (a.size + b.size - inter);
+}
+function dreamDedupeNoteLines(sentences, { jaccardThreshold = 0.82 } = {}) {
   const ss = Array.isArray(sentences) ? sentences : [];
   const seen = new Set();
-  const kept = [];
+  const kept = [];       // [{ item, raw, bigrams }]
   for (const item of ss) {
     const raw = String((item && typeof item === "object") ? (item.text ?? "") : (item ?? "")).trim();
     if (!raw || raw.length < 4 || DREAM_TRIVIAL_NOTE_RE.test(raw)) continue;
     const key = raw.toLowerCase().replace(/[\s\u3000]+/g, " ");
     if (seen.has(key)) continue;
+    const bg = _charBigrams(raw);
+    let mergedIdx = -1;
+    if (bg.size >= 4) {
+      for (let i = 0; i < kept.length; i++) {
+        if (_jaccardSim(bg, kept[i].bigrams) >= jaccardThreshold) { mergedIdx = i; break; }
+      }
+    }
     seen.add(key);
-    kept.push(item);
+    if (mergedIdx >= 0) {
+      // 近似重复：保留更长（信息量更高）的一句
+      if (raw.length > kept[mergedIdx].raw.length) kept[mergedIdx] = { item, raw, bigrams: bg };
+    } else {
+      kept.push({ item, raw, bigrams: bg });
+    }
   }
-  return kept;
+  return kept.map((k) => k.item);
+}
+/** 若未提炼句全部是寒暄/空行/重复（零实质增量），返回 true 直接跳过送入 Dream 子代理 */
+function dreamShouldSkipZeroDeltaNote(unrefSentences) {
+  return dreamDedupeNoteLines(unrefSentences).length === 0;
 }
 
 function noteUnrefinedCount(sentences) {
@@ -5900,7 +5928,8 @@ function dreamPrescreenNoteLinks(rows, noteRows, opts) {
     for (let i = 0; i < sents.length; i++) { const tx = (sents[i] && typeof sents[i] === "object") ? sents[i].text : sents[i]; if (isNotePointerText(tx)) lastPtr = i; }
     const unref = sents.slice(lastPtr + 1);
     const dedupedUnref = dreamDedupeNoteLines(unref);
-    const effectiveUnref = dedupedUnref.length ? dedupedUnref : unref;
+    if (!dedupedUnref.length) { res.dropped += 1; continue; }   // [opt-4.5.45] 零实质增量笔记直接跳过子代理，省 Dream token
+    const effectiveUnref = dedupedUnref;
     const snippet = dreamPrescreenSnippet(effectiveUnref);
     const noteText = effectiveUnref.map((s) => String((s && typeof s === "object") ? (s.text || "") : (s || ""))).join("\n");
     // [I'-3] note 所属工作区（`笔记·<wsKey>/<sid8>` ⇒ wsKey）用于同工作区线加权
@@ -9935,6 +9964,20 @@ function topicDbEnsure() {
         }
       }
     } catch (eMaint) { /* 轻维护失败绝不阻断插件启动 */ }
+    // [opt-4.5.45 满血版] 若 .config.json 开启 semanticSearch.enabled，自动挂载本地 Ollama 语义向量打分器并后台增量同步
+    try {
+      const semCfg = PLUGIN_CFG && PLUGIN_CFG.semanticSearch;
+      if (semCfg && semCfg.enabled === true && pick.kind === "sqlite") {
+        import("./memtopic/src/semantic-ollama.mjs").then((semMod) => {
+          if (!semMod || typeof semMod.createOllamaSemanticScorer !== "function") return;
+          const scorer = semMod.createOllamaSemanticScorer(be, semCfg);
+          registerSemanticScorer(scorer);
+          if (scorer.index && typeof scorer.index.syncTopics === "function") {
+            scorer.index.syncTopics(store.topics(), { maxBatch: 20 }).catch(() => {});
+          }
+        }).catch(() => {});
+      }
+    } catch (eSemInit) { /* 语义模块可选，失败静默退回纯词面 BM25 */ }
     TOPICDB.api = mod; TOPICDB.store = store; TOPICDB.ready = true; TOPICDB.err = null;
     TOPICDB.close = () => { try { be.close(); } catch (e) { /* noop */ } };
     TOPICDB.dbFile = dbFile;
@@ -10145,10 +10188,13 @@ function topicDbSearchTopics(store, q, { maxTopics = 6, semanticHits = null, now
   }
   const N = live.length || 1;
   const avgdl = live.length ? (live.reduce((a, x) => a + x.dl, 0) / live.length) : 1;
+  const rawExactSet = new Set(String(q || "").toLowerCase().split(/[\s,，、;；:：|/\\()（）\[\]【】"']+/).filter(Boolean));
   const idfOf = (tk) => {
     const df = dfMap.get(tk) || 0;
     if (!df) return 0;                                    // 该 token 谁都没有（如中文复合词没被切开的）⇒ 不贡献
-    return Math.log(1 + (N - df + 0.5) / (df + 0.5));
+    const base = Math.log(1 + (N - df + 0.5) / (df + 0.5));
+    // [opt-4.5.45] 精确原词权重 1.35x > 分词子词 1.0x（当发生切词拆出子词时生效）
+    return (tokens.length > rawExactSet.size && rawExactSet.has(tk)) ? base * 1.35 : base;
   };
   const scored = [];
   for (const item of live) {
@@ -15081,6 +15127,11 @@ function topicDbRegisterTools(toolSvc, deps = {}) {
           const _o = { ok: true, op, actor, topic: r.topic, sentenceId: r.sentenceId, ord: r.ord, state: r.state, promoted: r.promoted || null };
           if (_sim && _sim.hits && _sim.hits.length) _o.sim = _sim;   // confirm 放行时仍回报相近句（供事后审计）
           return JSON.stringify(_o);
+        }
+        if (op === "supersede") {
+          const r = store.supersedeSentence({ topic, oldSentenceId: a.oldSentenceId != null ? Number(a.oldSentenceId) : null, oldText: a.oldText, newText: a.newText || a.text, reason: a.reason || "dream-supersede", actor });
+          topicDbHealthTick(true, null, store);
+          return JSON.stringify({ ok: true, op, actor, ...r });
         }
         if (op === "replace") {
           const r = await Promise.resolve(store.replaceSentence({ topic, oldText: String(a.old_text == null ? "" : a.old_text), newText: text, actor }));
@@ -20103,7 +20154,7 @@ DREAM_TEST_HOOKS.limits = { main: PROJECT_CHAR_HARD, detail: DETAIL_TOPIC_CHAR_L
                 p3CostBump("startupInject", { n: 1, injectedChars: _p3r1.length, estTokens: p3Cost.estTokens(_p3r1.length) }, { sid: sidOfInject || "", trigger: "R1", ok: 1 });
               } catch (eP3r1) { /* 纪律头注入失败不影响稳定层 */ }
             }
-            // [opt-4.5.45 Prompt Cache 前缀优先] 静态稳定层紧跟静态读取纪律之后注入，动态上会话桥接置后，最大化跨会话 KV Cache 命中
+            // [opt-4.5.45 满血版 Prompt Cache 前缀优先] 复用 p3Readside.buildStartupHeader({ prefixCacheOrder: true }) 统一预算校验与静态前缀置顶
             if (stableParts.length > 0 && TOPSESSION) {   // v2.3.8 F1: 子代理不吃稳定层注入（防 ghost 轮+省 5K tok/次）
               agent.inject(makeMessage(
                 "<system-reminder>\n以下为跨会话持久记忆（dsh-memory 稳定层，自动注入）。按需引用；更具体细节请调用 memory_search 工具。\n" + stableParts.join("\n\n") + "\n</system-reminder>"

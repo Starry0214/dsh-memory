@@ -14,7 +14,7 @@ import { pathToFileURL } from 'node:url';
 import { performance } from 'node:perf_hooks';
 
 function parseArgs(argv) {
-  const out = { db: '', queries: '', baseline: '', save: '', brief: false };
+  const out = { db: '', queries: '', baseline: '', save: '', brief: false, generateQueries: false, outFile: '', count: 30 };
   for (let i = 2; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--db') out.db = argv[++i] || '';
@@ -22,6 +22,9 @@ function parseArgs(argv) {
     else if (a === '--baseline') out.baseline = argv[++i] || '';
     else if (a === '--save') out.save = argv[++i] || '';
     else if (a === '--brief') out.brief = true;
+    else if (a === '--generate-queries') out.generateQueries = true;
+    else if (a === '--out') out.outFile = argv[++i] || '';
+    else if (a === '--count') out.count = Math.max(5, Number(argv[++i]) || 30);
   }
   return out;
 }
@@ -34,9 +37,32 @@ function pct(arr, p) {
 
 async function main() {
   const args = parseArgs(process.argv);
-  if (!args.db || !args.queries) {
-    console.error('用法: node tools/eval-search.mjs --db <mem.db> --queries <queries.json> [--brief] [--baseline <base.json>] [--save <out.json>]');
+  if (!args.db || (!args.queries && !args.generateQueries)) {
+    console.error('用法:\n  评测: node tools/eval-search.mjs --db <mem.db> --queries <queries.json> [--brief] [--baseline <base.json>] [--save <out.json>]\n  生成真库黄金集: node tools/eval-search.mjs --generate-queries --db <mem.db> --out <eval-queries.local.json> [--count 30]');
     process.exit(1);
+  }
+  if (args.generateQueries) {
+    const { SqliteBackend } = await import(pathToFileURL(path.resolve('memtopic/src/backend-sqlite.mjs')).href);
+    const { MemoryStore } = await import(pathToFileURL(path.resolve('memtopic/src/memory-store.mjs')).href);
+    const beGen = new SqliteBackend(args.db);
+    const storeGen = new MemoryStore(beGen);
+    const cands = storeGen.topics()
+      .filter((t) => t.state !== 'archived' && t.sentences >= 2 && !/^笔记·|^会话检查点/.test(String(t.name || '')))
+      .sort((a, b) => (b.sentences - a.sentences));
+    const step = Math.max(1, Math.floor(cands.length / args.count));
+    const picked = [];
+    for (let i = 0; i < cands.length && picked.length < args.count; i += step) {
+      const t = cands[i];
+      const trig = (t.effectiveTriggers || t.triggers || []).slice(0, 2).join(' ');
+      const q = [String(t.name || '').replace(/[·/\-_]/g, ' '), trig].filter(Boolean).join(' ').trim();
+      picked.push({ query: q, expectTopics: [t.id, t.name] });
+    }
+    beGen.close();
+    const text = JSON.stringify(picked, null, 2) + '\n';
+    if (args.outFile) fs.writeFileSync(args.outFile, text, 'utf8');
+    else process.stdout.write(text);
+    console.error(`已从真库生成 ${picked.length} 条黄金查询${args.outFile ? ' -> ' + args.outFile : ''}`);
+    return;
   }
   const cases = JSON.parse(fs.readFileSync(args.queries, 'utf8'));
   if (!Array.isArray(cases) || !cases.length) {
