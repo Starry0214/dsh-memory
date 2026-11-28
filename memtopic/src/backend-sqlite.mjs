@@ -68,6 +68,44 @@ export class SqliteBackend {
     this._txDepth = 0;              // 事务嵌套深度（Lead 裁决B：嵌套不重复 BEGIN）
     this.db = new DatabaseSync(file);
     this.db.exec(SCHEMA);
+    this._hasFts5 = false;
+    this._initFts5();
+  }
+
+  /** [opt-p1] 尝试启用 FTS5 trigram 外部内容索引（零依赖；若当前 SQLite 构建不支持则静默回落分批 LIKE） */
+  _initFts5() {
+    try {
+      this.db.exec(`
+        CREATE VIRTUAL TABLE IF NOT EXISTS sentences_fts USING fts5(
+          body,
+          content='sentences',
+          content_rowid='id',
+          tokenize='trigram'
+        );
+        CREATE TRIGGER IF NOT EXISTS trg_sentences_fts_ai AFTER INSERT ON sentences BEGIN
+          INSERT INTO sentences_fts(rowid, body) VALUES (new.id, new.body);
+        END;
+        CREATE TRIGGER IF NOT EXISTS trg_sentences_fts_ad AFTER DELETE ON sentences BEGIN
+          INSERT INTO sentences_fts(sentences_fts, rowid, body) VALUES('delete', old.id, old.body);
+        END;
+        CREATE TRIGGER IF NOT EXISTS trg_sentences_fts_au AFTER UPDATE OF body ON sentences BEGIN
+          INSERT INTO sentences_fts(sentences_fts, rowid, body) VALUES('delete', old.id, old.body);
+          INSERT INTO sentences_fts(rowid, body) VALUES (new.id, new.body);
+        END;
+      `);
+      // 首次启用且库里已有旧数据时自动回填一次索引
+      const sentCnt = Number((this.db.prepare('SELECT COUNT(*) AS n FROM sentences').get() || {}).n) || 0;
+      if (sentCnt > 0) {
+        const synced = this.getMeta('fts5.trigram.v1');
+        if (synced !== '1') {
+          this.db.exec("INSERT INTO sentences_fts(sentences_fts) VALUES('rebuild');");
+          this.setMeta('fts5.trigram.v1', '1');
+        }
+      }
+      this._hasFts5 = true;
+    } catch {
+      this._hasFts5 = false;
+    }
   }
 
   close() { try { this.db.close(); } catch { /* noop */ } }
@@ -178,11 +216,46 @@ export class SqliteBackend {
     const uniq = [...new Set((Array.isArray(tokens) ? tokens : []).map((x) => String(x == null ? '' : x)).filter((x) => x.trim()))];
     const map = new Map();
     if (!uniq.length) return map;
-    const esc = (t) => t.replace(/[\\%_]/g, (m) => '\\' + m);
-    const where = uniq.map(() => "body LIKE ? ESCAPE '\\'").join(' OR ');
-    const params = uniq.map((t) => '%' + esc(t) + '%');
-    const rows = this.db.prepare('SELECT id,topic_id,ord,body,src,updated_at FROM sentences WHERE ' + where + ' ORDER BY topic_id, ord').all(...params);
-    for (const r of rows) {
+    const seenIds = new Set();
+    const collected = [];
+    const addRows = (rows) => {
+      for (const r of rows) {
+        if (seenIds.has(r.id)) continue;
+        seenIds.add(r.id);
+        collected.push(r);
+      }
+    };
+    // [opt-p1] 长度>=3 的 token 走 FTS5 trigram 倒排索引；1-2 字短词或无 FTS5 时走分批 LIKE（≤80/批，彻底防 Expression tree is too large）
+    const ftsTokens = this._hasFts5 ? uniq.filter((t) => t.length >= 3) : [];
+    const likeTokens = this._hasFts5 ? uniq.filter((t) => t.length < 3) : uniq;
+    const CHUNK = 80;
+    if (ftsTokens.length) {
+      try {
+        for (let i = 0; i < ftsTokens.length; i += CHUNK) {
+          const batch = ftsTokens.slice(i, i + CHUNK);
+          const matchExpr = batch.map((t) => '"' + t.replace(/"/g, '""') + '"').join(' OR ');
+          const rows = this.db.prepare(
+            'SELECT s.id,s.topic_id,s.ord,s.body,s.src,s.updated_at FROM sentences s JOIN sentences_fts f ON s.id = f.rowid WHERE sentences_fts MATCH ?'
+          ).all(matchExpr);
+          addRows(rows);
+        }
+      } catch {
+        // FTS5 异常时降级为 LIKE
+        likeTokens.push(...ftsTokens);
+      }
+    }
+    if (likeTokens.length) {
+      const esc = (t) => t.replace(/[\\%_]/g, (m) => '\\' + m);
+      for (let i = 0; i < likeTokens.length; i += CHUNK) {
+        const batch = likeTokens.slice(i, i + CHUNK);
+        const where = batch.map(() => "body LIKE ? ESCAPE '\\'").join(' OR ');
+        const params = batch.map((t) => '%' + esc(t) + '%');
+        const rows = this.db.prepare('SELECT id,topic_id,ord,body,src,updated_at FROM sentences WHERE ' + where).all(...params);
+        addRows(rows);
+      }
+    }
+    collected.sort((a, b) => (a.topic_id < b.topic_id ? -1 : a.topic_id > b.topic_id ? 1 : (a.ord - b.ord)));
+    for (const r of collected) {
       if (!map.has(r.topic_id)) map.set(r.topic_id, []);
       map.get(r.topic_id).push({ id: r.id, ord: r.ord, text: r.body, src: r.src || '', updatedAt: r.updated_at || 0 });
     }

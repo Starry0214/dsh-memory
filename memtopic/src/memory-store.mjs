@@ -104,7 +104,10 @@ export class MemoryStore {
     this.lifeCfg = { ...DEFAULT_LIFECYCLE_CONFIG, ...(options.lifecycle || {}) };
     this._txDepth = 0;   // store 级事务嵌套深度（Lead 裁决B）
     this._metaOverride = null;   // [perf 2026-11-09] topics() 单遍读时临时挂全量 meta Map（读路径只读，无写风险）
+    this._writeEpoch = 0;        // [opt-p1] 进程内写入版本号（任意写/meta/事务变更递增）
+    this._topicsCache = null;    // [opt-p1] topics() 只读快照缓存 { key, rows }
   }
+  _invalidateReadCache() { this._writeEpoch += 1; this._topicsCache = null; }
 
   // ======================================================================
   // 0. 时钟与配置（生命周期测试必须能拨时钟，不用真 sleep）
@@ -201,13 +204,14 @@ export class MemoryStore {
     return { governance: { ...this.govCfg }, lifecycle: { ...this.lifeCfg } };
   }
 
-  configureLifecycle(patch = {}) { this.lifeCfg = { ...this.lifeCfg, ...patch }; return { ...this.lifeCfg }; }
-  configureGovernance(patch = {}) { this.govCfg = { ...this.govCfg, ...patch }; return { ...this.govCfg }; }
+  configureLifecycle(patch = {}) { this.lifeCfg = { ...this.lifeCfg, ...patch }; this._invalidateReadCache(); return { ...this.lifeCfg }; }
+  configureGovernance(patch = {}) { this.govCfg = { ...this.govCfg, ...patch }; this._invalidateReadCache(); return { ...this.govCfg }; }
 
   // ======================================================================
   // 1. 内部工具（审计 / meta / trigger 生效态）
   // ======================================================================
   _audit(op, patch = {}) {
+    this._invalidateReadCache();
     this.be.appendAudit({
       at: patch.at != null ? patch.at : this.nowMs(),
       op,
@@ -240,7 +244,7 @@ export class MemoryStore {
     } catch (e) { /* 回退逐键 */ }
     return null;
   }
-  _metaSet(k, v) { if (typeof this.be.setMeta === 'function') this.be.setMeta(k, String(v)); }
+  _metaSet(k, v) { if (typeof this.be.setMeta === 'function') this.be.setMeta(k, String(v)); this._invalidateReadCache(); }
   _jsonMeta(k, dflt) {
     const raw = this._metaGet(k);
     if (raw == null || raw === '') return dflt;
@@ -385,6 +389,12 @@ export class MemoryStore {
   // ======================================================================
   topics() {
     const at = this.nowMs();
+    const dv = (this.be && typeof this.be.dataVersion === 'function') ? this.be.dataVersion() : -1;
+    // 只在后端提供 dataVersion 且不在活跃事务内时命中快照；按 10s 时间片对齐以兼容时钟推进测试
+    const cacheKey = (dv >= 0 && this._txDepth === 0) ? `${dv}:${this._writeEpoch}:${Math.floor(at / 10000)}` : null;
+    if (cacheKey && this._topicsCache && this._topicsCache.key === cacheKey) {
+      return this._topicsCache.rows.map((r) => ({ ...r }));
+    }
     const rows0 = this.be.listTopics();
     // [perf 2026-11-09] 单遍批量读：①全量 meta 一次（_metaOverride）②全库句子一条 SQL 分组（_liveSentencesByTopic）。
     //   原实现每个主题各查一次 sentences + 多次 meta（593 主题 ≈ 1564ms）；现在 ~1 次 SQL + 1 次 meta 查询。
@@ -401,7 +411,7 @@ export class MemoryStore {
     );
     const mi = this._mergeViewIndex();   // [task-13/L2] 视图索引一次算好，供每行标注/有效口径使用
     const statsByTopic = this._liveSentenceStatsByTopic();   // [perf] 一次聚合（墓碑已扣减）
-    return rows0.map((t) => {
+    const out = rows0.map((t) => {
       const st = statsByTopic.get(t.id) || { count: 0, chars: 0 };
       const physicalSentences = st.count;
       const physicalChars = st.chars;
@@ -450,6 +460,8 @@ export class MemoryStore {
         promoteWrites: this._promoteWrites(t),
       };
     });
+    if (cacheKey) this._topicsCache = { key: cacheKey, rows: out };
+    return out;
     } finally { this._metaOverride = prevMeta; }
   }
 
@@ -680,6 +692,7 @@ export class MemoryStore {
 
   /** 删除 meta 键（tree-apply undo 清 level/parent 用；后端不支持删除时退化为空串，语义上等同"未设置"） */
   _metaDelete(key) {
+    this._invalidateReadCache();
     const be = this.be;
     if (typeof be.deleteMeta === 'function') { be.deleteMeta(key); return true; }
     be.setMeta(key, '');
