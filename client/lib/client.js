@@ -32,7 +32,12 @@ window.__ModuleLoader__.load({
 					// [2026-09-23] 编辑草稿：null=未编辑（跟随宿主值）；字符串=用户正在输入的中间态（允许空串）
 					daysDraft: null,
 					daysSaving: false,
-					configError: ""
+					configError: "",
+					// [4.5.46] 可选云端模型增强配置（全部默认关闭，仅存 apiKeyEnv 环境变量名，不落明文 Key）
+					semanticSearch: { enabled: false, protocol: "openai-compatible", baseUrl: "https://api.siliconflow.cn/v1", apiKeyEnv: "SILICONFLOW_API_KEY", model: "BAAI/bge-m3", sentenceLevel: false },
+					reranker: { enabled: false, baseUrl: "https://api.siliconflow.cn/v1", apiKeyEnv: "SILICONFLOW_API_KEY", model: "BAAI/bge-reranker-v2-m3", timeoutMs: 1800 },
+					queryExpansion: { enabled: false, baseUrl: "https://api.deepseek.com/v1", apiKeyEnv: "DEEPSEEK_API_KEY", model: "deepseek-chat" },
+					maintenanceLlm: { enabled: false, baseUrl: "https://api.deepseek.com/v1", apiKeyEnv: "DEEPSEEK_API_KEY", model: "deepseek-chat" }
 				}),
 				actions: {
 					// [2026-09-23] 草稿态 actions —— 输入期间只改草稿，不碰宿主值
@@ -48,6 +53,10 @@ window.__ModuleLoader__.load({
 						if (typeof next.staleSessionDays === "number") d.staleSessionDays = next.staleSessionDays;   // [CRA M1]
 						if (typeof next.monitorEnabled === "boolean") d.monitorEnabled = next.monitorEnabled;
 						if (typeof next.monitorSummary === "string") d.monitorSummary = next.monitorSummary;
+						if (next.semanticSearch && typeof next.semanticSearch === "object") d.semanticSearch = Object.assign({}, d.semanticSearch, next.semanticSearch);
+						if (next.reranker && typeof next.reranker === "object") d.reranker = Object.assign({}, d.reranker, next.reranker);
+						if (next.queryExpansion && typeof next.queryExpansion === "object") d.queryExpansion = Object.assign({}, d.queryExpansion, next.queryExpansion);
+						if (next.maintenanceLlm && typeof next.maintenanceLlm === "object") d.maintenanceLlm = Object.assign({}, d.maintenanceLlm, next.maintenanceLlm);
 						d.status = next.status || "ready";
 						d.revision = revision;
 					}
@@ -89,6 +98,152 @@ window.__ModuleLoader__.load({
 				react.createElement("div", { style: p.labelStyle }, "会话笔记未提炼"),
 				react.createElement("div", { style: p.descStyle }, txt)
 			);
+		}
+
+
+		// [4.5.46] 可选云端模型增强配置区（Embedding / Reranker / 零命中改写 / 独立维护模型）
+		//   安全硬约束：绝不提供明文 API Key 输入框，只配置环境变量名 apiKeyEnv；所有能力默认关闭、超时降级本地。
+		function CloudAiSettingsSection(props) {
+			const { useStore, setConfigField, rowStyle, labelStyle, descStyle } = props;
+			const semanticSearch = useStore((s) => s.semanticSearch) || {};
+			const reranker = useStore((s) => s.reranker) || {};
+			const queryExpansion = useStore((s) => s.queryExpansion) || {};
+			const maintenanceLlm = useStore((s) => s.maintenanceLlm) || {};
+			const [open, setOpen] = react.useState(false);
+			const [drafts, setDrafts] = react.useState({});
+			const [feedback, setFeedback] = react.useState({});
+
+			const textInputStyle = {
+				flex: 1, minWidth: "140px", height: "30px",
+				border: "1px solid var(--dsw-alias-border-l2)", borderRadius: "6px",
+				background: "var(--dsw-alias-bg-module-platform)", color: "var(--dsw-alias-label-primary)",
+				padding: "0 8px", fontSize: "12px", fontFamily: "inherit"
+			};
+			const btnStyle = {
+				height: "28px", padding: "0 10px", borderRadius: "6px",
+				border: "1px solid var(--dsw-alias-border-l2)",
+				background: "var(--dsw-alias-bg-module-platform)",
+				color: "var(--dsw-alias-label-primary)", fontSize: "12px", cursor: "pointer"
+			};
+			const cardStyle = {
+				border: "1px solid var(--dsw-alias-border-l2)", borderRadius: "8px",
+				padding: "10px 12px", marginBottom: "8px", display: "flex", flexDirection: "column", gap: "8px"
+			};
+			const fieldRow = (lbl, ctrl) => react.createElement("div", { style: { display: "flex", alignItems: "center", gap: "8px" } },
+				react.createElement("span", { style: { width: "92px", flexShrink: 0, fontSize: "12px", color: "var(--dsw-alias-label-secondary, var(--dsw-alias-label-tertiary))" } }, lbl),
+				ctrl
+			);
+
+			const curOf = (key, liveObj) => Object.assign({}, liveObj, drafts[key] || {});
+			const setDraftField = (key, field, val) => {
+				setDrafts((prev) => {
+					const next = Object.assign({}, prev);
+					next[key] = Object.assign({}, prev[key] || {}, { [field]: val });
+					return next;
+				});
+			};
+			const saveSection = (key, liveObj) => {
+				const payload = curOf(key, liveObj);
+				setFeedback((prev) => Object.assign({}, prev, { [key]: "保存中…" }));
+				Promise.resolve(setConfigField(key, payload)).then((r) => {
+					if (r && r.ok === true) {
+						setDrafts((prev) => { const n = Object.assign({}, prev); delete n[key]; return n; });
+						setFeedback((prev) => Object.assign({}, prev, { [key]: "✅ 已保存（热生效）" }));
+					} else {
+						setFeedback((prev) => Object.assign({}, prev, { [key]: "❌ 保存失败：" + ((r && r.error) || "") }));
+					}
+				}).catch(() => setFeedback((prev) => Object.assign({}, prev, { [key]: "❌ 保存异常" })));
+			};
+			const testSection = (key, kind, liveObj) => {
+				const cfg = curOf(key, liveObj);
+				setFeedback((prev) => Object.assign({}, prev, { [key]: "探活中…" }));
+				fetch("/dsh-memory/cloud-test", {
+					method: "POST",
+					headers: { "content-type": "application/json" },
+					body: JSON.stringify({ kind: kind, cfg: cfg })
+				}).then((r) => r.json()).then((j) => {
+					if (j && j.ok) setFeedback((prev) => Object.assign({}, prev, { [key]: "✅ " + (j.message || "连通正常") + "（" + (j.latencyMs || 0) + "ms）" }));
+					else setFeedback((prev) => Object.assign({}, prev, { [key]: "⚠️ " + ((j && j.message) || "连通失败") + (j && j.hasEnvKey === false ? "（环境变量未设置）" : "") }));
+				}).catch(() => setFeedback((prev) => Object.assign({}, prev, { [key]: "⚠️ 探活请求失败" })));
+			};
+
+			const renderCard = (key, kind, title, subtitle, liveObj, opts) => {
+				const v = curOf(key, liveObj);
+				const o = opts || {};
+				return react.createElement("div", { style: cardStyle, key: key },
+					react.createElement("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" } },
+						react.createElement("div", null,
+							react.createElement("div", { style: { fontSize: "13px", fontWeight: 500, color: "var(--dsw-alias-label-primary)" } }, title),
+							react.createElement("div", { style: descStyle }, subtitle)
+						),
+						react.createElement("input", {
+							type: "checkbox", checked: !!v.enabled, style: { width: "16px", height: "16px", cursor: "pointer" },
+							onChange: (e) => setDraftField(key, "enabled", e.target.checked)
+						})
+					),
+					o.hasProtocol ? fieldRow("协议", react.createElement("select", {
+						value: v.protocol || "openai-compatible", style: textInputStyle,
+						onChange: (e) => setDraftField(key, "protocol", e.target.value)
+					},
+						react.createElement("option", { value: "openai-compatible" }, "openai-compatible（云端/硅基流动等）"),
+						react.createElement("option", { value: "ollama" }, "ollama（本地）")
+					)) : null,
+					fieldRow("服务地址", react.createElement("input", {
+						type: "text", value: String(v.baseUrl || ""), placeholder: "https://api.siliconflow.cn/v1", style: textInputStyle,
+						onChange: (e) => setDraftField(key, "baseUrl", e.target.value)
+					})),
+					fieldRow("Key 环境变量", react.createElement("input", {
+						type: "text", value: String(v.apiKeyEnv || ""), placeholder: "仅填环境变量名（不填明文 Key）", style: textInputStyle,
+						onChange: (e) => setDraftField(key, "apiKeyEnv", e.target.value)
+					})),
+					fieldRow("模型名", react.createElement("input", {
+						type: "text", value: String(v.model || ""), placeholder: "BAAI/bge-m3", style: textInputStyle,
+						onChange: (e) => setDraftField(key, "model", e.target.value)
+					})),
+					o.hasSentenceLevel ? fieldRow("长主题句级", react.createElement("label", { style: { display: "flex", alignItems: "center", gap: "6px", fontSize: "12px", color: "var(--dsw-alias-label-primary)" } },
+						react.createElement("input", {
+							type: "checkbox", checked: !!v.sentenceLevel,
+							onChange: (e) => setDraftField(key, "sentenceLevel", e.target.checked)
+						}),
+						"对 >20 句大主题附带关键句摘要向量"
+					)) : null,
+					react.createElement("div", { style: { display: "flex", alignItems: "center", gap: "8px", marginTop: "2px" } },
+						react.createElement("button", { type: "button", style: btnStyle, onClick: () => saveSection(key, liveObj) }, "保存"),
+						react.createElement("button", { type: "button", style: btnStyle, onClick: () => testSection(key, kind, liveObj) }, "测试连通性"),
+						feedback[key] ? react.createElement("span", { style: descStyle }, feedback[key]) : null
+					)
+				);
+			};
+
+			const enabledCnt = [semanticSearch, reranker, queryExpansion, maintenanceLlm].filter((x) => x && x.enabled).length;
+			return react.createElement("div", { style: { borderBottom: "1px solid var(--dsw-alias-border-l2)", padding: "10px 0" } },
+				react.createElement("div", {
+					style: { display: "flex", alignItems: "center", justifyContent: "space-between", cursor: "pointer" },
+					onClick: () => setOpen(!open)
+				},
+					react.createElement("div", { style: labelStyle },
+						"云端模型增强（可选 · 已开 " + enabledCnt + "/4）",
+						react.createElement("div", { style: descStyle }, "Embedding / Reranker / 零命中改写 / 独立维护模型；仅填环境变量名，超时自动回落本地")
+					),
+					react.createElement("span", { style: descStyle }, open ? "收起 ▲" : "展开 ▼")
+				),
+				open ? react.createElement("div", { style: { marginTop: "10px" } },
+					renderCard("semanticSearch", "embedding", "1. 语义检索（Embedding）", "双协议（OpenAI 兼容云端 / 本地 Ollama），与 BM25 做 RRF 融合", semanticSearch, { hasProtocol: true, hasSentenceLevel: true }),
+					renderCard("reranker", "rerank", "2. 精排模型（Reranker）", "对召回的 top-15 主题做跨编码器精排（/v1/rerank），无需预建索引", reranker),
+					renderCard("queryExpansion", "expansion", "3. 零命中改写（Query Expansion）", "仅本地首轮 0 命中时扩写 3-5 个检索词二次召回，平时零开销", queryExpansion),
+					renderCard("maintenanceLlm", "maintenance", "4. 独立后台维护模型（Maintenance LLM）", "用廉价云端模型承担后台 Dream/冲突取代判定，与主对话模型解耦", maintenanceLlm)
+				) : null
+			);
+		}
+
+		// [4.5.46] 侧边栏独立记忆面板（方案 B：sidebar.right.pane.tab；含完整配置 + 云端增强 + 消耗统计）
+		function MemorySidebarPanel(props) {
+			return react.createElement("div", { style: { padding: "12px 14px", overflowY: "auto", height: "100%", boxSizing: "border-box" } },
+				react.createElement(MemorySettingsRow, props)
+			);
+		}
+		function MemorySidebarTabTitle() {
+			return react.createElement("span", null, "记忆");
 		}
 
 		// 通用设置 → 记忆（一行一项：每个配置项独立一行，左标签右控件 + 分割线）
@@ -211,6 +366,8 @@ window.__ModuleLoader__.load({
 						style: { fontSize: "13px", color: "var(--dsw-alias-link, #3b82f6)", textDecoration: "underline", cursor: "pointer", whiteSpace: "nowrap" }
 					}, "📊 打开详细统计面板")
 				),
+				// [4.5.46] 可选云端模型增强配置（Embedding / Reranker / 零命中改写 / 独立维护模型）
+				react.createElement(CloudAiSettingsSection, { useStore: useStore, setConfigField: setConfigField, rowStyle: rowStyle, labelStyle: labelStyle, descStyle: descStyle }),
 				// [settings-note-stat 2026-11-07] 会话笔记未提炼（只读一行；失败/未就绪/flag 关/零值 ⇒ 静默隐藏）
 				react.createElement(NoteStatRow, { rowStyle: rowStyle, labelStyle: labelStyle, descStyle: descStyle }),
 				// [P3-3 消耗记账] 「消耗」页签（追加段；只读，上方既有行与逻辑零改动）
@@ -839,7 +996,26 @@ window.__ModuleLoader__.load({
 			// 轮询 ops.json（2s；隐藏页暂停；apply 卸载时清 timer）
 			try { ctx.effect(() => { startOpsPolling(); return () => { stopOpsPolling(); }; }); } catch (ePoll) { /* 静默 */ }
 
-			console.log("[dsh-memory-client] 设置行已注册（设置 → 通用设置 → 记忆）");
+			// [4.5.46 侧边栏方案 B] 注册右侧栏独立「记忆」标签页（保留上方 settings.general.item 兼容旧入口）
+			//   说明：沙盒无 app.asar 无法核实 ctx.layout 主面板私有注册 API，按任务书 §4/§10 走官方公开槽位 sidebar.right.pane.tab。
+			try {
+				ctx.slots.inject("sidebar.right.pane.tab", () => ctx.slots.register({
+					name: "sidebar.right.pane.tab",
+					id: "dsh-memory-panel",
+					order: 40,
+					label: "记忆",
+					store: store,
+					inject: injected
+				}, MemorySidebarPanel));
+				ctx.slots.inject("sidebar.right.pane.tab.title", () => ctx.slots.register({
+					name: "sidebar.right.pane.tab.title",
+					id: "dsh-memory-panel",
+					order: 40
+				}, MemorySidebarTabTitle));
+			} catch (eSide) {
+				console.warn("[dsh-memory-client] 侧边栏记忆面板注册失败（忽略，设置页仍可用）:", eSide && eSide.message ? eSide.message : String(eSide));
+			}
+			console.log("[dsh-memory-client] 设置行与侧边栏记忆面板已注册（dsh-memory）");
 		}
 
 		// [memory-ops-toast] 自测钩子（纯内存队列，生产行为不变；仅供 test/_memory-toast-selftest.mjs）
