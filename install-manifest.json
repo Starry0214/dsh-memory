@@ -1,6 +1,6 @@
 {
   "version": "4.5.44",
-  "generatedAt": "2026-11-28T12:21:09.275Z",
+  "generatedAt": "2026-11-28T15:47:32.681Z",
   "files": [
     {
       "path": "AGENTS.template.md",
@@ -24,8 +24,8 @@
     },
     {
       "path": "index.js",
-      "bytes": 1853897,
-      "sha256": "0351bfb83134e1debe8fa5e8ad0c520383b6013bbdd99cda65a7dceec7a70198"
+      "bytes": 1856968,
+      "sha256": "0655bba64b5c259aa58a49e6410506d1160dc820f2c467d14e48e6ca2d13f73f"
     },
     {
       "path": "memtopic/src/backend-ledger.mjs",
@@ -34,8 +34,8 @@
     },
     {
       "path": "memtopic/src/backend-sqlite.mjs",
-      "bytes": 11786,
-      "sha256": "e8aa24bb033eb546e62727107e2654705320f9e7805af6ab01a0ea0f93bbe9ff"
+      "bytes": 17975,
+      "sha256": "d6f4ea92b89d1ab86688a93470853db1117d97a2d592285aab64127cc3f4ed14"
     },
     {
       "path": "memtopic/src/curation-apply.mjs",
@@ -69,8 +69,8 @@
     },
     {
       "path": "memtopic/src/memory-store.mjs",
-      "bytes": 153468,
-      "sha256": "8928886c36db287ccb89ed3f031b9dea16755ea3aad65361b31c14448e278e9a"
+      "bytes": 157254,
+      "sha256": "ba5f128719528cb41bc5b0522cc98537c413cbbbe2da831763b2298be6e0426a"
     },
     {
       "path": "memtopic/src/migrate.mjs",
@@ -104,8 +104,8 @@
     },
     {
       "path": "p3-readside.js",
-      "bytes": 18538,
-      "sha256": "4fc58c843f27559ac9e2cc3f4a5749ccda0a89f6bb31421d0cf261cf58d164d7"
+      "bytes": 19478,
+      "sha256": "0ad1cb249a7d0d62d58fc04582402a0127b4075093fd2e80542faf107f1a40c3"
     },
     {
       "path": "p3-triggers.js",
@@ -146,7 +146,7 @@
   ],
   "zip": {
     "name": "dsh-memory-4.5.44.zip",
-    "bytes": 1690599,
-    "sha256": "8d59ea6fc97f104a1b7036f2080c24ac3e10972809fcbe8973371578dcfb2a30"
+    "bytes": 1677995,
+    "sha256": "e07afb8cfccf15632fc607427049cb633eccc778d27cf244795a17c6b4b9c062"
   }
 }
