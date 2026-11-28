@@ -327,6 +327,8 @@ import * as p3Triggers from "./p3-triggers.js";
 import * as p3Readside from "./p3-readside.js";
 import * as searchHelpers from "./src/search-helpers.js";
 import * as dbMaint from "./src/db-maintenance.js";
+import * as cloudRerank from "./memtopic/src/cloud-rerank.mjs";
+import * as cloudLlm from "./memtopic/src/cloud-llm-assist.mjs";
 import * as p25Topics from "./p25-topics.js";
 // v2.0.9(M3): zstd 能力守卫——Node<22.17 无 zlib.zstdDecompressSync，消息流提取必失败，
 // silent 模式会走 skippedNoFlow 照常消号=批量静默丢失；探测失败则 silent 强制降级 remind（只提醒不消号）。
@@ -9348,9 +9350,15 @@ function normalizeCfg(raw) {
       if (Number(raw.timeoutMs) >= 300 && Number(raw.timeoutMs) <= 60000) norm.timeoutMs = Math.round(Number(raw.timeoutMs));
       if (Number(raw.topK) >= 1 && Number(raw.topK) <= 100) norm.topK = Math.round(Number(raw.topK));
       if (Number(raw.minSimilarity) >= 0 && Number(raw.minSimilarity) <= 1) norm.minSimilarity = Number(raw.minSimilarity);
+      if (typeof raw.sentenceLevel === "boolean") norm.sentenceLevel = raw.sentenceLevel;
     }
+    if (typeof norm.sentenceLevel !== "boolean") norm.sentenceLevel = false;
     cfg.semanticSearch = norm;
   }
+  // [4.5.46] 可选云端增强配置归一（默认全关闭；非法值自动回落；绝不落盘明文 Key）
+  cfg.reranker = cloudRerank.normalizeRerankCfg(cfg.reranker);
+  cfg.queryExpansion = cloudLlm.normalizeExpansionCfg(cfg.queryExpansion);
+  cfg.maintenanceLlm = cloudLlm.normalizeMaintLlmCfg(cfg.maintenanceLlm);
   return cfg;
 }
 
@@ -10281,6 +10289,55 @@ function topicDbRenderSearch(store, q, { budget = TOPICDB_SEARCH_BUDGET, brief =
   out += "\n\n" + briefTip;
   const hardCap = budget + 600;   // 清单/提示预留；仍超则硬截（保底，绝不无限长）
   if (out.length > hardCap) out = out.slice(0, hardCap) + "\n[注：输出超预算已硬截断]";
+  return out;
+}
+/**
+ * [4.5.46] 异步增强版检索渲染（仅由 async memory_search 调用；默认零额外开销）：
+ *   1) 本地首轮 0 命中且开启 queryExpansion ⇒ 调云端轻量模型扩写 3-5 个检索词二次召回；
+ *   2) 命中 >=2 个主题且开启 reranker ⇒ 调云端 /rerank 精排（超时自动降级原序）。
+ */
+async function topicDbRenderSearchAsync(store, q, { budget = TOPICDB_SEARCH_BUDGET, brief = false } = {}) {
+  const rerankCfg = PLUGIN_CFG && PLUGIN_CFG.reranker;
+  const expCfg = PLUGIN_CFG && PLUGIN_CFG.queryExpansion;
+  const wantRerank = !!(rerankCfg && rerankCfg.enabled === true);
+  const wantExpand = !!(expCfg && expCfg.enabled === true);
+  if (!wantRerank && !wantExpand) {
+    return topicDbRenderSearch(store, q, { budget, brief });
+  }
+  let effectiveQ = q;
+  let res = topicDbSearchTopics(store, effectiveQ, { maxTopics: wantRerank ? 15 : 10 });
+  if (!res.hits.length && wantExpand) {
+    try {
+      const kws = await cloudLlm.expandZeroHitQuery(q, expCfg);
+      if (kws && kws.length) {
+        effectiveQ = kws.join(" ");
+        res = topicDbSearchTopics(store, effectiveQ, { maxTopics: wantRerank ? 15 : 10 });
+      }
+    } catch (eExp) { /* 改写失败静默回落 */ }
+  }
+  if (!res.hits.length && !res.conflicts.length) return null;
+  if (wantRerank && res.hits.length >= 2) {
+    try {
+      res = { ...res, hits: (await cloudRerank.rerankSearchHits(q, res.hits, rerankCfg)).slice(0, 10) };
+    } catch (eRr) { /* 精排失败静默回落原序 */ }
+  }
+  // 复用同步渲染格式：若未发生扩写/精排直接走同步渲染；否则按重排后顺序渲染
+  if (!wantRerank && effectiveQ === q) return topicDbRenderSearch(store, q, { budget, brief });
+  const headLine = "检索命中 " + res.hits.length + " 个主题（主题账本" + (wantRerank ? "·云端精排" : "") + (effectiveQ !== q ? "·关键词扩写:" + effectiveQ : "") + "）：\n\n";
+  const hitLineOf = (x, cap) => {
+    const txt = String(x.text == null ? "" : x.text);
+    const shown = (cap > 0 && txt.length > cap) ? (txt.slice(0, cap) + "…") : txt;
+    return "  - " + shown + (x.src ? " ⟪" + String(x.src).slice(0, 40) + "⟫" : "");
+  };
+  const blocks = [];
+  for (const { topic: t, score, hits: hs } of res.hits) {
+    const stLbl = TOPIC_STATE_LABEL[t.state] || t.state;
+    const hd = "[" + t.id + "] " + t.name + "（" + stLbl + "·" + t.sentences + "句·相关度" + score + "）";
+    const body = hs.length ? (brief ? hitLineOf(hs[0], 160) : hs.map((x) => hitLineOf(x, 0)).join("\n")) : "  - （主题名/triggers 命中）";
+    blocks.push(hd + "\n" + body);
+  }
+  let out = headLine + blocks.join("\n\n");
+  if (out.length > budget + 600) out = out.slice(0, budget + 600) + "\n[注：输出超预算已截断]";
   return out;
 }
 /** 注册表切片（ID+一行摘要+triggers，硬上限字符）：注入层"主题注册表"最小形态 */
@@ -15657,7 +15714,7 @@ export default {
                 const WRITABLE = new Set(["staleSessionDays", "staleAction", "integrateEnabled", "integrateDays", "active",
                   "monitorEnabled", "spiralRemind", "regressionEnabled", "initGuideEnabled", "updateCheckEnabled",
                   "spiralBreak", "brkLevel", "brkHardAbort", "brkSameN", "brkMaxDeny", "brkMinSteps", "maintTriggerChars",
-                  "recallPerTurn", "rebuildLearnings", "verifyBeforeAct", "dreamPrescreen"]);   // [4.5.15] 每轮提醒 / R2 learnings 开关；[4.5.17] verifyBeforeAct；[4.5.13 Part A] 预筛开关可写 + 热更新（dreamPrescreen 保持在末尾：门 S-4 静态断言 `"dreamPrescreen"]`）
+                  "recallPerTurn", "rebuildLearnings", "verifyBeforeAct", "semanticSearch", "reranker", "queryExpansion", "maintenanceLlm", "dreamPrescreen"]);   // [4.5.15] 每轮提醒 / R2 learnings 开关；[4.5.17] verifyBeforeAct；[4.5.13 Part A] 预筛开关可写 + 热更新（dreamPrescreen 保持在末尾：门 S-4 静态断言 `"dreamPrescreen"]`）
                 const clean = {};
                 for (const [k, v] of Object.entries(patch)) {
                   if (!WRITABLE.has(k)) return reply(400, { ok: false, error: "field not writable: " + k });
@@ -15687,6 +15744,10 @@ export default {
                     writeIntegrateState(st);
                   }
                 } catch (e) { /* 开关联动失败不影响配置持久化 */ }
+                try { if (clean.semanticSearch && TOPICDB && TOPICDB.store && TOPICDB.store.be) {
+                  if (PLUGIN_CFG.semanticSearch && PLUGIN_CFG.semanticSearch.enabled) dbMaint.attachOptionalSemantic(TOPICDB.store.be, TOPICDB.store, PLUGIN_CFG.semanticSearch, registerSemanticScorer);
+                  else registerSemanticScorer(null);
+                } } catch (eSemHot) { /* 热重载失败不阻断保存 */ }
                 clog("[dsh-memory] 用户配置已更新（来源 " + USER_CFG_FILE + "）：" + JSON.stringify(persist));
                 return reply(200, { ok: true, cfg: { ...PLUGIN_CFG }, saved: persist });
               };
@@ -15697,6 +15758,34 @@ export default {
               } catch (e) { return reply(400, { ok: false, error: "cannot read body" }); }
             }
           }), "dsh-memory: /dsh-memory/config");
+          // [4.5.46] 云端模型连通性测试端点（POST /dsh-memory/cloud-test）：绝不回传 API Key，只回报连通状态与耗时
+          compatRoute(wsrv, "/dsh-memory/cloud-test", (req, res) => {
+            const reply = (code, obj) => {
+              try {
+                res.statusCode = code;
+                res.setHeader("content-type", "application/json; charset=utf-8");
+                res.setHeader("cache-control", "no-store");
+                res.end(JSON.stringify(obj));
+              } catch (e) {}
+            };
+            if (String(req.method || "GET").toUpperCase() !== "POST") return reply(405, { ok: false, error: "method not allowed" });
+            const org = req.headers && (req.headers.origin || req.headers.Origin);
+            try {
+              if (org && !/^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(String(org))) return reply(403, { ok: false, error: "cross-origin denied" });
+            } catch (e) { return reply(403, { ok: false, error: "bad origin" }); }
+            let body = "";
+            req.on("data", (c) => { body += c; if (body.length > 16384) req.destroy(); });
+            req.on("end", () => {
+              let parsed;
+              try { parsed = JSON.parse(body || "{}"); } catch (e) { return reply(400, { ok: false, error: "invalid json" }); }
+              const kind = String((parsed && parsed.kind) || "");
+              const cfgObj = (parsed && parsed.cfg && typeof parsed.cfg === "object") ? parsed.cfg : {};
+              cloudLlm.testCloudEndpoint(kind, cfgObj)
+                .then((r) => reply(200, r))
+                .catch((e) => reply(500, { ok: false, message: String((e && e.message) || e) }));
+            });
+            req.on("error", () => reply(400, { ok: false, error: "request error" }));
+          }, "dsh-memory: /dsh-memory/cloud-test");
           COMPAT.flux.webServer = "registered";   // [task-49] compat：webServer 回调和路由都成功
           clog("[dsh-memory] 统计面板已挂载：http://127.0.0.1:" + (wsrv.port || "?") + "/dsh-memory/stats");
         } catch (e) {
@@ -22984,7 +23073,7 @@ if (toolSvc !== undefined && typeof toolSvc.register === "function") {
                 const _tdAg = e && e.agent;
                 if (_tdAg && typeof isTopLevelSession === "function" && !isTopLevelSession(_tdAg)) _tdDetail = true;
               } catch (eAg2) { /* 身份判断失败 ⇒ 保持默认 */ }
-              const rendered = topicDbRenderSearch(store, q, {
+              const rendered = await topicDbRenderSearchAsync(store, q, {
                 brief: !_tdDetail,
                 budget: _tdDetail ? TOPICDB_SEARCH_BUDGET : TOPICDB_SEARCH_BUDGET_BRIEF,
               });
