@@ -1,6 +1,6 @@
 {
   "version": "4.5.46",
-  "generatedAt": "2026-11-28T19:12:20.135Z",
+  "generatedAt": "2026-11-28T19:15:41.798Z",
   "files": [
     {
       "path": "AGENTS.template.md",
@@ -134,8 +134,8 @@
     },
     {
       "path": "src/db-maintenance.js",
-      "bytes": 1613,
-      "sha256": "170817b452002382b18cad2be6faea7a57b5ef0a1142613ab45acd6f4d4589bc"
+      "bytes": 1939,
+      "sha256": "14302aaaf595ef4ae12caa95c443aa61f7e54bab0fdb6445107df71219dac962"
     },
     {
       "path": "src/search-helpers.js",
@@ -171,7 +171,7 @@
   ],
   "zip": {
     "name": "dsh-memory-4.5.46.zip",
-    "bytes": 1715983,
-    "sha256": "77d10b5e0dcc56d6b1b89dee76f9be4e56d70c7d7c306787e8c5c9d2d6c7857a"
+    "bytes": 1716216,
+    "sha256": "11ca2b39111ed1eb8787885b8e2260a70248c8f95f1265ee98ff90f5a8f5e89f"
   }
 }

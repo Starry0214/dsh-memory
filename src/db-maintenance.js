@@ -19,6 +19,9 @@ export function runTopicDbMaintenance(be, { intervalMs = 86400000, maxAgeDays = 
 export function attachOptionalSemantic(be, store, semCfg, registerFn) {
   try {
     if (!semCfg || semCfg.enabled !== true || !be || be.kind !== "sqlite" || typeof registerFn !== "function") return false;
+    // [4.5.46 加固] 第二道门：即使 normalizeSemanticCfg 漏了，也不能拿半截配置去挂载
+    //   ——缺 endpoint/baseUrl 或缺 model 时直接不挂，避免后台反复发无效请求 + 空转建表。
+    if (!(semCfg.endpoint || semCfg.baseUrl) || !String(semCfg.model || "").trim()) return false;
     import("../memtopic/src/semantic-ollama.mjs").then((semMod) => {
       if (!semMod || typeof semMod.createOllamaSemanticScorer !== "function") return;
       const scorer = semMod.createOllamaSemanticScorer(be, semCfg);
