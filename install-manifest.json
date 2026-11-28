@@ -1,6 +1,6 @@
 {
-  "version": "4.5.31",
-  "generatedAt": "2026-11-17T14:44:20.588Z",
+  "version": "4.5.44",
+  "generatedAt": "2026-11-28T12:21:09.275Z",
   "files": [
     {
       "path": "AGENTS.template.md",
@@ -24,8 +24,8 @@
     },
     {
       "path": "index.js",
-      "bytes": 1760736,
-      "sha256": "befe74936d3dc60bcfc278e757ddedfe65c582cae1877d5070b71387874973bc"
+      "bytes": 1853897,
+      "sha256": "0351bfb83134e1debe8fa5e8ad0c520383b6013bbdd99cda65a7dceec7a70198"
     },
     {
       "path": "memtopic/src/backend-ledger.mjs",
@@ -59,8 +59,8 @@
     },
     {
       "path": "memtopic/src/import.mjs",
-      "bytes": 73856,
-      "sha256": "e6324a99193c69904996003890a75eeb0c765f41182c87ec4f14d632c77f96c4"
+      "bytes": 81945,
+      "sha256": "58b77a5740b454e746b63330cb723077b1f71d21715f99db7f12e8c7cc24c3e0"
     },
     {
       "path": "memtopic/src/lifecycle.mjs",
@@ -69,8 +69,8 @@
     },
     {
       "path": "memtopic/src/memory-store.mjs",
-      "bytes": 147265,
-      "sha256": "8b5ee7206c61e40a5d2309ea334be621f5aeadb8012e90779c727758fbc91cd2"
+      "bytes": 153468,
+      "sha256": "8928886c36db287ccb89ed3f031b9dea16755ea3aad65361b31c14448e278e9a"
     },
     {
       "path": "memtopic/src/migrate.mjs",
@@ -115,7 +115,7 @@
     {
       "path": "package.json",
       "bytes": 628,
-      "sha256": "8b468dd1af4caa6e60e7b51d300c9d0f9f1387cb10a1a89f0bb7180ef616d121"
+      "sha256": "f749e32da8eda04f03c9e84c730aa52f6bb970342959930a1705760e03883c85"
     },
     {
       "path": "tools/session-search.mjs",
@@ -141,12 +141,12 @@
     {
       "path": "version.txt",
       "bytes": 6,
-      "sha256": "5bcbaf9973e839c3128003080856a749be8744fee8acc192b0f2d737de19088e"
+      "sha256": "0866f6d4379bee2bc24ee7333a0e899a4367763b81e9d3006c93dcd519021c2a"
     }
   ],
   "zip": {
-    "name": "dsh-memory-4.5.31.zip",
-    "bytes": 1650300,
-    "sha256": "9f820efa13fa670ee53f2badb89b43e8eb3839a894fcd7c4ae4943023d74dca8"
+    "name": "dsh-memory-4.5.44.zip",
+    "bytes": 1690599,
+    "sha256": "8d59ea6fc97f104a1b7036f2080c24ac3e10972809fcbe8973371578dcfb2a30"
   }
 }

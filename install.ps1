@@ -33,11 +33,13 @@
 #   -Merge                with -Migrate: pass --merge (the DB already has data)
 #   -AssumeHostStopped    with -Migrate: pass --assume-host-stopped (stale lock file)
 #   -RawBase <url>        override the download base (mirror / local http server)
+#   -AllowDowngrade       allow overwriting a newer installed version with an older manifest
 #   -SkipPrompt           legacy no-op (this installer never prompts)
 #
 # Environment variables: DSH_HOME, DSH_PROFILE (log hint only), DSH_MEMORY_RAW,
 #                        DSH_MEMORY_LOCAL (payload zip), DSH_MEMORY_MANIFEST (explicit manifest
-#                        path for offline installs), DSH_MEMORY_NODE (node executable override)
+#                        path for offline installs), DSH_MEMORY_NODE (node executable override),
+#                        DSH_MEMORY_ALLOW_DOWNGRADE (1/true/yes)
 #
 # v4 (2026-10-30): payload zip (index.js + client/** + memtopic/src/*.mjs) with per-file
 #   sha256 verification, backup, multi-profile discovery, topic-db flag, migration hand-off
@@ -65,6 +67,8 @@ param(
   ,[switch]$AssumeHostStopped
   # -RawBase <url>: 覆盖下载源（内网镜像/本地 http 服务）
   ,[string]$RawBase = ""
+  # -AllowDowngrade: 允许将已装新版插件降级覆盖为更旧的 manifest 版本
+  ,[switch]$AllowDowngrade
   # 兼容 "install.ps1 -Migrate --yes" 这种 Unix 风格写法：未知参数落在这里
   ,[Parameter(ValueFromRemainingArguments = $true)][string[]]$Rest
 )
@@ -245,6 +249,12 @@ $DSH_HOME = if ($env:DSH_HOME) { $env:DSH_HOME.TrimEnd('\', '/') }
             else { Join-Path $HOME '.dsh' }
 $PROFILE_NAME = if ($ProfileName) { $ProfileName } else { '' }
 if ($env:DSH_MEMORY_LOCAL -and -not $LocalPayload) { $LocalPayload = $env:DSH_MEMORY_LOCAL }
+if (-not $AllowDowngrade -and $env:DSH_MEMORY_ALLOW_DOWNGRADE -match '^(?i)(1|true|yes)$') { $AllowDowngrade = $true }
+if (-not $AllowDowngrade) {
+  foreach ($a in @($Rest)) {
+    if (([string]$a).ToLowerInvariant() -eq '--allow-downgrade') { $AllowDowngrade = $true; break }
+  }
+}
 
 # AGENTS.md 旧模板白名单（归一化：去 BOM / CRLF->LF / 行尾空白 / 尾部空行，
 # SHA256 见 docs/AGENTS.template.v3.md 与 v3 安装器内嵌文本 —— 三者同源，已实测同 sha）。
@@ -900,7 +910,7 @@ function Test-PayloadFiles([string]$StageDir, $Manifest) {
 function Backup-PluginDir([string]$PluginDir) {
   $r = @{ Created = ''; Items = @() }
   $existing = @()
-  foreach ($name in @('index.js', 'package.json', 'memtopic', 'client', 'AGENTS.template.md')) {
+  foreach ($name in @('index.js', 'package.json', 'version.txt', 'AGENTS.template.md', 'p25-topics.js', 'p3-cost.js', 'p3-readside.js', 'p3-triggers.js', 'memtopic', 'client', 'vendor')) {
     if (Test-Path -LiteralPath (Join-Path $PluginDir $name)) { $existing += $name }
   }
   if ($existing.Count -eq 0) { return $r }
@@ -1595,6 +1605,27 @@ function Invoke-InstallMode {
   try { $manifest = ConvertTo-Manifest $src.ManifestText ($(if ($src.IsLocal) { $src.ManifestPath } else { '远程 install-manifest.json' })) }
   catch { Write-Bad ([string]$_.Exception.Message); return 1 }
   Write-Ok ('发布版本 v' + $manifest.version + '，共 ' + @($manifest.files).Count + ' 个文件（zip ' + $manifest.zip.bytes + ' bytes）')
+
+  # 防止滞后的 install-manifest.json 静默把已装新版插件降级覆盖
+  $manifestVer = [string]$manifest.version
+  $downgradeBlocked = $false
+  foreach ($name in $ctx.Targets) {
+    $tc = Get-TargetContext $name
+    $curV = Get-InstalledPluginVersion $tc.PluginDir
+    if ($curV -and $manifestVer -and ((Compare-CliVersion $curV $manifestVer) -gt 0)) {
+      if ($AllowDowngrade) {
+        Write-Warn2 ('[' + $name + '] 允许降级覆盖：已装 v' + $curV + ' → 发布清单 v' + $manifestVer + '（-AllowDowngrade）')
+      } else {
+        Write-Bad ('[' + $name + '] 拒绝降级：已装插件 v' + $curV + ' 高于发布清单 v' + $manifestVer + '（未改动任何文件）。')
+        $downgradeBlocked = $true
+      }
+    }
+  }
+  if ($downgradeBlocked) {
+    Write-Bad '  常见原因：仓库 install-manifest.json 尚未通过 node tools/sync-payload.mjs 同步到最新版本。'
+    Write-Bad '  如确需回退旧版，请显式传入 -AllowDowngrade（或设置 $env:DSH_MEMORY_ALLOW_DOWNGRADE="1"）。'
+    return 2
+  }
 
   # ---- 2. zip ----
   Write-Head '[2/8] 获取 payload zip 并校验 sha256'
@@ -2305,7 +2336,15 @@ function Get-InstalledPluginVersion([string]$PluginDir) {
   if ($v) { return $v }
   $pkg = Join-Path $PluginDir 'package.json'
   if (Test-Path -LiteralPath $pkg -PathType Leaf) {
-    try { $pj = (Read-TextFile $pkg) | ConvertFrom-Json; return [string](Get-PropValue $pj 'version') } catch { }
+    try {
+      $pj = (Read-TextFile $pkg) | ConvertFrom-Json
+      $pv = [string](Get-PropValue $pj 'version')
+      if ($pv) { return $pv }
+    } catch { }
+  }
+  $vtxt = Join-Path $PluginDir 'version.txt'
+  if (Test-Path -LiteralPath $vtxt -PathType Leaf) {
+    try { return (Read-TextFile $vtxt).Trim() } catch { }
   }
   return ''
 }

@@ -25,7 +25,9 @@
 #   --profile <name>        target profile (explicit)
 #   --local-payload <zip>   offline install (install-manifest.json in the same dir or its parent)
 #   --raw-base <url>        mirror / local http server
+#   --allow-downgrade       allow overwriting a newer installed version with an older manifest
 #   DSH_HOME, DSH_PROFILE, DSH_MEMORY_RAW, DSH_MEMORY_LOCAL (zip), DSH_MEMORY_MANIFEST,
+#   DSH_MEMORY_ALLOW_DOWNGRADE (1/true/yes),
 #   DSH_MEMORY_NODE (node executable override), DSH_DESKTOP_NODE_EXECUTABLE
 #
 # Not provided by this script: --uninstall (use install.ps1 -Uninstall on Windows, or remove the
@@ -43,6 +45,10 @@ LOCAL_PAYLOAD="${DSH_MEMORY_LOCAL:-}"
 DO_YES="no"
 ASSUME_STOPPED="no"
 MERGE_FLAG="no"
+ALLOW_DOWNGRADE="no"
+case "$(printf '%s' "${DSH_MEMORY_ALLOW_DOWNGRADE:-}" | tr '[:upper:]' '[:lower:]')" in
+  1|true|yes) ALLOW_DOWNGRADE="yes" ;;
+esac
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -57,7 +63,9 @@ while [ $# -gt 0 ]; do
     --yes|-y) DO_YES="yes"; shift ;;
     --assume-host-stopped) ASSUME_STOPPED="yes"; shift ;;
     --merge) MERGE_FLAG="yes"; shift ;;
-    -h|--help) sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --allow-downgrade) ALLOW_DOWNGRADE="yes"; shift ;;
+    # 只打印开头的连续注释块：首条非注释行即停，避免把 set -u / RAW_BASE=... 等代码当帮助输出
+    -h|--help) awk 'NR>1 && /^#/ { sub(/^# ?/, ""); print; next } NR>1 { exit }' "$0"; exit 0 ;;
     *) echo "未知参数：$1（--help 查看用法）" >&2; exit 1 ;;
   esac
 done
@@ -88,6 +96,19 @@ cli_version_of() {
 cli_target_path() { printf '%s/tools/session-search/session-search.mjs' "$DSH_HOME"; }
 ver_gt() {
   awk -v a="$1" -v b="$2" 'BEGIN{n=split(a,A,".");m=split(b,B,".");for(i=1;i<=n||i<=m;i++){x=(i<=n)?A[i]+0:0;y=(i<=m)?B[i]+0:0;if(x>y){exit 0}if(x<y){exit 1}}exit 1}'
+}
+installed_plugin_version() { # plugin_dir
+  local dir="$1" v=""
+  if [ -f "$dir/index.js" ]; then
+    v="$(grep -oE 'const PLUGIN_VERSION = "[^"]+"' "$dir/index.js" 2>/dev/null | head -n1 | sed -E 's/.*"([^"]+)"/\1/')"
+  fi
+  if [ -z "$v" ] && [ -f "$dir/package.json" ]; then
+    v="$(grep -oE '"version"[[:space:]]*:[[:space:]]*"[^"]+"' "$dir/package.json" 2>/dev/null | head -n1 | sed -E 's/.*"([^"]+)"/\1/')"
+  fi
+  if [ -z "$v" ] && [ -f "$dir/version.txt" ]; then
+    v="$(tr -d ' \t\r\n' < "$dir/version.txt" 2>/dev/null)"
+  fi
+  printf '%s' "$v"
 }
 sha256_of() {
   if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | awk '{print $1}'
@@ -493,6 +514,25 @@ zip_sha="$(manifest_field "$manifest" zip.sha256)"
 [ -n "$version" ] && [ -n "$zip_name" ] || die "manifest 缺字段（version/zip.name）"
 ok "发布版本 v$version，zip $zip_name"
 
+# 防止滞后的 install-manifest.json 静默把已装新版插件降级覆盖
+downgrade_blocked="no"
+for n in $TARGETS; do
+  cur_v="$(installed_plugin_version "$(plugin_dir_of "$n")")"
+  if [ -n "$cur_v" ] && ver_gt "$cur_v" "$version"; then
+    if [ "$ALLOW_DOWNGRADE" = "yes" ]; then
+      warn "[$n] 允许降级覆盖：已装 v$cur_v → 发布清单 v$version（--allow-downgrade）"
+    else
+      bad "[$n] 拒绝降级：已装插件 v$cur_v 高于发布清单 v$version（未改动任何文件）。"
+      downgrade_blocked="yes"
+    fi
+  fi
+done
+if [ "$downgrade_blocked" = "yes" ]; then
+  bad "  常见原因：仓库 install-manifest.json 尚未通过 node tools/sync-payload.mjs 同步到最新版本。"
+  bad "  如确需回退旧版，请显式传入 --allow-downgrade（或 DSH_MEMORY_ALLOW_DOWNGRADE=1）。"
+  exit 2
+fi
+
 sect "[2/8] 获取 payload zip 并校验 sha256"
 zip_path="$WORK/$zip_name"
 if [ -n "$LOCAL_PAYLOAD" ]; then
@@ -523,7 +563,7 @@ elif command -v python3 >/dev/null 2>&1; then
   python3 -m zipfile -e "$zip_path" "$stage" || die "解压失败（python3 zipfile）"
 else die "需要 unzip 或 python3 来解压 payload"; fi
 fails=0
-while IFS="$(printf '\t')" read -r sh bytes rel; do
+while IFS="$(printf '\t')" read -r sh bytes rel ver; do
   f="$stage/$rel"
   if [ ! -f "$f" ]; then bad "缺少：$rel"; fails=$((fails+1)); continue; fi
   actual="$(sha256_of "$f")" || actual=""
@@ -565,7 +605,7 @@ for n in $TARGETS; do
   mkdir -p "$pdir"
   stamp="$(date +%Y%m%d_%H%M%S)"
   existing=""
-  for f in index.js package.json memtopic client AGENTS.template.md; do
+  for f in index.js package.json version.txt AGENTS.template.md p25-topics.js p3-cost.js p3-readside.js p3-triggers.js memtopic client vendor; do
     [ -e "$pdir/$f" ] && existing="$existing $f"
   done
   if [ -n "$existing" ]; then
