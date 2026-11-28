@@ -279,19 +279,29 @@ irm https://raw.githubusercontent.com/Starry0214/dsh-memory/main/fix-cordis-patc
 | `monitorEnabled` | `true` | 使用监控（提醒/检索统计） |
 | `memoryTopicDbEnabled` | `true`（新装） | 主题库开关，真值在 `.config.json`；关掉立即回退 md 模式 |
 
-### 语义检索（embedding，4.5.46 起可选）
+### 可选云端模型增强（4.5.46 起，**全部默认关闭**）
 
-默认**关闭**。开启后在关键词/BM25 之外叠加一路向量召回（RRF 融合），用于「说法不同但意思相近」的检索。两种协议都支持，同一份配置切换：
+四路可选能力，**统一形状、不绑定任何厂商**：你填什么 `endpoint` 就请求什么，插件不内置任何服务商默认地址或模型名。
+
+| 能力 | 配置键 | 作用 | 何时触发 |
+|---|---|---|---|
+| 语义检索 | `semanticSearch` | 关键词/BM25 之外叠加向量召回（RRF 融合） | 每次 `memory_search` |
+| 精排 | `reranker` | 用云端 `/rerank` 对已召回结果重排 | 命中 ≥2 个主题时（异步，不影响首屏） |
+| 零命中改写 | `queryExpansion` | 本地首轮 0 命中时，让轻量模型扩写 3–5 个检索词二次召回 | 仅 0 命中时 |
+| 独立维护模型 | `maintenanceLlm` | 与主对话模型解耦的后台判断（如事实取代判定） | 后台维护任务 |
+
+**四项共用同一套字段**（只有尾部调参不同）：
 
 ```json
-// ~/.dsh/memory/.config.json
+// ~/.dsh/memory/.config.json —— 以 semanticSearch 为例，其余三项形状相同
 "semanticSearch": {
   "enabled": true,
   "protocol": "openai-compatible",
-  "baseUrl": "https://api.siliconflow.cn/v1",
-  "apiKeyEnv": "SILICONFLOW_API_KEY",
-  "model": "BAAI/bge-m3",
-  "timeoutMs": 5000,
+  "endpoint": "https://<任意服务商>/<任意路径>/embeddings",
+  "apiKeyEnv": "MY_EMBEDDING_KEY",
+  "model": "<你的模型名>",
+  "extraBody": { "dimensions": 512 },
+  "timeoutMs": 8000,
   "topK": 15,
   "minSimilarity": 0.35
 }
@@ -299,17 +309,35 @@ irm https://raw.githubusercontent.com/Starry0214/dsh-memory/main/fix-cordis-patc
 
 | 字段 | 默认 | 说明 |
 |---|---|---|
-| `enabled` | `false` | 总开关；关时零开销（不建表、不发请求） |
-| `protocol` | `openai-compatible` | `openai-compatible`（硅基流动/百炼/智谱/Jina/OpenAI/Ollama 的 `/v1` 兼容层）或 `ollama`（原生 `/api/embeddings`） |
-| `baseUrl` | `https://api.siliconflow.cn/v1` | 服务地址；Ollama 本地用 `http://127.0.0.1:11434`（`ollama` 协议）或 `http://127.0.0.1:11434/v1`（兼容协议） |
-| `apiKeyEnv` | `SILICONFLOW_API_KEY` | **密钥不落盘**：这里填环境变量名，运行时从环境读取；也可直接写 `apiKey`（明文，不推荐） |
-| `model` | `BAAI/bge-m3` | 嵌入模型名 |
-| `timeoutMs` | `5000` | 单次请求超时；超时不阻塞检索（回落关键词路径） |
-| `topK` / `minSimilarity` | `15` / `0.35` | 向量召回条数上限与相似度下限 |
+| `enabled` | `false` | 总开关。**必须同时填了 `endpoint`(或 `baseUrl`) + `model` 才真正生效**，否则强制 `false`（防静默空转） |
+| `protocol` | `openai-compatible` | `openai-compatible`（`POST {endpoint}` + Bearer）或 `ollama`（原生 `/api/embeddings`） |
+| `endpoint` | 空 | **完整请求地址**，任意厂商任意路径，**原样使用不改写**。如 `https://host/v1/embeddings`、`https://host/compatible-mode/v1/embeddings`、`http://127.0.0.1:11434/api/embeddings` |
+| `baseUrl` | 空 | 向前兼容：没给 `endpoint` 时自动拼 `/embeddings`（openai）或 `/api/embeddings`（ollama） |
+| `apiKeyEnv` | 空 | **密钥不落盘**：填环境变量名，运行时读取。也可直接写 `apiKey`（明文，不推荐） |
+| `model` | 空 | 模型名，原样发给服务端 |
+| `extraBody` | `null` | 厂商私有参数原样并入请求体，如 `{"dimensions":512,"encoding_format":"float","input_type":"document"}` |
+| `extraHeaders` | `null` | 自定义请求头，如 `{"x-api-key":"..."}`（少数服务不用 Bearer） |
+| `timeoutMs` | 见下 | 单次请求超时；超时返回空结果，**不阻塞检索**（自动回落关键词路径） |
 
-> ⚠️ **DeepSeek 官方与 DeepSeek 协议中转都没有 embedding 端点**（`/v1/embeddings` 返回 404），必须接提供 embedding 的服务商或本地 Ollama。
-> 成本参考：硅基流动 `BAAI/bge-m3` 约 ¥0.07/M tokens；787 个主题全量索引约 47K tokens（≈¥0.003）。
-> 配置非法（如 `enabled: "yes"`、坏 URL）会静默回落默认值，不会让检索报错。
+**各能力的尾部调参差异**：
+
+| 配置键 | `timeoutMs` | 专属字段 |
+|---|---|---|
+| `semanticSearch` | `8000` | `topK: 15`、`minSimilarity: 0.35`、`sentenceLevel: false`（`>20` 句大主题附带关键句摘录参与向量化） |
+| `reranker` | `1800` | `topN: 15` |
+| `queryExpansion` | `2000` | `maxKeywords: 5` |
+| `maintenanceLlm` | `15000` | — |
+
+**协议无关能力**（各家差异都在这层抹平）：
+- 响应形状兼容 `data.embedding`、`data.data[0].embedding`、`data.embeddings[0]` 三种
+- 向量**统一 L2 归一化**后存储，保证 `topic_embeddings` 表里量纲一致（不同厂商返回是否已归一化不一致）
+- 失败（401/404/超时/网络断）一律返回空结果，**绝不抛错**，检索自动回落关键词路径
+- 配置写错不会坏：非法值（`enabled:"yes"`、坏 URL、`topK:999`）静默回落默认
+
+**面板**：左侧栏「记忆」面板内有对应的 4 张卡片，每张带「保存」与「测试连通性」；**面板不提供明文 API Key 输入框**，只填环境变量名。
+
+> 💡 **DeepSeek 官方与 DeepSeek 协议的中转都没有 embedding 端点**（`/v1/embeddings` 返回 404），必须接提供 embedding 的服务商或本地 Ollama。
+> 成本粗算：`topicDigestText` 只取「名字+别名+triggers」截 512 字，约 60 token/主题；787 主题全量索引约 47K tokens，按 ¥0.07~0.13/M 计约 ¥0.003~0.006。
 
 安装脚本环境变量：
 

@@ -1,6 +1,6 @@
 {
   "version": "4.5.46",
-  "generatedAt": "2026-11-28T18:56:08.839Z",
+  "generatedAt": "2026-11-28T19:12:20.135Z",
   "files": [
     {
       "path": "AGENTS.template.md",
@@ -89,8 +89,8 @@
     },
     {
       "path": "memtopic/src/semantic-ollama.mjs",
-      "bytes": 11982,
-      "sha256": "0d8f9631b7abe2d7d2357441ec041eb10a12aa7739476978bf989e5a2da700f8"
+      "bytes": 12696,
+      "sha256": "6d2616120f25615dcbdc13c39122490644bd6cf41d4c6c4944412fc8745eee50"
     },
     {
       "path": "memtopic/src/split-oversized.mjs",
@@ -171,7 +171,7 @@
   ],
   "zip": {
     "name": "dsh-memory-4.5.46.zip",
-    "bytes": 1715604,
-    "sha256": "73aec2932b82ce37ccef89e0325da70ee009729cdec0a88fd18d4f21072c4c30"
+    "bytes": 1715983,
+    "sha256": "77d10b5e0dcc56d6b1b89dee76f9be4e56d70c7d7c306787e8c5c9d2d6c7857a"
   }
 }
