@@ -33,6 +33,7 @@ const STARTUP_SECTIONS = Object.freeze([
   Object.freeze({ key: "project", title: "项目记忆" }),
   Object.freeze({ key: "profile", title: "用户画像" }),
 ]);
+const STARTUP_SECTIONS_CACHE_FIRST = Object.freeze([STARTUP_SECTIONS[0], STARTUP_SECTIONS[4], STARTUP_SECTIONS[3], STARTUP_SECTIONS[2], STARTUP_SECTIONS[1]]);
 
 /** 超预算倒序丢段（纪律头不在其中 ⇒ 永不丢） */
 const DROP_ORDER = Object.freeze(["profile", "project", "bridge"]);
@@ -191,7 +192,8 @@ export function buildStartupHeader(opts) {
     profile: normText(pickFirst(o, ["profileText", "profile", "globalText", "profileMd"])),
   };
   // 纪律头恒在；其余段有正文才装配
-  let emit = STARTUP_SECTIONS
+  const sectionOrder = o.prefixCacheOrder ? STARTUP_SECTIONS_CACHE_FIRST : STARTUP_SECTIONS;
+  let emit = sectionOrder
     .map((s) => ({ key: s.key, title: s.title, body: bodies[s.key] || "" }))
     .filter((s) => s.key === "discipline" || s.body !== "");
   const dropped = [];
@@ -322,6 +324,8 @@ export function buildRecallNudge(opts) {
  * @param {number} [opts.lastNudgeTurn] 上次成功注入的轮次（无则 null/undefined）
  * @returns {boolean}
  */
+const NUDGE_CUE_RE = /(之前|上次|以前|记得|历史|方案|配置|端口|路径|项目|报错|踩坑|继续|沿用|沿袭|同步|记忆)/;
+
 export function shouldNudge(opts) {
   const o = (opts && typeof opts === "object") ? opts : {};
   const everyN = normEveryN(o.everyN);
@@ -329,5 +333,15 @@ export function shouldNudge(opts) {
   if (!(everyN > 0) || turn === null || turn <= 0) return false;
   if (turn % everyN !== 0) return false;
   const last = normTurn(o.lastNudgeTurn);
-  return last === null || last !== turn;
+  if (last !== null && last === turn) return false;
+  const lastSearch = normTurn(o.lastSearchTurn);
+  if (lastSearch !== null && lastSearch > 0 && (turn - lastSearch) < everyN) return false;
+  if (!o.force && typeof o.contextText === "string") {
+    const ctx = o.contextText.trim();
+    if (!ctx) return false;
+    const low = ctx.toLowerCase();
+    const hitHint = Array.isArray(o.entityHints) && o.entityHints.some((x) => { const h = String(x || "").trim().toLowerCase(); return h && low.includes(h); });
+    if (!hitHint && !NUDGE_CUE_RE.test(ctx)) return false;
+  }
+  return true;
 }
