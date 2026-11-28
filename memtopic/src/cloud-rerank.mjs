@@ -1,35 +1,59 @@
 /**
- * memtopic/src/cloud-rerank.mjs —— 可选云端 Reranker 精排模块（OpenAI / SiliconFlow / Jina 标准 /rerank）
+ * memtopic/src/cloud-rerank.mjs —— 厂商中立的可选云端 Reranker 精排模块（OpenAI 兼容 /rerank）
  *
- * 设计契约：
- *   - 默认关闭（enabled: false）；开启后对 BM25+RRF 召回的 top-N 主题做跨编码器精排。
- *   - 密钥绝不落盘：仅通过 apiKeyEnv 读取 process.env[apiKeyEnv]。
- *   - 超时/网络异常/鉴权失败一律静默回落原始 BM25+RRF 顺序，绝不阻塞或抛错。
+ * 契约：
+ *   - 默认全空、默认关闭（不绑定任何厂商默认地址/模型/环境变量名）。
+ *   - endpoint 优先于 baseUrl（endpoint 原样请求不拼后缀；baseUrl 向前兼容拼 /rerank）。
+ *   - 支持 extraBody / extraHeaders 透传厂商私有参数（核心字段不可被 extraBody 覆盖）。
+ *   - enabled=true 但缺 endpoint(或 baseUrl) 或缺 model ⇒ 强制 enabled=false。
+ *   - 超时/异常一律静默回落原始排序。
  */
 export const DEFAULT_RERANK_CFG = Object.freeze({
   enabled: false,
-  baseUrl: 'https://api.siliconflow.cn/v1',
-  apiKeyEnv: 'SILICONFLOW_API_KEY',
-  model: 'BAAI/bge-reranker-v2-m3',
+  protocol: 'openai-compatible',
+  endpoint: '',
+  baseUrl: '',
+  apiKeyEnv: '',
+  model: '',
+  extraBody: null,
+  extraHeaders: null,
   timeoutMs: 1800,
   topN: 15,
 });
 
+function sanitizePlainObj(v) {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
+  const out = {};
+  for (const [k, val] of Object.entries(v)) {
+    if (typeof k === 'string' && k.trim() && val !== undefined) out[k.trim()] = val;
+  }
+  return Object.keys(out).length ? out : null;
+}
+
+export function resolveRerankEndpoint(cfg = {}) {
+  const ep = typeof cfg.endpoint === 'string' ? cfg.endpoint.trim() : '';
+  if (ep) return ep;
+  const base = typeof cfg.baseUrl === 'string' ? cfg.baseUrl.trim().replace(/\/+$/, '') : '';
+  if (!base) return '';
+  return `${base}/rerank`;
+}
+
 export function normalizeRerankCfg(raw) {
   const norm = { ...DEFAULT_RERANK_CFG };
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return norm;
-  if (typeof raw.enabled === 'boolean') norm.enabled = raw.enabled;
-  if (typeof raw.baseUrl === 'string' && /^https?:\/\/.+/.test(raw.baseUrl.trim())) {
-    norm.baseUrl = raw.baseUrl.trim().replace(/\/+$/, '');
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    if (typeof raw.enabled === 'boolean') norm.enabled = raw.enabled;
+    if (typeof raw.endpoint === 'string' && /^https?:\/\/.+/.test(raw.endpoint.trim())) norm.endpoint = raw.endpoint.trim();
+    if (typeof raw.baseUrl === 'string' && /^https?:\/\/.+/.test(raw.baseUrl.trim())) norm.baseUrl = raw.baseUrl.trim().replace(/\/+$/, '');
+    if (typeof raw.apiKeyEnv === 'string' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(raw.apiKeyEnv.trim())) norm.apiKeyEnv = raw.apiKeyEnv.trim();
+    if (typeof raw.model === 'string' && raw.model.trim()) norm.model = raw.model.trim();
+    norm.extraBody = sanitizePlainObj(raw.extraBody);
+    norm.extraHeaders = sanitizePlainObj(raw.extraHeaders);
+    const t = Number(raw.timeoutMs);
+    if (Number.isFinite(t) && t >= 300 && t <= 30000) norm.timeoutMs = Math.round(t);
+    const n = Number(raw.topN);
+    if (Number.isFinite(n) && n >= 2 && n <= 50) norm.topN = Math.round(n);
   }
-  if (typeof raw.apiKeyEnv === 'string' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(raw.apiKeyEnv.trim())) {
-    norm.apiKeyEnv = raw.apiKeyEnv.trim();
-  }
-  if (typeof raw.model === 'string' && raw.model.trim()) norm.model = raw.model.trim();
-  const t = Number(raw.timeoutMs);
-  if (Number.isFinite(t) && t >= 300 && t <= 30000) norm.timeoutMs = Math.round(t);
-  const n = Number(raw.topN);
-  if (Number.isFinite(n) && n >= 2 && n <= 50) norm.topN = Math.round(n);
+  if (norm.enabled && (!resolveRerankEndpoint(norm) || !norm.model)) norm.enabled = false;
   return norm;
 }
 
@@ -41,24 +65,27 @@ export function resolveEnvKey(apiKeyEnv) {
 
 export async function fetchCloudRerank(query, documents, rawCfg = {}) {
   const cfg = normalizeRerankCfg(rawCfg);
-  if (!cfg.enabled || !query || !Array.isArray(documents) || documents.length < 2) return null;
+  const url = resolveRerankEndpoint(cfg);
+  if (!cfg.enabled || !url || !cfg.model || !query || !Array.isArray(documents) || documents.length < 2) return null;
   const apiKey = resolveEnvKey(cfg.apiKeyEnv);
   const headers = { 'content-type': 'application/json' };
   if (apiKey) headers.authorization = `Bearer ${apiKey}`;
+  if (cfg.extraHeaders) {
+    for (const [k, v] of Object.entries(cfg.extraHeaders)) {
+      if (v != null) headers[k.toLowerCase()] = String(v);
+    }
+  }
+  const coreBody = {
+    model: cfg.model,
+    query: String(query),
+    documents: documents.map((d) => String(d || '').slice(0, 600)),
+    top_n: Math.min(cfg.topN, documents.length),
+  };
+  const body = cfg.extraBody ? { ...cfg.extraBody, ...coreBody } : coreBody;
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), cfg.timeoutMs);
   try {
-    const res = await fetch(`${cfg.baseUrl}/rerank`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        model: cfg.model,
-        query: String(query),
-        documents: documents.map((d) => String(d || '').slice(0, 600)),
-        top_n: Math.min(cfg.topN, documents.length),
-      }),
-      signal: ctrl.signal,
-    });
+    const res = await fetch(url, { method: 'POST', headers, body: JSON.stringify(body), signal: ctrl.signal });
     if (!res.ok) return null;
     const data = await res.json();
     const list = Array.isArray(data && data.results) ? data.results : null;
@@ -74,9 +101,6 @@ export async function fetchCloudRerank(query, documents, rawCfg = {}) {
   }
 }
 
-/**
- * 对 topicDbSearchTopics 返回的 hits 数组做云端精排；任何失败/超时原样返回 hits。
- */
 export async function rerankSearchHits(query, hits, rawCfg = {}) {
   if (!Array.isArray(hits) || hits.length < 2) return hits;
   const cfg = normalizeRerankCfg(rawCfg);

@@ -327,6 +327,7 @@ import * as p3Triggers from "./p3-triggers.js";
 import * as p3Readside from "./p3-readside.js";
 import * as searchHelpers from "./src/search-helpers.js";
 import * as dbMaint from "./src/db-maintenance.js";
+import * as semanticMod from "./memtopic/src/semantic-ollama.mjs";
 import * as cloudRerank from "./memtopic/src/cloud-rerank.mjs";
 import * as cloudLlm from "./memtopic/src/cloud-llm-assist.mjs";
 import * as p25Topics from "./p25-topics.js";
@@ -9324,37 +9325,8 @@ function normalizeCfg(raw) {
   if (typeof cfg.indexAutoRollover !== "boolean") cfg.indexAutoRollover = DEFAULT_CFG.indexAutoRollover;
   // [4.5.43] 字面量通道复活开关归一（默认 true，关 ⇒ 检查点不再触发字面量抽取与写入）
   if (typeof cfg.checkpointLiteralDeposit !== "boolean") cfg.checkpointLiteralDeposit = DEFAULT_CFG.checkpointLiteralDeposit;
-  // [4.5.46] 语义检索（embedding）配置归一。默认关闭；开启后按 protocol 走 OpenAI 兼容或 Ollama。
-  //   密钥不落盘：apiKey 为空时由 apiKeyEnv 指向的环境变量提供（见 semantic-ollama.mjs fetchEmbedding）。
-  //   任何非法/缺失字段一律回落默认值，绝不因为配错就让检索路径抛错。
-  {
-    const raw = (cfg.semanticSearch && typeof cfg.semanticSearch === "object") ? cfg.semanticSearch : null;
-    const dflt = {
-      enabled: false,
-      protocol: "openai-compatible",
-      baseUrl: "https://api.siliconflow.cn/v1",
-      apiKeyEnv: "SILICONFLOW_API_KEY",
-      model: "BAAI/bge-m3",
-      timeoutMs: 5000,
-      topK: 15,
-      minSimilarity: 0.35,
-    };
-    const norm = { ...dflt };
-    if (raw) {
-      if (typeof raw.enabled === "boolean") norm.enabled = raw.enabled;
-      if (raw.protocol === "ollama" || raw.protocol === "openai-compatible") norm.protocol = raw.protocol;
-      if (typeof raw.baseUrl === "string" && /^https?:\/\//i.test(raw.baseUrl.trim())) norm.baseUrl = raw.baseUrl.trim().replace(/\/+$/, "");
-      if (typeof raw.apiKeyEnv === "string" && raw.apiKeyEnv.trim()) norm.apiKeyEnv = raw.apiKeyEnv.trim();
-      if (typeof raw.apiKey === "string" && raw.apiKey.trim()) norm.apiKey = raw.apiKey.trim();   // 明文 key（不推荐）
-      if (typeof raw.model === "string" && raw.model.trim()) norm.model = raw.model.trim();
-      if (Number(raw.timeoutMs) >= 300 && Number(raw.timeoutMs) <= 60000) norm.timeoutMs = Math.round(Number(raw.timeoutMs));
-      if (Number(raw.topK) >= 1 && Number(raw.topK) <= 100) norm.topK = Math.round(Number(raw.topK));
-      if (Number(raw.minSimilarity) >= 0 && Number(raw.minSimilarity) <= 1) norm.minSimilarity = Number(raw.minSimilarity);
-      if (typeof raw.sentenceLevel === "boolean") norm.sentenceLevel = raw.sentenceLevel;
-    }
-    if (typeof norm.sentenceLevel !== "boolean") norm.sentenceLevel = false;
-    cfg.semanticSearch = norm;
-  }
+  // [4.5.46] 4 项云端增强配置全部去厂商默认、统一使用 endpoint/extraBody/extraHeaders 与 enabled 强制门
+  cfg.semanticSearch = semanticMod.normalizeSemanticCfg(cfg.semanticSearch);
   // [4.5.46] 可选云端增强配置归一（默认全关闭；非法值自动回落；绝不落盘明文 Key）
   cfg.reranker = cloudRerank.normalizeRerankCfg(cfg.reranker);
   cfg.queryExpansion = cloudLlm.normalizeExpansionCfg(cfg.queryExpansion);

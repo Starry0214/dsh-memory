@@ -11,20 +11,64 @@ import crypto from 'node:crypto';
 
 export const DEFAULT_SEMANTIC_CFG = Object.freeze({
   enabled: false,
-  // protocol: "openai-compatible"（默认，适配硅基流动/百炼/智谱/Jina/OpenAI 等）
-  //         | "ollama"（原生 Ollama /api/embeddings）
-  //   Ollama 的 OpenAI 兼容层用 openai-compatible + baseUrl http://127.0.0.1:11434/v1 亦可
   protocol: 'openai-compatible',
-  provider: 'openai-compatible',
-  baseUrl: 'https://api.siliconflow.cn/v1',
-  // 密钥不落盘：apiKeyEnv 指向环境变量名；也允许直接给 apiKey（不推荐，.config.json 是明文）
-  apiKeyEnv: 'SILICONFLOW_API_KEY',
-  model: 'BAAI/bge-m3',
-  timeoutMs: 5000,
+  endpoint: '',
+  baseUrl: '',
+  apiKeyEnv: '',
+  model: '',
+  extraBody: null,
+  extraHeaders: null,
+  timeoutMs: 8000,
   topK: 15,
   minSimilarity: 0.35,
   sentenceLevel: false,
 });
+
+function sanitizePlainObj(v) {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
+  const out = {};
+  for (const [k, val] of Object.entries(v)) {
+    if (typeof k === 'string' && k.trim() && val !== undefined) out[k.trim()] = val;
+  }
+  return Object.keys(out).length ? out : null;
+}
+
+export function resolveEmbeddingEndpoint(cfg = {}) {
+  const o = { ...DEFAULT_SEMANTIC_CFG, ...cfg };
+  const proto = String(o.protocol || '').toLowerCase() === 'ollama' ? 'ollama' : 'openai-compatible';
+  const ep = typeof o.endpoint === 'string' ? o.endpoint.trim() : '';
+  if (ep) return ep;
+  const base = typeof o.baseUrl === 'string' ? o.baseUrl.trim().replace(/\/+$/, '') : '';
+  if (!base) return '';
+  return proto === 'ollama' ? `${base}/api/embeddings` : `${base}/embeddings`;
+}
+
+export function isEmbeddingConfigured(cfg = {}) {
+  return Boolean(resolveEmbeddingEndpoint(cfg) && typeof cfg.model === 'string' && cfg.model.trim());
+}
+
+export function normalizeSemanticCfg(raw) {
+  const norm = { ...DEFAULT_SEMANTIC_CFG };
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    if (typeof raw.enabled === 'boolean') norm.enabled = raw.enabled;
+    if (raw.protocol === 'ollama' || raw.protocol === 'openai-compatible') norm.protocol = raw.protocol;
+    if (typeof raw.endpoint === 'string' && /^https?:\/\/.+/.test(raw.endpoint.trim())) norm.endpoint = raw.endpoint.trim();
+    if (typeof raw.baseUrl === 'string' && /^https?:\/\/.+/.test(raw.baseUrl.trim())) norm.baseUrl = raw.baseUrl.trim().replace(/\/+$/, '');
+    if (typeof raw.apiKeyEnv === 'string' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(raw.apiKeyEnv.trim())) norm.apiKeyEnv = raw.apiKeyEnv.trim();
+    if (typeof raw.model === 'string' && raw.model.trim()) norm.model = raw.model.trim();
+    norm.extraBody = sanitizePlainObj(raw.extraBody);
+    norm.extraHeaders = sanitizePlainObj(raw.extraHeaders);
+    const t = Number(raw.timeoutMs);
+    if (Number.isFinite(t) && t >= 300 && t <= 60000) norm.timeoutMs = Math.round(t);
+    const k = Number(raw.topK);
+    if (Number.isFinite(k) && k >= 1 && k <= 100) norm.topK = Math.round(k);
+    const ms = Number(raw.minSimilarity);
+    if (Number.isFinite(ms) && ms >= 0 && ms <= 1) norm.minSimilarity = ms;
+    if (typeof raw.sentenceLevel === 'boolean') norm.sentenceLevel = raw.sentenceLevel;
+  }
+  if (norm.enabled && !isEmbeddingConfigured(norm)) norm.enabled = false;
+  return norm;
+}
 
 export function cosineSimilarity(a, b) {
   if (!a || !b || a.length !== b.length || a.length === 0) return 0;
@@ -81,43 +125,31 @@ export function sha16Text(text) {
 export async function fetchEmbedding(text, cfg = {}) {
   const o = { ...DEFAULT_SEMANTIC_CFG, ...cfg };
   const proto = String(o.protocol || '').toLowerCase() === 'ollama' ? 'ollama' : 'openai-compatible';
-  const base = String(o.baseUrl || DEFAULT_SEMANTIC_CFG.baseUrl).replace(/\/+$/, '');
-  const input = String(text == null ? '' : text);
-  if (!input.trim()) return null;
-
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), Math.max(300, Number(o.timeoutMs) || 5000));
-  try {
-    // apiKey：优先显式 cfg.apiKey，其次按 cfg.apiKeyEnv 从环境变量取（避免把密钥写进 .config.json）
-    let apiKey = typeof o.apiKey === 'string' && o.apiKey.trim() ? o.apiKey.trim() : '';
-    if (!apiKey && o.apiKeyEnv) {
-      const envName = String(o.apiKeyEnv).trim();
-      if (envName && process && process.env) apiKey = String(process.env[envName] || '').trim();
+  const url = resolveEmbeddingEndpoint(o);
+  const input = String(text || '');
+  if (!url || !o.model || !input) return null;
+  const headers = { 'content-type': 'application/json' };
+  const apiKey = (typeof o.apiKey === 'string' && o.apiKey.trim())
+    ? o.apiKey.trim()
+    : (o.apiKeyEnv && typeof process !== 'undefined' && process.env ? String(process.env[o.apiKeyEnv] || '').trim() : '');
+  if (proto !== 'ollama' && apiKey) headers.authorization = `Bearer ${apiKey}`;
+  if (o.extraHeaders && typeof o.extraHeaders === 'object') {
+    for (const [k, v] of Object.entries(o.extraHeaders)) {
+      if (typeof k === 'string' && k.trim() && v != null) headers[k.trim().toLowerCase()] = String(v);
     }
-
-    const url = proto === 'ollama' ? `${base}/api/embeddings` : `${base}/embeddings`;
-    const headers = { 'content-type': 'application/json' };
-    if (apiKey) headers.authorization = `Bearer ${apiKey}`;
-    const body = proto === 'ollama'
-      ? { model: o.model, prompt: input }
-      : { model: o.model, input };
-
+  }
+  let body = proto === 'ollama' ? { model: o.model, prompt: input } : { model: o.model, input };
+  if (o.extraBody && typeof o.extraBody === 'object') body = { ...o.extraBody, ...body };
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), Math.max(300, Number(o.timeoutMs) || 8000));
+  try {
     const res = await fetch(url, { method: 'POST', headers, body: JSON.stringify(body), signal: ctrl.signal });
     if (!res.ok) return null;
     const data = await res.json();
-
-    // 两种响应形状都要兼容
-    let emb = null;
-    if (Array.isArray(data && data.embedding)) emb = data.embedding;                                  // ollama
-    else if (data && Array.isArray(data.data) && data.data[0] && Array.isArray(data.data[0].embedding)) emb = data.data[0].embedding; // openai
-    if (!emb || !emb.length) return null;
-
-    // 部分服务商返回已归一化向量，但保险起见统一做 L2 归一化，保证余弦相似度口径一致
-    const f32 = new Float32Array(emb.length);
-    let norm = 0;
-    for (let i = 0; i < emb.length; i++) { const v = Number(emb[i]) || 0; f32[i] = v; norm += v * v; }
-    if (norm > 0) { const inv = 1 / Math.sqrt(norm); for (let i = 0; i < f32.length; i++) f32[i] *= inv; }
-    return f32;
+    const emb = proto === 'ollama'
+      ? (Array.isArray(data && data.embedding) ? data.embedding : null)
+      : (Array.isArray(data && data.data && data.data[0] && data.data[0].embedding) ? data.data[0].embedding : null);
+    return emb && emb.length ? new Float32Array(emb) : null;
   } catch {
     return null;
   } finally {
@@ -125,7 +157,6 @@ export async function fetchEmbedding(text, cfg = {}) {
   }
 }
 
-/** 向后兼容：旧名保留，等价于 protocol:"ollama" 的 fetchEmbedding */
 export async function fetchOllamaEmbedding(text, cfg = {}) {
   return fetchEmbedding(text, { ...cfg, protocol: 'ollama' });
 }
