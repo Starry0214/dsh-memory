@@ -1,6 +1,6 @@
 {
   "version": "4.5.45",
-  "generatedAt": "2026-11-28T17:47:55.092Z",
+  "generatedAt": "2026-11-28T17:52:45.986Z",
   "files": [
     {
       "path": "AGENTS.template.md",
@@ -34,8 +34,8 @@
     },
     {
       "path": "memtopic/src/backend-sqlite.mjs",
-      "bytes": 17240,
-      "sha256": "d3e4d0f4827cc760e8d8ba3079c8a217c369eceeb08db933327b4149f80f80ce"
+      "bytes": 17763,
+      "sha256": "7e5fbb30e20664525ce5faa95eb56c40c48656725c1e339acc1a61954040beff"
     },
     {
       "path": "memtopic/src/curation-apply.mjs",
@@ -161,7 +161,7 @@
   ],
   "zip": {
     "name": "dsh-memory-4.5.45.zip",
-    "bytes": 1685676,
-    "sha256": "b39ded21820d099705968a047ebc698f3c92873578c70b2d40a490b98cd8a7df"
+    "bytes": 1703352,
+    "sha256": "15231a6d5c91675d52d72a824adcf6e9e4fe2ce81c67db13b31376d052ad3812"
   }
 }

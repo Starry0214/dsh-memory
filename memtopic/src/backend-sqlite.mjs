@@ -79,6 +79,17 @@ export class SqliteBackend {
     this._cleanupLegacyFts();
   }
 
+  /** [opt-p2] 幂等补列：为旧库安全添加 sentences.supersedes_id（SQLite O(1) 元数据操作，不重写表） */
+  _ensureSupersedesColumn() {
+    try {
+      const cols = this.db.prepare('PRAGMA table_info(sentences)').all();
+      if (!cols.some((c) => c && c.name === 'supersedes_id')) {
+        this.db.exec('ALTER TABLE sentences ADD COLUMN supersedes_id INTEGER');
+      }
+      this.db.exec('CREATE INDEX IF NOT EXISTS idx_sent_supersedes ON sentences(supersedes_id)');
+    } catch { /* noop */ }
+  }
+
   /** [opt-4.5.45-r2] 若旧版实验建过 sentences_fts_tok，启动时幂等清理，避免残留失效索引占体积 */
   _cleanupLegacyFts() {
     try {
