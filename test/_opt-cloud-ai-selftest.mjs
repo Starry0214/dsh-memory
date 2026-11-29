@@ -188,12 +188,18 @@ try {
   await new Promise((resolve) => srv.close(resolve));
 }
 
-// B1-B5: Static verification of client/lib/client.js (left main panel + sidebar.panellist + zero vendor defaults)
+// B1-B5: Static verification of client/lib/client.js
 const clientSrc = fs.readFileSync('client/lib/client.js', 'utf8');
-assert.ok(clientSrc.includes('ctx.slots.inject("main", function* ()'), 'B1: main uses function* generator');
-assert.ok(clientSrc.includes('yield ctx.slots.register({') && clientSrc.includes('key: PANEL_ID'), 'B1/B2: main.key === PANEL_ID');
-assert.ok(clientSrc.includes('ctx.slots.inject("sidebar.panellist"') && clientSrc.includes('id: PANEL_ID'), 'B2: panellist.id === PANEL_ID');
-assert.ok(clientSrc.includes('catch (eMain)') && clientSrc.includes('console.warn("[dsh-memory-client] 左侧记忆面板注册失败'), 'B3: try/catch + warn');
+// [4.5.50] 架构变更：左侧面板改由**六分区面板**（原独立插件 @dsh-local/view-f1f34574… 整合）注册。
+//   旧断言检查 `function* () + yield ctx.slots.register` —— 那是 dsh-memory 自己旧的两节面板，
+//   已按用户口径移除（"两个插件整合进记忆插件"）。新断言守住整合后的契约。
+assert.ok(clientSrc.includes("ctx.slots.inject('main'") || clientSrc.includes('ctx.slots.inject("main"'), 'B1: 六分区面板注册 main');
+assert.ok(/ctx\.slots\.inject\('sidebar\.panellist'/.test(clientSrc), 'B1/B2: 注册 sidebar.panellist');
+assert.ok(clientSrc.includes('key: PANEL_ID') && clientSrc.includes('id: PANEL_ID'), 'B2: main.key 与 panellist.id 同为 PANEL_ID');
+assert.ok(/__panelGet\(\)\.apply\(ctx\)/.test(clientSrc), 'B3: 六分区面板由 dsh-memory apply 挂载（try/catch 包裹）');
+assert.ok(/catch \(eP2\)/.test(clientSrc), 'B3b: 六分区挂载失败仅 warn，不拖垮设置页');
+assert.ok(/const __panelFactory = /.test(clientSrc), 'B4: 六分区代码用延迟工厂（apply 时才实例化，store 已就绪）');
+assert.ok(/tabSettings: '设置'/.test(clientSrc) && /id: 'settings'/.test(clientSrc), 'B5: 基础设置作为第 7 个 Tab');
 assert.ok(clientSrc.includes('settings.general.item'), 'B4: settings.general.item preserved');
 assert.ok(clientSrc.includes('conversation.session.header.actions'), 'B4: header actions preserved');
 assert.ok(clientSrc.includes('shell.overlay'), 'B4: shell.overlay preserved');

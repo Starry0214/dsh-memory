@@ -331,6 +331,10 @@ import * as semanticMod from "./memtopic/src/semantic-ollama.mjs";
 import * as cloudRerank from "./memtopic/src/cloud-rerank.mjs";
 import * as cloudLlm from "./memtopic/src/cloud-llm-assist.mjs";
 import * as p25Topics from "./p25-topics.js";
+// [4.5.50] 六分区面板快照后端（原独立插件 @dsh-local/view-f1f34574… v1.1.0 原样搬入）
+//   用户口径：「两个插件整合进记忆插件吧」
+//   它注册 /dsh-memory-panel/snapshot.json（六分区的数据源），仅依赖 node 内置模块。
+import * as panelSnapshot from "./panel-snapshot.js";
 // v2.0.9(M3): zstd 能力守卫——Node<22.17 无 zlib.zstdDecompressSync，消息流提取必失败，
 // silent 模式会走 skippedNoFlow 照常消号=批量静默丢失；探测失败则 silent 强制降级 remind（只提醒不消号）。
 const ZSTD_OK = typeof zlib.zstdDecompressSync === "function";
@@ -833,7 +837,7 @@ const PS_BACKUP = BACKUP_ROOT.replace(/\//g, "\\");
 //   为什么是 3.0 而不是 2.9：本批改的是**语义与契约**（错误可见性、水位/候选口径、账本保护、单元写失败可归因），
 //   不是叠加特性；且事后证明最关键的修复（`archivePendingEntry`）**覆盖面比设计时以为的更宽**。
 //   历史：v2.8.4（T1）时版本号曾停在 2.5.6，导致"重启后无法据版本判断加载了哪份字节" ⇒ 三处版本落点必须同步。
-const PLUGIN_VERSION = "4.5.49";
+const PLUGIN_VERSION = "4.5.50";
 // v2.8.4（T1·**构建指纹**）：版本号是人写的常量，**不能**回答用户重启后最关心的那个问题——"这次重启到底加载了哪份字节？"
 //   事故背景（2026-09-18）：同步了新构建、重启后横幅仍打 `就绪 v2.5.6`，用户据此无法确认加载是否成功。
 //   ⇒ 加载时自读本文件，把 **字节数 + sha256 前 8 位** 打进就绪行；与磁盘副本一比即知新旧（只读自身，零副作用）。
@@ -16039,6 +16043,18 @@ export default {
           }), "dsh-memory: /dsh-memory/credential");
           COMPAT.flux.webServer = "registered";   // [task-49] compat：webServer 回调和路由都成功
           clog("[dsh-memory] 统计面板已挂载：http://127.0.0.1:" + (wsrv.port || "?") + "/dsh-memory/stats");
+          // [4.5.50] 六分区面板快照后端（原独立插件整合进来）
+          //   注册 /dsh-memory-panel/snapshot.json —— 六分区前端的唯一数据源。
+          //   它自己会 ctx.inject(['webServer']) 拿服务，失败仅 warn（不影响其它面板）。
+          try {
+            panelSnapshot.apply({
+              inject: (deps, cb) => { try { cb({ webServer: wsrv }); } catch (eP) { cwarn("[dsh-memory] 六分区快照挂载异常:", eP && eP.message ? eP.message : String(eP)); } },
+              effect: (fn) => { try { return ctx.effect(fn); } catch { try { fn(); } catch { } } },
+            });
+            clog("[dsh-memory] 六分区面板快照端点已挂载：/dsh-memory-panel/snapshot.json");
+          } catch (ePanel) {
+            cwarn("[dsh-memory] 六分区面板快照挂载失败（其余功能不受影响）：", ePanel && ePanel.message ? ePanel.message : String(ePanel));
+          }
         } catch (e) {
           COMPAT.flux.webServer = "error";
           cwarn("[dsh-memory] 统计面板路由注册失败（降级，其余功能不受影响）：", e && e.message ? e.message : String(e));

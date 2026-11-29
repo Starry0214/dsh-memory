@@ -1375,29 +1375,15 @@ window.__ModuleLoader__.load({
 			// 轮询 ops.json（2s；隐藏页暂停；apply 卸载时清 timer）
 			try { ctx.effect(() => { startOpsPolling(); return () => { stopOpsPolling(); }; }); } catch (ePoll) { /* 静默 */ }
 
-			// [4.5.46 侧边栏方案 A] 左侧主面板 + 侧边栏图标（照抄 DSH app.asar LayoutController / Plugins / TaskManager 范本）
-			//   main 必须用 function* + yield register，key 与 sidebar.panellist 的 id 一致；失败仅 warn，绝不拖垮设置页。
-			try {
-				ctx.slots.inject("main", function* () {
-					yield ctx.slots.register({
-						name: "main",
-						key: PANEL_ID,
-						locale: NS,
-						store: store,
-						inject: injected
-					}, MemorySidebarPanel);
-				});
-				ctx.slots.inject("sidebar.panellist", () => ctx.slots.register({
-					name: "sidebar.panellist",
-					id: PANEL_ID,
-					order: 40,
-					locale: NS,
-					label: () => "记忆"
-				}, MemoryPanelIcon));
-			} catch (eMain) {
-				console.warn("[dsh-memory-client] 左侧记忆面板注册失败，回落到设置页入口:", eMain && eMain.message ? eMain.message : String(eMain));
-			}
-			console.log("[dsh-memory-client] 设置行与左侧记忆面板已注册（dsh-memory）");
+			// [4.5.50] 旧的两节面板不再注册 main/sidebar 槽位。
+			//   用户口径：「两个插件整合进记忆插件吧」+「保留基础设置作为第 7 个 Tab」
+			//   ⇒ 槽位让给六分区面板（原独立插件已原样搬入下方 IIFE），
+			//     旧面板的配置内容由六分区面板的「设置」第 7 个 Tab 承载。
+			//   保留 MemorySidebarPanel / MemorySettingsRow / CostPanel 组件本身（六分区里复用）。
+			console.log("[dsh-memory-client] 设置行已注册；左侧面板槽位交给六分区面板（原独立插件整合）");
+
+		// [4.5.50] 六分区面板（原独立插件整合）。放最后：失败不影响设置页注册。
+		try { __panelGet().apply(ctx); } catch (eP2) { console.warn("[dsh-memory-client] 六分区面板挂载失败:", eP2 && eP2.message ? eP2.message : String(eP2)); }
 		}
 
 		// [memory-ops-toast] 自测钩子（纯内存队列，生产行为不变；仅供 test/_memory-toast-selftest.mjs）
@@ -1415,6 +1401,1772 @@ window.__ModuleLoader__.load({
 			pollMs: OPS_POLL_MS
 		};
 
+	// [4.5.50] 六分区记忆面板（原独立插件 @dsh-local/view-f1f34574… v1.1.0 原样搬入）
+	//   用户口径：「两个插件整合进记忆插件吧」「保留基础设置作为第 7 个 Tab」
+	//   用 IIFE 隔离作用域：原代码有自己的 NS/PANEL_ID/React 等标识符，避免与本文件冲突。
+	// [4.5.50] 延迟工厂：六分区代码在 apply() 里才实例化（此时 store/boundActions 已就绪）
+	const __panelFactory = ((outerStore, panelInjected) => {
+      // ═══════════════════════════════════════════════════════════════════════════
+      // [4.5.50] 六分区记忆面板（原独立插件 @dsh-local/view-f1f34574… v1.1.0 原样搬入）
+      //   用户口径：「两个插件整合进记忆插件吧」「保留基础设置作为第 7 个 Tab」
+      //   源码零逻辑改动：仅把 factory 包裹改成命名函数 panelClientApply(ctx)。
+      // ═══════════════════════════════════════════════════════════════════════════
+      const React = react;   // 复用 dsh-memory 已 require 的 react
+      const h = React.createElement
+
+      /** Locale namespace owned by this plugin. */
+      const NS = 'memory-panel'
+      /** Panel id shared by the sidebar launcher and the main-area page. */
+      const PANEL_ID = 'dsh-memory-panel'
+      /** Read-only snapshot endpoint registered by the Host half. */
+      const ENDPOINT = '/dsh-memory-panel/snapshot.json'
+      /** Browser panel page served by the dsh-memory plugin. */
+      const BROWSER_PANEL_PATH = '/dsh-memory/stats'
+      /** Command that re-opens this panel from a session. */
+      const PANEL_COMMAND = '/memory-panel'
+
+      /** Simplified Chinese copy. */
+      const zh = {
+        panel: '记忆',
+        title: '记忆主题库',
+        subtitle: '本机 ~/.dsh/memory 的主题库概况、检查点、笔记与整合成本。只读展示，打开面板时读取一次。',
+        refresh: '刷新',
+        refreshing: '刷新中…',
+        openBrowser: '在浏览器打开完整面板',
+        copied: '已复制',
+        copy: '复制',
+        copyUrl: '复制面板 URL',
+        copyCommand: '复制命令',
+        search: '搜索',
+        searchPlaceholder: '搜索主题或正文…',
+        expand: '展开',
+        collapse: '收起',
+        empty: '暂无数据',
+        loading: '正在读取记忆库…',
+        rowMeta: '{time} · {chars} 字',
+        errorTitle: '读取失败',
+        errorRetry: '重试',
+        unavailableDatabaseMissing: '没有找到主题库文件 ~/.dsh/memory/.memtopic/mem.db。',
+        unavailableSqliteUnavailable: '当前运行环境不支持读取 SQLite 主题库。',
+        unavailableDatabaseUnreadable: '主题库无法打开，可能正被其他进程占用。',
+        unavailableDatabaseBusy: '主题库正忙（数据库被锁定），请稍后重试。',
+        unavailableQueryFailed: '主题库查询失败。',
+        unavailableInternal: '面板内部错误。',
+        unavailableUnknown: '记忆库当前不可用。',
+        noticeTopicDbOff: '主题库模式已关闭，这里没有可展示的主题数据。',
+        noticeDbError: '主题库读取失败（{code}），检查点与笔记暂不可用。',
+        updatedAt: '更新于 {time}',
+        footnoteStats: '主题库口径来自 stats.json（有效口径）；检查点计数由 DB 直读。',
+        footnoteDb: '直读 DB（物理口径，未扣墓碑）；检查点计数由 DB 直读。',
+        tabOverview: '概览',
+        tabTopics: '主题库',
+        tabCheckpoints: '检查点',
+        tabNotes: '笔记',
+        tabCost: '整合与成本',
+        tabTools: '工具',
+      tabSettings: '设置',
+        ovTopics: '主题',
+        ovSentences: '有效句',
+        ovCheckpointTopics: '检查点主题',
+        ovNoteTopics: '笔记主题',
+        ovUnrefined: '未提炼',
+        ovReview: '待审',
+        dbRead: 'DB 直读',
+        sourceStats: '口径：stats.json',
+        sourceDb: '口径：DB 直读',
+        healthTitle: '健康',
+        healthOk: '正常',
+        healthWarn: '关注',
+        healthBad: '异常',
+        healthGlobal: 'global.md',
+        healthIndex: 'index.md',
+        healthDangling: '悬空指针',
+        healthStuck: '超限滞留',
+        healthUpgrade: '升级状态',
+        healthNone: '无',
+        dreamTitle: 'dream 整合',
+        dreamLastSuccess: '上次成功',
+        dreamLastIntegrate: '上次整合',
+        dreamNextDue: '下次到期',
+        dreamDueIn: '还有 {days} 天',
+        dreamOverdue: '已到期',
+        dreamBusy: '在途',
+        dreamIdle: '空闲',
+        dreamInFlight: '在途进度',
+        dreamProgress: '{status} · {steps} 步 · {minutes} 分钟',
+        dreamNever: '从未',
+        tpByState: '状态分布',
+        stateActive: '活跃',
+        stateDormant: '休眠',
+        stateDraft: '草稿',
+        stateArchived: '归档',
+        stateNeedsReview: '待审',
+        tpEffective: '有效',
+        tpDetails: '明细',
+        tpUnmapped: '未归类',
+        tpSystem: '系统主题',
+        tpLines: 'Top 工作区线',
+        tpLinesHint: '按主题数排序，展示前 8 条工作区线。',
+        tpOverLimit: '超限主题',
+        tpOverLimitHint: '按本档上限判定：主 9000 / 明细 40000 / 索引 200000。',
+        tpOverLimitEmpty: '没有超限主题。',
+        tpReview: '待审队列',
+        tpReviewEmpty: '没有待审主题。',
+        tierMain: '主',
+        tierDetail: '明细',
+        tierIndex: '索引',
+        tpChars: '{chars} 字',
+        tpDays: '{days} 天',
+        tpTopicsCount: '{count} 主题',
+        tpExpand: '展开摘录',
+        cpTitle: '会话检查点',
+        cpHint: '上下文压缩时写入的「本次目标 / 下一步行动」，按工作区分组，点开看单条全文。',
+        cpEmpty: '还没有会话检查点。',
+        cpCount: '{count} 条',
+        cpCopy: '复制全文',
+        ntTitle: '会话笔记',
+        ntHint: '会话中记下的原话、观察与精确字面量，黄点表示尚未提炼。',
+        ntEmpty: '还没有会话笔记。',
+        ntUnrefined: '未提炼',
+        dcTitle: '整合与成本',
+        dcLastRound: '最近一轮',
+        dcStatus: '状态',
+        dcSteps: '步数',
+        dcElapsed: '耗时',
+        dcSummary: '摘要',
+        dcHealth: '健康',
+        dcNextDue: '下次到期',
+        dcRetryIn: '失败重试倒计时',
+        dcRetryNone: '无失败重试',
+        dcTokens: 'tokens',
+        dcByKind: '逐项成本',
+        dcByKindHint: '只取 stats.json.cost；host 类用 today.realMain / realSub 口径。',
+        dcDaily: '近 7 天',
+        dcToday: '今日',
+        dcCumulative: '累计',
+        dcTurns: '{n} 轮',
+        dcKindEmpty: '暂无成本记录。',
+        dcMinutes: '{n} 分钟',
+        dcNoSummary: '（本轮没有摘要）',
+        dcOk: '成功',
+        dcFailed: '失败',
+        dcRetryCount: '重试',
+        dcAvgDur: '平均耗时',
+        dcInjected: '注入字符',
+        dcEstTokens: '估算 tokens',
+        dcCacheRead: '缓存读取',
+        dcChars: '字符',
+        dcWritten: '写入',
+        dcResultChars: '结果字符',
+        dcBytes: '字节',
+        dcCalls: '调用',
+        dcMiss: '未命中',
+        dcBeforeAfter: '{before} → {after} 字',
+        toolsTitle: '工具',
+        toolsBrowser: '浏览器完整面板',
+        toolsBrowserHint: '在浏览器打开 {path}：完整统计、文档用量与知识图谱区块。',
+        toolsCommand: '命令',
+        toolsCommandHint: '在会话里执行 {command} 可直接打开本面板。',
+        toolsGraph: '知识图谱',
+        toolsGraphHint: '知识图谱在 {path} 页内区块；原始数据：/dsh-memory/graph.json。',
+        toolsEvents: '最近事件',
+        toolsEventsHint: '仅展示最近 20 条事件（type / 时间 / 摘要）。',
+        toolsEventsEmpty: '暂无事件。',
+        toolsRefreshHint: '数据有 30 秒缓存，点「刷新」强制重读。',
+      }
+
+      /** English copy. */
+      const en = {
+        panel: 'Memory',
+        title: 'Memory topic library',
+        subtitle:
+          'Topic totals, session checkpoints, notes and dream cost from ~/.dsh/memory. Read-only, loaded once each time the panel opens.',
+        refresh: 'Refresh',
+        refreshing: 'Refreshing…',
+        openBrowser: 'Open full panel in browser',
+        copied: 'Copied',
+        copy: 'Copy',
+        copyUrl: 'Copy panel URL',
+        copyCommand: 'Copy command',
+        search: 'Search',
+        searchPlaceholder: 'Search topics or text…',
+        expand: 'Expand',
+        collapse: 'Collapse',
+        empty: 'No data',
+        loading: 'Reading the memory library…',
+        rowMeta: '{time} · {chars} chars',
+        errorTitle: 'Could not read the memory library',
+        errorRetry: 'Retry',
+        unavailableDatabaseMissing: 'No topic database at ~/.dsh/memory/.memtopic/mem.db.',
+        unavailableSqliteUnavailable: 'This runtime cannot read a SQLite topic database.',
+        unavailableDatabaseUnreadable: 'The topic database could not be opened; another process may hold it.',
+        unavailableDatabaseBusy: 'The topic database is busy (locked); try again shortly.',
+        unavailableQueryFailed: 'The topic database query failed.',
+        unavailableInternal: 'Internal panel error.',
+        unavailableUnknown: 'The memory library is unavailable.',
+        noticeTopicDbOff: 'Topic-database mode is off, so there is no topic data to show.',
+        noticeDbError: 'The topic database could not be read ({code}); checkpoints and notes are unavailable.',
+        updatedAt: 'Updated {time}',
+        footnoteStats: 'Topic totals come from stats.json (effective counts); checkpoint counts are read straight from the DB.',
+        footnoteDb: 'Read straight from the DB (physical counts, tombstones included); checkpoint counts likewise.',
+        tabOverview: 'Overview',
+        tabTopics: 'Topics',
+        tabCheckpoints: 'Checkpoints',
+        tabNotes: 'Notes',
+        tabCost: 'Dream & cost',
+        tabTools: 'Tools',
+      tabSettings: 'Settings',
+        ovTopics: 'Topics',
+        ovSentences: 'Effective sentences',
+        ovCheckpointTopics: 'Checkpoint topics',
+        ovNoteTopics: 'Note topics',
+        ovUnrefined: 'Unrefined',
+        ovReview: 'Needs review',
+        dbRead: 'DB read',
+        sourceStats: 'source: stats.json',
+        sourceDb: 'source: DB read',
+        healthTitle: 'Health',
+        healthOk: 'OK',
+        healthWarn: 'Watch',
+        healthBad: 'Problem',
+        healthGlobal: 'global.md',
+        healthIndex: 'index.md',
+        healthDangling: 'Dangling pointers',
+        healthStuck: 'Over-limit stuck',
+        healthUpgrade: 'Upgrade',
+        healthNone: 'none',
+        dreamTitle: 'Dream integrate',
+        dreamLastSuccess: 'Last success',
+        dreamLastIntegrate: 'Last run',
+        dreamNextDue: 'Next due',
+        dreamDueIn: 'in {days} day(s)',
+        dreamOverdue: 'overdue',
+        dreamBusy: 'running',
+        dreamIdle: 'idle',
+        dreamInFlight: 'In flight',
+        dreamProgress: '{status} · {steps} steps · {minutes} min',
+        dreamNever: 'never',
+        tpByState: 'State distribution',
+        stateActive: 'active',
+        stateDormant: 'dormant',
+        stateDraft: 'draft',
+        stateArchived: 'archived',
+        stateNeedsReview: 'needs review',
+        tpEffective: 'Effective',
+        tpDetails: 'Details',
+        tpUnmapped: 'Unmapped',
+        tpSystem: 'System topics',
+        tpLines: 'Top workspace lines',
+        tpLinesHint: 'Sorted by topic count; the first 8 lines are shown.',
+        tpOverLimit: 'Over-limit topics',
+        tpOverLimitHint: 'Judged per tier: main 9000 / detail 40000 / index 200000.',
+        tpOverLimitEmpty: 'No over-limit topics.',
+        tpReview: 'Review queue',
+        tpReviewEmpty: 'No topics waiting for review.',
+        tierMain: 'main',
+        tierDetail: 'detail',
+        tierIndex: 'index',
+        tpChars: '{chars} chars',
+        tpDays: '{days} d',
+        tpTopicsCount: '{count} topics',
+        tpExpand: 'Show excerpt',
+        cpTitle: 'Session checkpoints',
+        cpHint:
+          'Goals and next steps written when context compacts. Grouped by workspace; open a row for its full text.',
+        cpEmpty: 'No session checkpoints yet.',
+        cpCount: '{count} items',
+        cpCopy: 'Copy full text',
+        ntTitle: 'Session notes',
+        ntHint: 'Quotes, observations and exact literals captured during sessions. A yellow dot means unrefined.',
+        ntEmpty: 'No session notes yet.',
+        ntUnrefined: 'Unrefined',
+        dcTitle: 'Dream & cost',
+        dcLastRound: 'Latest round',
+        dcStatus: 'Status',
+        dcSteps: 'Steps',
+        dcElapsed: 'Elapsed',
+        dcSummary: 'Summary',
+        dcHealth: 'Health',
+        dcNextDue: 'Next due',
+        dcRetryIn: 'Retry countdown',
+        dcRetryNone: 'No failed retry pending',
+        dcTokens: 'tokens',
+        dcByKind: 'Cost by kind',
+        dcByKindHint: 'stats.json.cost only; host rows use today.realMain / realSub.',
+        dcDaily: 'Last 7 days',
+        dcToday: 'Today',
+        dcCumulative: 'Cumulative',
+        dcTurns: '{n} turns',
+        dcKindEmpty: 'No cost records yet.',
+        dcMinutes: '{n} min',
+        dcNoSummary: '(no summary for this round)',
+        dcOk: 'ok',
+        dcFailed: 'failed',
+        dcRetryCount: 'retry',
+        dcAvgDur: 'avg duration',
+        dcInjected: 'injected chars',
+        dcEstTokens: 'est tokens',
+        dcCacheRead: 'cache read',
+        dcChars: 'chars',
+        dcWritten: 'written',
+        dcResultChars: 'result chars',
+        dcBytes: 'bytes',
+        dcCalls: 'calls',
+        dcMiss: 'miss',
+        dcBeforeAfter: '{before} → {after} chars',
+        toolsTitle: 'Tools',
+        toolsBrowser: 'Full browser panel',
+        toolsBrowserHint: 'Open {path} in a browser for full stats, document usage and the knowledge-graph block.',
+        toolsCommand: 'Command',
+        toolsCommandHint: 'Run {command} in a session to open this panel.',
+        toolsGraph: 'Knowledge graph',
+        toolsGraphHint: 'The knowledge graph is a block on {path}; raw data: /dsh-memory/graph.json.',
+        toolsEvents: 'Recent events',
+        toolsEventsHint: 'Only the last 20 events (type / time / detail) are shown.',
+        toolsEventsEmpty: 'No events yet.',
+        toolsRefreshHint: 'Data is cached for 30 seconds; press Refresh to force a re-read.',
+      }
+
+      /** Component-scoped stylesheet; every colour comes from the host theme. */
+      const CSS = [
+        '.dshmp-page{width:100%;height:100%;min-height:0;display:flex;overflow:hidden;',
+        'color:var(--dsw-alias-label-primary);background:var(--dsw-alias-bg-base);font-size:14px;line-height:1.6}',
+        '.dshmp-scroll{flex:1;min-height:0;overflow:auto;scrollbar-gutter:stable}',
+        '.dshmp-content{max-width:1080px;margin:0 auto;padding:0 clamp(16px,4vw,40px) 48px}',
+        '.dshmp-heading{display:flex;flex-wrap:wrap;align-items:flex-start;justify-content:space-between;gap:12px;',
+        'padding-top:28px;margin-bottom:16px}',
+        '[data-platform=darwin] .dshmp-heading{padding-top:calc(28px + var(--dsh-frame-top-clearance,0px))}',
+        '.dshmp-headingText{min-width:0;flex:1 1 320px}',
+        '.dshmp-heading h1{margin:0;font-size:20px;font-weight:500;line-height:28px}',
+        '.dshmp-subtitle{margin:6px 0 0;max-width:70ch;color:var(--dsw-alias-label-tertiary);font-size:13px;line-height:21px}',
+        '.dshmp-actions{flex:none;display:flex;flex-wrap:wrap;align-items:center;gap:8px}',
+        '.dshmp-button{height:32px;padding:0 14px;border-radius:16px;border:.5px solid var(--dsw-alias-border-l3);',
+        'background:transparent;color:var(--dsw-alias-label-primary);font:inherit;font-size:13px;line-height:20px;',
+        'cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:6px;white-space:nowrap}',
+        '.dshmp-button:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover);border-color:var(--dsw-alias-border-l2)}',
+        '.dshmp-button:disabled{color:var(--dsw-alias-label-caption);cursor:default}',
+        '.dshmp-button:focus-visible{outline:var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:2px}',
+        '.dshmp-button--small{height:26px;padding:0 10px;font-size:12px;border-radius:13px}',
+        '.dshmp-tabs{display:flex;flex-wrap:wrap;gap:4px;padding:4px;margin:0 0 20px;border-radius:12px;',
+        'background:var(--dsw-alias-bg-layer-1);border:.5px solid var(--dsw-alias-border-l3)}',
+        '.dshmp-tab{flex:0 0 auto;height:30px;padding:0 12px;border:0;border-radius:9px;background:transparent;',
+        'color:var(--dsw-alias-label-secondary);font:inherit;font-size:13px;line-height:30px;cursor:pointer;',
+        'display:inline-flex;align-items:center;gap:6px}',
+        '.dshmp-tab:hover{background:var(--dsw-alias-interactive-bg-hover)}',
+        '.dshmp-tab[aria-selected=true]{background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);',
+        'box-shadow:0 0 0 .5px var(--dsw-alias-border-l3)}',
+        '.dshmp-tab:focus-visible{outline:var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:-2px}',
+        '.dshmp-tabCount{font-size:11px;color:var(--dsw-alias-label-caption);font-variant-numeric:tabular-nums}',
+        '.dshmp-stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(136px,1fr));gap:10px;margin-bottom:20px}',
+        '.dshmp-stat{border:.5px solid var(--dsw-alias-border-l3);border-radius:12px;padding:12px 14px;',
+        'background:var(--dsw-alias-bg-layer-1)}',
+        '.dshmp-statValue{font-size:22px;font-weight:500;line-height:30px;font-variant-numeric:tabular-nums}',
+        '.dshmp-statLabel{margin-top:2px;color:var(--dsw-alias-label-tertiary);font-size:12px;line-height:20px}',
+        '.dshmp-statHint{margin-top:2px;color:var(--dsw-alias-label-caption);font-size:11px;line-height:16px}',
+        '.dshmp-card{border:.5px solid var(--dsw-alias-border-l3);border-radius:12px;padding:14px 16px;',
+        'background:var(--dsw-alias-bg-layer-1);min-width:0}',
+        '.dshmp-card + .dshmp-card{margin-top:12px}',
+        '.dshmp-cardHead{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:8px}',
+        '.dshmp-cardTitle{margin:0;font-size:14px;font-weight:500;line-height:22px;display:flex;align-items:center;gap:8px}',
+        '.dshmp-cardHint{margin:0 0 10px;color:var(--dsw-alias-label-tertiary);font-size:12px;line-height:20px}',
+        '.dshmp-cols{display:grid;grid-template-columns:minmax(0,1fr);gap:12px;align-items:start}',
+        '@media(min-width:900px){.dshmp-cols{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}}',
+        '.dshmp-cols > .dshmp-card + .dshmp-card{margin-top:0}',
+        '.dshmp-badge{display:inline-flex;align-items:center;gap:4px;height:20px;padding:0 8px;border-radius:10px;',
+        'font-size:11px;line-height:20px;font-weight:500;white-space:nowrap;',
+        'background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-secondary)}',
+        '.dshmp-badge--ok{background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-state-success-primary)}',
+        '.dshmp-badge--ok{background:color-mix(in srgb, var(--dsw-alias-state-success-primary) 14%, transparent)}',
+        '.dshmp-badge--warn{background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-state-warn-primary)}',
+        '.dshmp-badge--warn{background:color-mix(in srgb, var(--dsw-alias-state-warn-primary) 16%, transparent)}',
+        '.dshmp-badge--bad{background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-state-error-primary)}',
+        '.dshmp-badge--bad{background:color-mix(in srgb, var(--dsw-alias-state-error-primary) 16%, transparent)}',
+        '.dshmp-badge--info{background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-state-business-primary)}',
+        '.dshmp-badge--info{background:color-mix(in srgb, var(--dsw-alias-state-business-primary) 14%, transparent)}',
+        '.dshmp-badge--idle{background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-tertiary)}',
+        '.dshmp-dot{width:6px;height:6px;border-radius:50%;background:currentColor;display:inline-block;flex:none}',
+        '.dshmp-kv{display:grid;grid-template-columns:auto minmax(0,1fr);gap:4px 12px;font-size:12px;line-height:20px}',
+        '.dshmp-kv dt{color:var(--dsw-alias-label-tertiary);white-space:nowrap}',
+        '.dshmp-kv dd{margin:0;color:var(--dsw-alias-label-secondary);overflow-wrap:anywhere}',
+        '.dshmp-mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;',
+        'font-variant-numeric:tabular-nums}',
+        '.dshmp-bar{display:flex;height:8px;border-radius:4px;overflow:hidden;background:var(--dsw-alias-bg-layer-2)}',
+        '.dshmp-bar > span{display:block;height:100%}',
+        '.dshmp-legend{display:flex;flex-wrap:wrap;gap:10px;margin-top:8px;font-size:12px;color:var(--dsw-alias-label-tertiary)}',
+        '.dshmp-legendItem{display:inline-flex;align-items:center;gap:6px}',
+        '.dshmp-legendSwatch{width:8px;height:8px;border-radius:2px;display:inline-block}',
+        '.dshmp-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:2px}',
+        '.dshmp-row{display:flex;flex-direction:column;gap:2px}',
+        '.dshmp-rowButton{width:100%;display:flex;flex-direction:column;gap:2px;text-align:left;background:0 0;border:0;',
+        'border-radius:8px;padding:8px 10px;font:inherit;color:inherit;cursor:pointer}',
+        '.dshmp-rowButton:hover{background:var(--dsw-alias-interactive-bg-hover)}',
+        '.dshmp-rowButton:focus-visible{outline:var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:-2px}',
+        '.dshmp-rowHead{display:flex;align-items:baseline;justify-content:space-between;gap:12px;width:100%}',
+        '.dshmp-rowTopic{min-width:0;font-weight:500;line-height:22px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;',
+        'display:flex;align-items:center;gap:6px}',
+        '.dshmp-rowMeta{flex:none;color:var(--dsw-alias-label-caption);font-size:12px;line-height:20px;',
+        'font-variant-numeric:tabular-nums}',
+        '.dshmp-rowPreview{color:var(--dsw-alias-label-tertiary);font-size:13px;line-height:21px;overflow-wrap:anywhere}',
+        '.dshmp-body{margin:2px 0 10px;padding:10px 12px;border-radius:8px;background:var(--dsw-alias-bg-layer-2);',
+        'color:var(--dsw-alias-label-secondary);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;',
+        'font-size:12px;line-height:1.75;white-space:pre-wrap;overflow-wrap:anywhere;max-height:420px;overflow:auto}',
+        '.dshmp-bodyBar{display:flex;justify-content:flex-end;gap:8px;margin:2px 0 6px}',
+        '.dshmp-group{margin-bottom:14px}',
+        '.dshmp-groupHead{display:flex;align-items:baseline;justify-content:space-between;gap:10px;',
+        'padding:4px 10px;color:var(--dsw-alias-label-secondary);font-size:12px;font-weight:500;',
+        'border-bottom:.5px solid var(--dsw-alias-border-l3);margin-bottom:2px}',
+        '.dshmp-searchRow{display:flex;align-items:center;gap:8px;margin:0 0 10px}',
+        '.dshmp-search{flex:1 1 auto;min-width:0;height:30px;padding:0 12px;border-radius:15px;',
+        'border:.5px solid var(--dsw-alias-border-l3);background:var(--dsw-alias-bg-base);',
+        'color:var(--dsw-alias-label-primary);font:inherit;font-size:13px}',
+        '.dshmp-search::placeholder{color:var(--dsw-alias-label-caption)}',
+        '.dshmp-search:focus-visible{outline:var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:1px}',
+        '.dshmp-empty{padding:14px 10px;color:var(--dsw-alias-label-tertiary);font-size:13px}',
+        '.dshmp-state{padding:64px 20px;text-align:center;color:var(--dsw-alias-label-tertiary)}',
+        '.dshmp-stateTitle{margin:0 0 8px;font-size:14px;font-weight:400;color:var(--dsw-alias-label-secondary)}',
+        '.dshmp-stateText{margin:0 0 16px;font-size:13px;line-height:21px;overflow-wrap:anywhere}',
+        '.dshmp-notice{margin:0 0 16px;padding:10px 14px;border-radius:8px;background:var(--dsw-alias-bg-layer-1);',
+        'color:var(--dsw-alias-label-secondary);font-size:12px;line-height:20px}',
+        '.dshmp-footer{margin-top:8px;color:var(--dsw-alias-label-caption);font-size:12px;line-height:20px}',
+        '.dshmp-chart{display:flex;align-items:flex-end;gap:6px;height:96px;padding:6px 0 0}',
+        '.dshmp-chartCol{flex:1 1 0;min-width:0;display:flex;flex-direction:column;justify-content:flex-end;',
+        'align-items:center;gap:4px;height:100%}',
+        '.dshmp-chartBar{width:100%;max-width:36px;border-radius:4px 4px 0 0;min-height:2px;',
+        'background:var(--dsw-alias-state-business-primary);opacity:.85}',
+        '.dshmp-chartLabel{font-size:10px;line-height:14px;color:var(--dsw-alias-label-caption);white-space:nowrap}',
+        '.dshmp-costRow{display:flex;flex-direction:column;gap:2px;padding:8px 10px;border-radius:8px}',
+        '.dshmp-costRow:nth-child(odd){background:var(--dsw-alias-bg-layer-2)}',
+        '.dshmp-costHead{display:flex;align-items:baseline;justify-content:space-between;gap:10px}',
+        '.dshmp-costKind{font-weight:500;font-size:13px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+        '.dshmp-costValue{flex:none;font-size:13px;font-variant-numeric:tabular-nums}',
+        '.dshmp-costMeta{display:flex;flex-wrap:wrap;gap:4px 12px;font-size:11px;color:var(--dsw-alias-label-tertiary)}',
+        '.dshmp-events{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:4px}',
+        '.dshmp-event{display:flex;align-items:flex-start;gap:8px;padding:6px 8px;border-radius:8px;',
+        'background:var(--dsw-alias-bg-layer-2);font-size:12px;line-height:18px}',
+        '.dshmp-eventTime{flex:none;color:var(--dsw-alias-label-caption);font-variant-numeric:tabular-nums}',
+        '.dshmp-eventDetail{min-width:0;color:var(--dsw-alias-label-secondary);overflow-wrap:anywhere}',
+        '.dshmp-linkRow{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:8px}',
+        '.dshmp-code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;',
+        'padding:2px 6px;border-radius:6px;background:var(--dsw-alias-bg-layer-2);overflow-wrap:anywhere}',
+        '.dshmp-icon{flex:none;display:inline-block;vertical-align:-2px}',
+        '@media(max-width:720px){.dshmp-tabs{gap:2px}.dshmp-tab{padding:0 9px}.dshmp-content{padding-bottom:32px}}',
+      ].join('')
+
+      /**
+       * Interpolate `{name}` placeholders.
+       * @param {string} template - copy template.
+       * @param {object} [vars] - values.
+       * @returns {string} rendered text.
+       */
+      function formatTemplate(template, vars) {
+        let text = typeof template === 'string' ? template : ''
+        const values = vars || {}
+        for (const key of Object.keys(values)) {
+          text = text.split(`{${key}}`).join(String(values[key]))
+        }
+        return text
+      }
+
+      /**
+       * Build a translator bound to the plugin dictionaries.
+       * @param {Function} [injected] - host-provided `props.t`.
+       * @returns {Function} `t(key, vars)`.
+       */
+      function makeTranslator(injected) {
+        if (typeof injected === 'function') return injected
+        return (key, vars) => formatTemplate(zh[key] == null ? key : zh[key], vars)
+      }
+
+      /**
+       * Group digits for a count.
+       * @param {number} value - raw count.
+       * @returns {string} display text.
+       */
+      function formatCount(value) {
+        const number = Number(value)
+        if (!Number.isFinite(number)) return '0'
+        return number.toLocaleString()
+      }
+
+      /**
+       * Compact token count (`1.2M` / `34.5k`).
+       * @param {number} value - raw count.
+       * @returns {string} display text.
+       */
+      function formatTokens(value) {
+        const number = Number(value)
+        if (!Number.isFinite(number) || number === 0) return '0'
+        if (Math.abs(number) >= 1e6) return `${(number / 1e6).toFixed(2)}M`
+        if (Math.abs(number) >= 1e3) return `${(number / 1e3).toFixed(1)}k`
+        return String(number)
+      }
+
+      /**
+       * Render an epoch millisecond timestamp as local `YYYY-MM-DD HH:mm`.
+       * @param {number} value - epoch milliseconds.
+       * @returns {string} display text.
+       */
+      function formatTime(value) {
+        const stamp = Number(value)
+        if (!Number.isFinite(stamp) || stamp <= 0) return '—'
+        const date = new Date(stamp)
+        const pad = (part) => String(part).padStart(2, '0')
+        return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
+      }
+
+      /**
+       * Render an epoch millisecond timestamp as local `MM-DD`.
+       * @param {string} dateKey - `YYYY-MM-DD` key.
+       * @returns {string} display text.
+       */
+      function formatDayKey(dateKey) {
+        const text = String(dateKey || '')
+        return text.length >= 10 ? text.slice(5) : text
+      }
+
+      /**
+       * Render a millisecond duration.
+       * @param {number} value - milliseconds.
+       * @returns {string} display text.
+       */
+      function formatDuration(value) {
+        const number = Number(value)
+        if (!Number.isFinite(number) || number <= 0) return '—'
+        if (number >= 60000) return `${(number / 60000).toFixed(1)} min`
+        return `${(number / 1000).toFixed(1)} s`
+      }
+
+      /**
+       * Render minutes with one decimal at most.
+       * @param {number} value - minutes.
+       * @returns {string} display text.
+       */
+      function formatMinutes(value) {
+        const number = Number(value)
+        if (!Number.isFinite(number) || number <= 0) return '0'
+        return number >= 10 ? String(Math.round(number)) : number.toFixed(1)
+      }
+
+      /**
+       * Collapse one stored sentence into a single preview line, skipping Markdown headings.
+       * @param {string} body - stored sentence text.
+       * @returns {string} preview text.
+       */
+      function previewText(body) {
+        const text = typeof body === 'string' ? body : ''
+        const lines = text.split('\n')
+        let fallback = ''
+        for (const raw of lines) {
+          const line = raw.trim()
+          if (line === '') continue
+          if (fallback === '') fallback = line
+          if (line.startsWith('#') || line.startsWith('|') || line.startsWith('```')) continue
+          return shorten(line)
+        }
+        return shorten(fallback)
+      }
+
+      /**
+       * Strip list markers, collapse whitespace and clamp the preview length.
+       * @param {string} line - source line.
+       * @returns {string} preview text.
+       */
+      function shorten(line) {
+        const cleaned = String(line || '')
+          .replace(/^[-*>]\s+/, '')
+          .replace(/\s+/g, ' ')
+          .trim()
+        return cleaned.length > 180 ? `${cleaned.slice(0, 180)}…` : cleaned
+      }
+
+      /**
+       * Copy text to the clipboard (async API with a synchronous fallback).
+       * @param {string} text - text to copy.
+       * @returns {Promise<boolean>} whether the copy is believed to have worked.
+       */
+      function copyToClipboard(text) {
+        const fallback = () => {
+          try {
+            const area = document.createElement('textarea')
+            area.value = text
+            area.setAttribute('readonly', 'readonly')
+            area.style.position = 'fixed'
+            area.style.top = '-1000px'
+            area.style.opacity = '0'
+            document.body.appendChild(area)
+            area.select()
+            const ok = document.execCommand('copy')
+            document.body.removeChild(area)
+            return ok
+          } catch {
+            return false
+          }
+        }
+        try {
+          if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+            return navigator.clipboard
+              .writeText(text)
+              .then(() => true)
+              .catch(() => fallback())
+          }
+        } catch {
+          return Promise.resolve(fallback())
+        }
+        return Promise.resolve(fallback())
+      }
+
+      /**
+       * Absolute URL of the browser panel page.
+       * @returns {string} URL.
+       */
+      function browserPanelUrl() {
+        try {
+          const origin = window && window.location ? String(window.location.origin || '') : ''
+          if (origin && origin !== 'null') return origin + BROWSER_PANEL_PATH
+        } catch {
+          /* fall through */
+        }
+        return BROWSER_PANEL_PATH
+      }
+
+      /**
+       * Tiny inline icon set.
+       * @param {{ name: string, size?: number }} props - icon request.
+       * @returns {import('react').ReactElement} svg icon.
+       */
+      function Icon({ name, size }) {
+        const dimension = Number(size) || 14
+        const paths = {
+          overview: ['M2.5 2.5h4.4v4.4H2.5z', 'M9.1 2.5h4.4v4.4H9.1z', 'M2.5 9.1h4.4v4.4H2.5z', 'M9.1 9.1h4.4v4.4H9.1z'],
+          topics: ['M2.5 4.2 8 1.8l5.5 2.4L8 6.6z', 'M2.5 8 8 10.4 13.5 8', 'M2.5 11.4 8 13.8l5.5-2.4'],
+          checkpoints: ['M4 2.5v11', 'M4 3.2h7.4l-1.7 2.4 1.7 2.4H4'],
+          notes: ['M3 2.5h10v11H3z', 'M5.2 5.4h5.6', 'M5.2 7.8h5.6', 'M5.2 10.2h3.4'],
+          cost: ['M3 13V7', 'M6.3 13V4', 'M9.6 13V8.4', 'M12.9 13V2.5'],
+          tools: ['M9.6 2.6a3 3 0 0 0-3.9 3.9L2.6 9.6l1.9 1.9 3.1-3.1a3 3 0 0 0 3.9-3.9l-1.6 1.6-1.4-.5-.5-1.4z'],
+          refresh: ['M13.2 8a5.2 5.2 0 1 1-1.6-3.7', 'M13.4 2.6v3.2h-3.2'],
+          copy: ['M5.5 5.5h7.6v7.6H5.5z', 'M10.5 5.5V2.9H2.9v7.6h2.6'],
+          link: ['M6.2 9.8 9.8 6.2', 'M7.4 4.6l1.2-1.2a2.6 2.6 0 0 1 3.6 3.6l-1.2 1.2', 'M8.6 11.4l-1.2 1.2a2.6 2.6 0 0 1-3.6-3.6l1.2-1.2'],
+          search: ['M7.2 2.8a4.4 4.4 0 1 0 0 8.8 4.4 4.4 0 0 0 0-8.8z', 'M10.5 10.5 13.6 13.6'],
+          chevron: ['M5.6 3.8 9.8 8l-4.2 4.2'],
+        }
+        const strokes = paths[name] || paths.notes
+        return h(
+          'svg',
+          {
+            className: 'dshmp-icon',
+            width: dimension,
+            height: dimension,
+            viewBox: '0 0 16 16',
+            fill: 'none',
+            stroke: 'currentColor',
+            strokeWidth: 1.25,
+            strokeLinecap: 'round',
+            strokeLinejoin: 'round',
+            'aria-hidden': 'true',
+            focusable: 'false',
+          },
+          strokes.map((d, index) => h('path', { key: index, d })),
+        )
+      }
+
+      /**
+       * One badge.
+       * @param {{ tone?: string, children?: any }} props - badge content.
+       * @returns {import('react').ReactElement} badge.
+       */
+      function Badge({ tone, children }) {
+        return h('span', { className: `dshmp-badge dshmp-badge--${tone || 'idle'}` }, children)
+      }
+
+      /**
+       * One summary figure.
+       * @param {{ value: any, label: string, hint?: string }} props - figure, caption, footnote.
+       * @returns {import('react').ReactElement} card.
+       */
+      function StatCard({ value, label, hint }) {
+        return h(
+          'div',
+          { className: 'dshmp-stat' },
+          h('div', { className: 'dshmp-statValue' }, value),
+          h('div', { className: 'dshmp-statLabel' }, label),
+          hint ? h('div', { className: 'dshmp-statHint' }, hint) : null,
+        )
+      }
+
+      /**
+       * Copy button with a transient "copied" label.
+       * @param {{ text: string, label?: string, t: Function, small?: boolean }} props - copy target.
+       * @returns {import('react').ReactElement} button.
+       */
+      function CopyButton({ text, label, t, small }) {
+        const [copied, setCopied] = React.useState(false)
+        const timer = React.useRef(null)
+        React.useEffect(
+          () => () => {
+            if (timer.current) clearTimeout(timer.current)
+          },
+          [],
+        )
+        const onClick = () => {
+          copyToClipboard(String(text == null ? '' : text)).then((ok) => {
+            if (!ok) return
+            setCopied(true)
+            if (timer.current) clearTimeout(timer.current)
+            timer.current = setTimeout(() => setCopied(false), 1600)
+          })
+        }
+        return h(
+          'button',
+          {
+            type: 'button',
+            className: `dshmp-button${small ? ' dshmp-button--small' : ''}`,
+            onClick,
+            title: label || t('copy'),
+          },
+          h(Icon, { name: 'copy' }),
+          copied ? t('copied') : label || t('copy'),
+        )
+      }
+
+      /**
+       * Search input.
+       * @param {{ value: string, onChange: Function, t: Function }} props - search state.
+       * @returns {import('react').ReactElement} search row.
+       */
+      function SearchRow({ value, onChange, t }) {
+        return h(
+          'div',
+          { className: 'dshmp-searchRow' },
+          h(Icon, { name: 'search', size: 13 }),
+          h('input', {
+            className: 'dshmp-search',
+            type: 'search',
+            value,
+            placeholder: t('searchPlaceholder'),
+            'aria-label': t('search'),
+            onChange: (event) => onChange(event.target.value),
+          }),
+        )
+      }
+
+      /**
+       * One expandable checkpoint/note row.
+       * @param {{ item: object, expanded: boolean, onToggle: Function, t: Function, showUnrefined?: boolean }} props - row state.
+       * @returns {import('react').ReactElement} list item.
+       */
+      function ItemRow({ item, expanded, onToggle, t, showUnrefined }) {
+        const bodyId = `dshmp-body-${item.id}`
+        const unrefined = showUnrefined && item.unrefined
+        return h(
+          'li',
+          { className: 'dshmp-row' },
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'dshmp-rowButton',
+              'aria-expanded': expanded,
+              'aria-controls': bodyId,
+              onClick: () => onToggle(item.id),
+            },
+            h(
+              'span',
+              { className: 'dshmp-rowHead' },
+              h(
+                'span',
+                { className: 'dshmp-rowTopic' },
+                unrefined
+                  ? h('span', {
+                      className: 'dshmp-dot',
+                      style: { color: 'var(--dsw-alias-state-warn-primary)' },
+                      title: t('ntUnrefined'),
+                    })
+                  : null,
+                item.topic,
+              ),
+              h(
+                'span',
+                { className: 'dshmp-rowMeta' },
+                t('rowMeta', { time: formatTime(item.at), chars: formatCount(item.chars) }),
+              ),
+            ),
+            h('span', { className: 'dshmp-rowPreview' }, previewText(item.body)),
+          ),
+          expanded
+            ? h(
+                React.Fragment,
+                null,
+                h('div', { className: 'dshmp-bodyBar' }, h(CopyButton, { text: item.body, label: t('cpCopy'), t, small: true })),
+                h('div', { className: 'dshmp-body', id: bodyId }, item.body),
+              )
+            : null,
+        )
+      }
+
+      /**
+       * Checkpoint/note list with search, optional workspace grouping and row expansion.
+       * @param {object} props - section state.
+       * @returns {import('react').ReactElement} section.
+       */
+      function ItemSection({ title, hint, items, emptyText, t, groupByWorkspace, showUnrefined, iconName }) {
+        const [query, setQuery] = React.useState('')
+        const [openId, setOpenId] = React.useState(null)
+        const filtered = React.useMemo(() => {
+          const needle = String(query || '').trim().toLowerCase()
+          const list = Array.isArray(items) ? items : []
+          if (!needle) return list
+          return list.filter((item) => {
+            const haystack = `${item.topic || ''}\n${item.ws || ''}\n${item.body || ''}`.toLowerCase()
+            return haystack.indexOf(needle) >= 0
+          })
+        }, [items, query])
+        const groups = React.useMemo(() => {
+          if (!groupByWorkspace) return [{ key: '', items: filtered }]
+          const map = new Map()
+          for (const item of filtered) {
+            const key = String(item.ws || '—')
+            if (!map.has(key)) map.set(key, [])
+            map.get(key).push(item)
+          }
+          return [...map.entries()].map(([key, list]) => ({ key, items: list }))
+        }, [filtered, groupByWorkspace])
+        const toggle = (id) => setOpenId((current) => (current === id ? null : id))
+        return h(
+          'section',
+          { className: 'dshmp-card' },
+          h(
+            'div',
+            { className: 'dshmp-cardHead' },
+            h('h2', { className: 'dshmp-cardTitle' }, h(Icon, { name: iconName || 'notes' }), title),
+            h(Badge, { tone: 'idle' }, t('cpCount', { count: formatCount(filtered.length) })),
+          ),
+          h('p', { className: 'dshmp-cardHint' }, hint),
+          h(SearchRow, { value: query, onChange: setQuery, t }),
+          filtered.length === 0
+            ? h('div', { className: 'dshmp-empty' }, emptyText)
+            : groups.map((group) =>
+                h(
+                  'div',
+                  { className: 'dshmp-group', key: group.key || 'all' },
+                  group.key
+                    ? h(
+                        'div',
+                        { className: 'dshmp-groupHead' },
+                        h('span', null, group.key),
+                        h('span', { className: 'dshmp-mono' }, formatCount(group.items.length)),
+                      )
+                    : null,
+                  h(
+                    'ul',
+                    { className: 'dshmp-list' },
+                    group.items.map((item) =>
+                      h(ItemRow, {
+                        key: item.id,
+                        item,
+                        expanded: openId === item.id,
+                        onToggle: toggle,
+                        t,
+                        showUnrefined,
+                      }),
+                    ),
+                  ),
+                ),
+              ),
+        )
+      }
+
+      /**
+       * Health tone of the snapshot.
+       * @param {object} data - snapshot.
+       * @returns {'ok' | 'warn' | 'bad'} tone.
+       */
+      function healthTone(data) {
+        if (!data || data.ok !== true || data.dbError) return 'bad'
+        const health = data.health || {}
+        const globalDoc = health.global || {}
+        const indexDoc = health.index || {}
+        const dream = data.dream || {}
+        if (Number(globalDoc.chars) > Number(globalDoc.budget) || Number(indexDoc.chars) > Number(indexDoc.budget)) return 'bad'
+        if (Number(dream.lastFailAt) > 0 && Number(dream.lastFailAt) >= Number(dream.lastSuccessAt)) return 'bad'
+        const warn =
+          Number(globalDoc.chars) > Number(globalDoc.warn) ||
+          Number(indexDoc.chars) > Number(indexDoc.warn) ||
+          String(health.dangling || '').length > 0 ||
+          Number(health.overLimitStuck) > 0 ||
+          (Array.isArray(data.overLimit) && data.overLimit.length > 0) ||
+          Number((data.overview || {}).needsReview) > 0 ||
+          Number((data.overview || {}).unrefinedNotes) > 0
+        return warn ? 'warn' : 'ok'
+      }
+
+      /**
+       * Health card: tone badge, stable-layer usage and dangling/stuck counters.
+       * @param {{ data: object, t: Function }} props - snapshot and translator.
+       * @returns {import('react').ReactElement} card.
+       */
+      function HealthCard({ data, t }) {
+        const tone = healthTone(data)
+        const health = data.health || {}
+        const globalDoc = health.global || { chars: 0, warn: 0, budget: 0 }
+        const indexDoc = health.index || { chars: 0, warn: 0, budget: 0 }
+        const label = tone === 'ok' ? t('healthOk') : tone === 'warn' ? t('healthWarn') : t('healthBad')
+        const dangling = String(health.dangling || '')
+        const upgrade = health.upgrade || {}
+        return h(
+          'section',
+          { className: 'dshmp-card' },
+          h(
+            'div',
+            { className: 'dshmp-cardHead' },
+            h('h2', { className: 'dshmp-cardTitle' }, h(Icon, { name: 'overview' }), t('healthTitle')),
+            h(Badge, { tone }, h('span', { className: 'dshmp-dot' }), label),
+          ),
+          h(
+            'dl',
+            { className: 'dshmp-kv' },
+            h('dt', null, t('healthGlobal')),
+            h(
+              'dd',
+              { className: 'dshmp-mono' },
+              `${formatCount(globalDoc.chars)} / ${formatCount(globalDoc.budget)}`,
+              Number(globalDoc.chars) > Number(globalDoc.warn)
+                ? h('span', { style: { marginLeft: 8 } }, h(Badge, { tone: Number(globalDoc.chars) > Number(globalDoc.budget) ? 'bad' : 'warn' }, t('healthWarn')))
+                : null,
+            ),
+            h('dt', null, t('healthIndex')),
+            h(
+              'dd',
+              { className: 'dshmp-mono' },
+              `${formatCount(indexDoc.chars)} / ${formatCount(indexDoc.budget)}`,
+              Number(indexDoc.chars) > Number(indexDoc.warn)
+                ? h('span', { style: { marginLeft: 8 } }, h(Badge, { tone: Number(indexDoc.chars) > Number(indexDoc.budget) ? 'bad' : 'warn' }, t('healthWarn')))
+                : null,
+            ),
+            h('dt', null, t('healthDangling')),
+            h(
+              'dd',
+              null,
+              dangling
+                ? h('span', { title: dangling }, `${formatCount(dangling.length)} ${t('dcChars')}`)
+                : h(Badge, { tone: 'ok' }, t('healthNone')),
+            ),
+            h('dt', null, t('healthStuck')),
+            h('dd', null, Number(health.overLimitStuck) > 0 ? h(Badge, { tone: 'warn' }, formatCount(health.overLimitStuck)) : h(Badge, { tone: 'ok' }, t('healthNone'))),
+            h('dt', null, t('healthUpgrade')),
+            h('dd', null, h(Badge, { tone: upgrade.state === 'ok' ? 'ok' : 'idle' }, String(upgrade.state || 'unknown'))),
+          ),
+        )
+      }
+
+      /**
+       * Dream status card: last success, next due and in-flight progress.
+       * @param {{ data: object, t: Function }} props - snapshot and translator.
+       * @returns {import('react').ReactElement} card.
+       */
+      function DreamCard({ data, t }) {
+        const dream = data.dream || {}
+        const progress = dream.progress || {}
+        const nextDue = Number(dream.nextDueDays)
+        const dueText = nextDue > 0 ? t('dreamDueIn', { days: nextDue }) : nextDue === 0 ? t('dreamOverdue') : t('dreamOverdue')
+        return h(
+          'section',
+          { className: 'dshmp-card' },
+          h(
+            'div',
+            { className: 'dshmp-cardHead' },
+            h('h2', { className: 'dshmp-cardTitle' }, h(Icon, { name: 'cost' }), t('dreamTitle')),
+            h(Badge, { tone: dream.busy ? 'info' : 'idle' }, dream.busy ? t('dreamBusy') : t('dreamIdle')),
+          ),
+          h(
+            'dl',
+            { className: 'dshmp-kv' },
+            h('dt', null, t('dreamLastSuccess')),
+            h('dd', { className: 'dshmp-mono' }, dream.lastSuccessAt ? formatTime(dream.lastSuccessAt) : t('dreamNever')),
+            h('dt', null, t('dreamLastIntegrate')),
+            h('dd', { className: 'dshmp-mono' }, dream.lastIntegrateAt ? formatTime(dream.lastIntegrateAt) : t('dreamNever')),
+            h('dt', null, t('dreamNextDue')),
+            h('dd', null, dream.nextDueAt ? h(Badge, { tone: nextDue > 0 ? 'ok' : 'warn' }, `${formatTime(dream.nextDueAt)} · ${dueText}`) : '—'),
+            h('dt', null, t('dreamInFlight')),
+            h(
+              'dd',
+              null,
+              `${t('dreamProgress', { status: progress.status || '—', steps: formatCount(progress.steps), minutes: formatMinutes(progress.elapsedMin) })}${progress.summary ? ` · ${previewText(progress.summary)}` : ''}`,
+            ),
+          ),
+        )
+      }
+
+      /**
+       * Overview tab.
+       * @param {{ data: object, t: Function }} props - snapshot and translator.
+       * @returns {import('react').ReactElement} tab body.
+       */
+      function OverviewTab({ data, t }) {
+        const overview = data.overview || {}
+        const sentencesSource = overview.sentencesSource === 'db-physical' ? t('sourceDb') : t('sourceStats')
+        const checkpointHint = t('dbRead')
+        return h(
+          React.Fragment,
+          null,
+          h(
+            'div',
+            { className: 'dshmp-stats' },
+            h(StatCard, { value: formatCount(overview.topics), label: t('ovTopics') }),
+            h(StatCard, { value: formatCount(overview.sentences), label: t('ovSentences'), hint: sentencesSource }),
+            h(StatCard, {
+              value: formatCount(overview.checkpointTopics),
+              label: t('ovCheckpointTopics'),
+              hint: checkpointHint,
+            }),
+            h(StatCard, { value: formatCount(overview.noteTopics), label: t('ovNoteTopics') }),
+            h(StatCard, { value: formatCount(overview.unrefinedNotes), label: t('ovUnrefined') }),
+            h(StatCard, { value: formatCount(overview.needsReview), label: t('ovReview') }),
+          ),
+          h(
+            'div',
+            { className: 'dshmp-cols' },
+            h(HealthCard, { data, t }),
+            h(DreamCard, { data, t }),
+          ),
+        )
+      }
+
+      /** State segment colours (progress bar only; badges use the tone classes). */
+      const STATE_SEGMENTS = [
+        { key: 'active', labelKey: 'stateActive', color: 'var(--dsw-alias-state-success-primary)' },
+        { key: 'dormant', labelKey: 'stateDormant', color: 'var(--dsw-alias-state-idle-primary)' },
+        { key: 'draft', labelKey: 'stateDraft', color: 'var(--dsw-alias-state-business-primary)' },
+        { key: 'archived', labelKey: 'stateArchived', color: 'var(--dsw-alias-label-caption)' },
+      ]
+
+      /**
+       * State distribution bar with legend.
+       * @param {{ states: object, t: Function }} props - state counts.
+       * @returns {import('react').ReactElement} bar.
+       */
+      function StateBar({ states, t }) {
+        const counts = states || {}
+        const total = STATE_SEGMENTS.reduce((sum, segment) => sum + (Number(counts[segment.key]) || 0), 0)
+        return h(
+          'div',
+          null,
+          h(
+            'div',
+            { className: 'dshmp-bar', role: 'img', 'aria-label': t('tpByState') },
+            total > 0
+              ? STATE_SEGMENTS.map((segment) => {
+                  const value = Number(counts[segment.key]) || 0
+                  if (value <= 0) return null
+                  return h('span', {
+                    key: segment.key,
+                    style: { width: `${(value / total) * 100}%`, background: segment.color },
+                    title: `${t(segment.labelKey)}: ${formatCount(value)}`,
+                  })
+                })
+              : null,
+          ),
+          h(
+            'div',
+            { className: 'dshmp-legend' },
+            STATE_SEGMENTS.map((segment) =>
+              h(
+                'span',
+                { className: 'dshmp-legendItem', key: segment.key },
+                h('span', { className: 'dshmp-legendSwatch', style: { background: segment.color } }),
+                `${t(segment.labelKey)} ${formatCount(counts[segment.key])}`,
+              ),
+            ),
+          ),
+        )
+      }
+
+      /**
+       * Over-limit list with tier badges.
+       * @param {{ items: Array, t: Function }} props - over-limit topics.
+       * @returns {import('react').ReactElement} card.
+       */
+      function OverLimitCard({ items, t }) {
+        const list = Array.isArray(items) ? items : []
+        return h(
+          'section',
+          { className: 'dshmp-card' },
+          h(
+            'div',
+            { className: 'dshmp-cardHead' },
+            h('h2', { className: 'dshmp-cardTitle' }, h(Icon, { name: 'topics' }), t('tpOverLimit')),
+            h(Badge, { tone: list.length ? 'warn' : 'ok' }, formatCount(list.length)),
+          ),
+          h('p', { className: 'dshmp-cardHint' }, t('tpOverLimitHint')),
+          list.length === 0
+            ? h('div', { className: 'dshmp-empty' }, t('tpOverLimitEmpty'))
+            : h(
+                'ul',
+                { className: 'dshmp-list' },
+                list.map((item) =>
+                  h(
+                    'li',
+                    { key: item.id, className: 'dshmp-row' },
+                    h(
+                      'div',
+                      { className: 'dshmp-rowHead', style: { padding: '6px 10px' } },
+                      h(
+                        'span',
+                        { className: 'dshmp-rowTopic' },
+                        h(Badge, { tone: item.tier === 'index' ? 'info' : item.tier === 'detail' ? 'warn' : 'bad' }, t(`tier${item.tier === 'index' ? 'Index' : item.tier === 'detail' ? 'Detail' : 'Main'}`)),
+                        item.name,
+                      ),
+                      h(
+                        'span',
+                        { className: 'dshmp-rowMeta' },
+                        `${formatCount(item.chars)} / ${formatCount(item.limit)}`,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+        )
+      }
+
+      /**
+       * Review queue (up to five, expandable excerpt).
+       * @param {{ items: Array, t: Function }} props - review entries.
+       * @returns {import('react').ReactElement} card.
+       */
+      function ReviewCard({ items, t }) {
+        const list = Array.isArray(items) ? items : []
+        const [openId, setOpenId] = React.useState(null)
+        return h(
+          'section',
+          { className: 'dshmp-card' },
+          h(
+            'div',
+            { className: 'dshmp-cardHead' },
+            h('h2', { className: 'dshmp-cardTitle' }, h(Icon, { name: 'checkpoints' }), t('tpReview')),
+            h(Badge, { tone: list.length ? 'warn' : 'ok' }, formatCount(list.length)),
+          ),
+          list.length === 0
+            ? h('div', { className: 'dshmp-empty' }, t('tpReviewEmpty'))
+            : h(
+                'ul',
+                { className: 'dshmp-list' },
+                list.slice(0, 5).map((item) =>
+                  h(
+                    'li',
+                    { key: item.id, className: 'dshmp-row' },
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'dshmp-rowButton',
+                        'aria-expanded': openId === item.id,
+                        onClick: () => setOpenId((current) => (current === item.id ? null : item.id)),
+                      },
+                      h(
+                        'span',
+                        { className: 'dshmp-rowHead' },
+                        h('span', { className: 'dshmp-rowTopic' }, item.name),
+                        h('span', { className: 'dshmp-rowMeta' }, t('tpDays', { days: formatCount(item.days) })),
+                      ),
+                      h('span', { className: 'dshmp-rowPreview' }, previewText(item.excerpt)),
+                    ),
+                    openId === item.id ? h('div', { className: 'dshmp-body' }, item.excerpt || t('empty')) : null,
+                  ),
+                ),
+              ),
+        )
+      }
+
+      /**
+       * Topics tab.
+       * @param {{ data: object, t: Function }} props - snapshot and translator.
+       * @returns {import('react').ReactElement} tab body.
+       */
+      function TopicsTab({ data, t }) {
+        const counts = data.counts || {}
+        const lines = Array.isArray(data.lines) ? data.lines : []
+        return h(
+          React.Fragment,
+          null,
+          h(
+            'section',
+            { className: 'dshmp-card' },
+            h('div', { className: 'dshmp-cardHead' }, h('h2', { className: 'dshmp-cardTitle' }, h(Icon, { name: 'topics' }), t('tpByState'))),
+            h(StateBar, { states: data.topicsByState, t }),
+          ),
+          h(
+            'div',
+            { className: 'dshmp-stats', style: { marginTop: 12 } },
+            h(StatCard, { value: formatCount(counts.effective), label: t('tpEffective') }),
+            h(StatCard, { value: formatCount(counts.details), label: t('tpDetails') }),
+            h(StatCard, { value: formatCount(counts.unmapped), label: t('tpUnmapped') }),
+            h(StatCard, { value: formatCount(counts.system), label: t('tpSystem') }),
+          ),
+          h(
+            'section',
+            { className: 'dshmp-card' },
+            h('div', { className: 'dshmp-cardHead' }, h('h2', { className: 'dshmp-cardTitle' }, h(Icon, { name: 'topics' }), t('tpLines'))),
+            h('p', { className: 'dshmp-cardHint' }, t('tpLinesHint')),
+            lines.length === 0
+              ? h('div', { className: 'dshmp-empty' }, t('empty'))
+              : h(
+                  'ul',
+                  { className: 'dshmp-list' },
+                  lines.map((line, index) =>
+                    h(
+                      'li',
+                      { key: `${line.name}-${index}`, className: 'dshmp-rowHead', style: { padding: '6px 10px' } },
+                      h('span', { className: 'dshmp-rowTopic' }, line.name),
+                      h(
+                        'span',
+                        { className: 'dshmp-rowMeta' },
+                        `${t('tpTopicsCount', { count: formatCount(line.topics) })}${line.updatedAt ? ` · ${formatTime(line.updatedAt)}` : ''}`,
+                      ),
+                    ),
+                  ),
+                ),
+          ),
+          h(OverLimitCard, { items: data.overLimit, t }),
+          h(ReviewCard, { items: data.reviewQueue, t }),
+        )
+      }
+
+      /**
+       * Dream & cost tab.
+       * @param {{ data: object, t: Function }} props - snapshot and translator.
+       * @returns {import('react').ReactElement} tab body.
+       */
+      function DreamCostTab({ data, t }) {
+        const cost = data.cost || {}
+        const totals = cost.totals || {}
+        const daily = Array.isArray(cost.daily) ? cost.daily : []
+        const byKind = Array.isArray(cost.byKind) ? cost.byKind : []
+        const dream = data.dream || {}
+        const progress = dream.progress || {}
+        const maxDaily = daily.reduce((max, entry) => Math.max(max, Number(entry.real) || 0), 0)
+        const activeKinds = byKind.filter(
+          (row) =>
+            Number(row.n) > 0 ||
+            Number(row.tokens) > 0 ||
+            Number(row.estTokens) > 0 ||
+            Number(row.injectedChars) > 0 ||
+            Number(row.chars) > 0,
+        )
+        const retryCountdown = () => {
+          const lastFailAt = Number(dream.lastFailAt) || 0
+          if (lastFailAt <= 0 || lastFailAt < (Number(dream.lastSuccessAt) || 0)) return t('dcRetryNone')
+          const elapsed = Date.now() - lastFailAt
+          const remaining = Math.max(0, 2 * 3600000 - elapsed)
+          return `${formatDuration(remaining)} → ${formatTime(lastFailAt + 2 * 3600000)}`
+        }
+        return h(
+          React.Fragment,
+          null,
+          h(
+            'section',
+            { className: 'dshmp-card' },
+            h(
+              'div',
+              { className: 'dshmp-cardHead' },
+              h('h2', { className: 'dshmp-cardTitle' }, h(Icon, { name: 'cost' }), t('dcLastRound')),
+              h(Badge, { tone: progress.status === 'done' ? 'ok' : progress.status ? 'info' : 'idle' }, String(progress.status || '—')),
+            ),
+            h(
+              'dl',
+              { className: 'dshmp-kv' },
+              h('dt', null, t('dcStatus')),
+              h('dd', null, String(progress.status || '—'), progress.reason ? ` · ${progress.reason}` : ''),
+              h('dt', null, t('dcSteps')),
+              h('dd', { className: 'dshmp-mono' }, formatCount(progress.steps)),
+              h('dt', null, t('dcElapsed')),
+              h('dd', { className: 'dshmp-mono' }, t('dcMinutes', { n: formatMinutes(progress.elapsedMin) })),
+              h('dt', null, t('dcNextDue')),
+              h('dd', null, dream.nextDueAt ? `${formatTime(dream.nextDueAt)} · ${dream.nextDueDays > 0 ? t('dreamDueIn', { days: dream.nextDueDays }) : t('dreamOverdue')}` : '—'),
+              h('dt', null, t('dcRetryIn')),
+              h('dd', null, retryCountdown()),
+              h('dt', null, t('dcHealth')),
+              h('dd', null, progress.health ? h('span', null, previewText(progress.health)) : h(Badge, { tone: 'ok' }, t('healthNone'))),
+              h('dt', null, t('dcSummary')),
+              h('dd', null, progress.summary ? h('span', null, previewText(progress.summary)) : t('dcNoSummary')),
+            ),
+          ),
+          h(
+            'div',
+            { className: 'dshmp-cols' },
+            h(
+              'section',
+              { className: 'dshmp-card' },
+              h('div', { className: 'dshmp-cardHead' }, h('h2', { className: 'dshmp-cardTitle' }, h(Icon, { name: 'cost' }), t('dcToday'))),
+              h(
+                'dl',
+                { className: 'dshmp-kv' },
+                h('dt', null, t('dcTokens')),
+                h('dd', { className: 'dshmp-mono' }, formatTokens(totals.realTotal && totals.realTotal.totalTokens)),
+                h('dt', null, t('dcToday')),
+                h('dd', { className: 'dshmp-mono' }, `${formatTokens(cost.today && cost.today.realTotal)} / ${formatTokens(cost.today && cost.today.estTotal)} ${t('dcEstTokens')}`),
+                h('dt', null, t('dcCumulative')),
+                h('dd', { className: 'dshmp-mono' }, formatTokens(totals.cumulativeTokens)),
+                h('dt', null, t('dcTurns')),
+                h('dd', { className: 'dshmp-mono' }, formatCount(totals.realTotal && totals.realTotal.turns)),
+              ),
+              h('p', { className: 'dshmp-cardHint', style: { marginTop: 12 } }, t('dcDaily')),
+              daily.length === 0
+                ? h('div', { className: 'dshmp-empty' }, t('dcKindEmpty'))
+                : h(
+                    'div',
+                    { className: 'dshmp-chart' },
+                    daily.map((entry) => {
+                      const value = Number(entry.real) || 0
+                      const height = maxDaily > 0 ? Math.max(2, Math.round((value / maxDaily) * 100)) : 2
+                      return h(
+                        'div',
+                        { className: 'dshmp-chartCol', key: entry.date, title: `${entry.date} · ${formatTokens(value)}` },
+                        h('div', { className: 'dshmp-chartBar', style: { height: `${height}%` } }),
+                        h('span', { className: 'dshmp-chartLabel' }, formatDayKey(entry.date)),
+                      )
+                    }),
+                  ),
+            ),
+            h(
+              'section',
+              { className: 'dshmp-card' },
+              h(
+                'div',
+                { className: 'dshmp-cardHead' },
+                h('h2', { className: 'dshmp-cardTitle' }, h(Icon, { name: 'cost' }), t('dcByKind')),
+              ),
+              h('p', { className: 'dshmp-cardHint' }, t('dcByKindHint')),
+              activeKinds.length === 0
+                ? h('div', { className: 'dshmp-empty' }, t('dcKindEmpty'))
+                : activeKinds.map((row) => {
+                    const parts = []
+                    if (row.kind === 'checkpointWrite') {
+                      parts.push(`${t('dcOk')} ${formatCount(row.ok)}`, `${t('dcFailed')} ${formatCount(row.fail)}`, `${t('dcRetryCount')} ${formatCount(row.retry)}`, `${t('dcAvgDur')} ${formatDuration(row.avgDurMs)}`)
+                    } else if (row.kind === 'hostMain' || row.kind === 'hostSub' || row.kind === 'hostUsage') {
+                      parts.push(`${t('dcCacheRead')} ${formatTokens(row.cacheRead)}`, `${t('dcTurns', { n: formatCount(row.turns) })}`)
+                    } else if (row.injectedChars > 0) {
+                      parts.push(`${t('dcInjected')} ${formatCount(row.injectedChars)}`, `${t('dcEstTokens')} ${formatTokens(row.estTokens)}`)
+                    } else if (row.kind === 'memorySearch') {
+                      parts.push(`${t('dcResultChars')} ${formatCount(row.resultChars)}`, `${t('dcMiss')} ${formatCount(row.miss)}`)
+                    } else if (row.kind === 'archive') {
+                      parts.push(`${t('dcWritten')} ${formatCount(row.written)}`)
+                    } else if (row.bytes > 0) {
+                      parts.push(`${t('dcBytes')} ${formatCount(row.bytes)}`)
+                    } else if (row.beforeChars > 0 || row.afterChars > 0) {
+                      parts.push(t('dcBeforeAfter', { before: formatCount(row.beforeChars), after: formatCount(row.afterChars) }))
+                    }
+                    const primary = row.tokens > 0 ? formatTokens(row.tokens) : row.estTokens > 0 ? formatTokens(row.estTokens) : row.injectedChars > 0 ? formatCount(row.injectedChars) : formatCount(row.n)
+                    return h(
+                      'div',
+                      { className: 'dshmp-costRow', key: row.kind },
+                      h(
+                        'div',
+                        { className: 'dshmp-costHead' },
+                        h('span', { className: 'dshmp-costKind' }, row.kind),
+                        h('span', { className: 'dshmp-costValue' }, `${primary} ${row.tokens > 0 ? t('dcTokens') : ''}`.trim()),
+                      ),
+                      h(
+                        'div',
+                        { className: 'dshmp-costMeta' },
+                        h('span', null, `${t('dcCalls')} ${formatCount(row.n)}`),
+                        parts.map((part, index) => h('span', { key: index }, part)),
+                      ),
+                    )
+                  }),
+            ),
+          ),
+        )
+      }
+
+      /**
+       * Tools tab: copy targets, graph pointer and the recent event tail.
+       * @param {{ data: object, t: Function, onRefresh: Function }} props - snapshot, translator, refresh.
+       * @returns {import('react').ReactElement} tab body.
+       */
+      function ToolsTab({ data, t, onRefresh }) {
+        const events = Array.isArray(data.events) ? data.events : []
+        const url = browserPanelUrl()
+        return h(
+          React.Fragment,
+          null,
+          h(
+            'section',
+            { className: 'dshmp-card' },
+            h('div', { className: 'dshmp-cardHead' }, h('h2', { className: 'dshmp-cardTitle' }, h(Icon, { name: 'link' }), t('toolsBrowser'))),
+            h('p', { className: 'dshmp-cardHint' }, t('toolsBrowserHint', { path: BROWSER_PANEL_PATH })),
+            h('div', { className: 'dshmp-linkRow' }, h('code', { className: 'dshmp-code' }, url), h(CopyButton, { text: url, label: t('copyUrl'), t, small: true })),
+          ),
+          h(
+            'section',
+            { className: 'dshmp-card' },
+            h('div', { className: 'dshmp-cardHead' }, h('h2', { className: 'dshmp-cardTitle' }, h(Icon, { name: 'tools' }), t('toolsCommand'))),
+            h('p', { className: 'dshmp-cardHint' }, t('toolsCommandHint', { command: PANEL_COMMAND })),
+            h('div', { className: 'dshmp-linkRow' }, h('code', { className: 'dshmp-code' }, PANEL_COMMAND), h(CopyButton, { text: PANEL_COMMAND, label: t('copyCommand'), t, small: true })),
+          ),
+          h(
+            'section',
+            { className: 'dshmp-card' },
+            h('div', { className: 'dshmp-cardHead' }, h('h2', { className: 'dshmp-cardTitle' }, h(Icon, { name: 'topics' }), t('toolsGraph'))),
+            h('p', { className: 'dshmp-cardHint' }, t('toolsGraphHint', { path: BROWSER_PANEL_PATH })),
+          ),
+          h(
+            'section',
+            { className: 'dshmp-card' },
+            h(
+              'div',
+              { className: 'dshmp-cardHead' },
+              h('h2', { className: 'dshmp-cardTitle' }, h(Icon, { name: 'checkpoints' }), t('toolsEvents')),
+              h(Badge, { tone: 'idle' }, formatCount(events.length)),
+            ),
+            h('p', { className: 'dshmp-cardHint' }, t('toolsEventsHint')),
+            events.length === 0
+              ? h('div', { className: 'dshmp-empty' }, t('toolsEventsEmpty'))
+              : h(
+                  'ul',
+                  { className: 'dshmp-events' },
+                  events
+                    .slice()
+                    .reverse()
+                    .map((event, index) =>
+                      h(
+                        'li',
+                        { className: 'dshmp-event', key: `${event.t}-${index}` },
+                        h('span', { className: 'dshmp-eventTime' }, formatTime(event.t)),
+                        h(Badge, { tone: 'info' }, String(event.type || '—')),
+                        h('span', { className: 'dshmp-eventDetail' }, String(event.detail || '')),
+                      ),
+                    ),
+                ),
+            h('div', { className: 'dshmp-linkRow' }, h('button', { type: 'button', className: 'dshmp-button', onClick: onRefresh }, h(Icon, { name: 'refresh' }), t('refresh'))),
+            h('p', { className: 'dshmp-cardHint', style: { marginTop: 8, marginBottom: 0 } }, t('toolsRefreshHint')),
+          ),
+        )
+      }
+
+      /** Tab descriptors, in display order. */
+      const TABS = [
+        { id: 'overview', labelKey: 'tabOverview', icon: 'overview' },
+        { id: 'topics', labelKey: 'tabTopics', icon: 'topics' },
+        { id: 'checkpoints', labelKey: 'tabCheckpoints', icon: 'checkpoints' },
+        { id: 'notes', labelKey: 'tabNotes', icon: 'notes' },
+        { id: 'cost', labelKey: 'tabCost', icon: 'cost' },
+        { id: 'tools', labelKey: 'tabTools', icon: 'tools' },
+        // [4.5.50] 第 7 个 Tab：基础设置（原 dsh-memory 两节面板的配置内容）
+        //   用户口径：「保留基础设置作为第 7 个 Tab」
+        { id: 'settings', labelKey: 'tabSettings', icon: 'tools' },
+      ]
+
+      /**
+       * The main-area page: read the snapshot when the panel opens and render it.
+       * @param {{ t?: Function }} props - localized copy from the registration namespace.
+       * @returns {import('react').ReactElement} the page.
+       */
+      function MemoryPanelPage(props) {
+        const t = makeTranslator(props && props.t)
+        const [reload, setReload] = React.useState(0)
+        const [phase, setPhase] = React.useState('loading')
+        const [payload, setPayload] = React.useState(null)
+        const [failure, setFailure] = React.useState('')
+        const [tab, setTab] = React.useState('overview')
+        const [browserCopied, setBrowserCopied] = React.useState(false)
+
+        React.useEffect(() => {
+          const controller = new AbortController()
+          let live = true
+          setPhase('loading')
+          setFailure('')
+          const headers = { accept: 'application/json' }
+          if (reload > 0) headers['x-dshmp-refresh'] = '1'
+          fetch(ENDPOINT, { signal: controller.signal, cache: 'no-store', headers })
+            .then((response) => {
+              if (!response.ok) throw new Error(`HTTP ${response.status}`)
+              return response.json()
+            })
+            .then((data) => {
+              if (!live) return
+              if (!data || data.ok !== true) {
+                setPayload(data && typeof data === 'object' ? data : null)
+                setPhase('unavailable')
+                return
+              }
+              setPayload(data)
+              setPhase('ready')
+            })
+            .catch((error) => {
+              if (!live || controller.signal.aborted) return
+              setFailure(String((error && error.message) || error))
+              setPhase('error')
+            })
+          return () => {
+            live = false
+            controller.abort()
+          }
+        }, [reload])
+
+        const refreshing = phase === 'loading'
+        const data = payload !== null && payload.ok === true ? payload : null
+        const unavailableCode = payload && typeof payload.code === 'string' ? payload.code : 'unknown'
+        const unavailableText = (() => {
+          const key = `unavailable${unavailableCode
+            .split('-')
+            .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+            .join('')}`
+          const text = t(key)
+          return text === key ? t('unavailableUnknown') : text
+        })()
+        const topicDbOff = data !== null && data.topicDbEnabled === false
+
+        const refresh = () => setReload((value) => value + 1)
+
+        const onOpenBrowser = () => {
+          copyToClipboard(browserPanelUrl()).then((ok) => {
+            if (!ok) return
+            setBrowserCopied(true)
+            setTimeout(() => setBrowserCopied(false), 1600)
+          })
+        }
+
+        let body
+        if (phase === 'loading' && payload === null) {
+          body = h('div', { className: 'dshmp-state' }, t('loading'))
+        } else if (phase === 'error') {
+          body = h(
+            'div',
+            { className: 'dshmp-state', role: 'alert' },
+            h('p', { className: 'dshmp-stateTitle' }, t('errorTitle')),
+            h('p', { className: 'dshmp-stateText' }, failure),
+            h('button', { type: 'button', className: 'dshmp-button', onClick: refresh }, t('errorRetry')),
+          )
+        } else if (phase === 'unavailable') {
+          body = h(
+            'div',
+            { className: 'dshmp-state', role: 'alert' },
+            h('p', { className: 'dshmp-stateText' }, unavailableText),
+            h('button', { type: 'button', className: 'dshmp-button', onClick: refresh }, t('errorRetry')),
+          )
+        } else if (data !== null) {
+          let tabBody
+          if (tab === 'topics') tabBody = h(TopicsTab, { data, t })
+          else if (tab === 'checkpoints')
+            tabBody = h(ItemSection, {
+              title: t('cpTitle'),
+              hint: t('cpHint'),
+              items: data.checkpoints,
+              emptyText: t('cpEmpty'),
+              t,
+              groupByWorkspace: true,
+              iconName: 'checkpoints',
+            })
+          else if (tab === 'notes')
+            tabBody = h(ItemSection, {
+              title: t('ntTitle'),
+              hint: t('ntHint'),
+              items: data.notes,
+              emptyText: t('ntEmpty'),
+              t,
+              groupByWorkspace: false,
+              showUnrefined: true,
+              iconName: 'notes',
+            })
+          else if (tab === 'cost') tabBody = h(DreamCostTab, { data, t })
+          else if (tab === 'tools') tabBody = h(ToolsTab, { data, t, onRefresh: refresh })
+          // [4.5.50] 第 7 个 Tab：基础设置 —— 复用 dsh-memory 原有的 MemorySettingsRow + CostPanel
+          //   （原两节面板的完整配置内容，含整合节奏/监控/4 项云端增强/消耗统计）
+          else if (tab === 'settings') {
+            tabBody = h(
+              'div',
+              { className: 'dshmp-settingsWrap' },
+              h(MemorySettingsRow, { useStore: outerStore, setConfigField: (k, v) => { const a = (typeof panelInjected === 'function' ? panelInjected() : panelInjected); return (a && typeof a.setConfigField === 'function') ? a.setConfigField(k, v) : Promise.resolve({ ok: false, error: '配置服务未就绪' }); }, store: outerStore, __hideHeader: true, __hideCost: true, __cloudDefaultOpen: true }),
+              h('div', { style: { marginTop: '18px' } }, h(CostPanel, null)),
+            )
+          }
+          else tabBody = h(OverviewTab, { data, t })
+          body = h(
+            React.Fragment,
+            null,
+            topicDbOff ? h('p', { className: 'dshmp-notice' }, t('noticeTopicDbOff')) : null,
+            data.dbError
+              ? h('p', { className: 'dshmp-notice' }, t('noticeDbError', { code: data.dbError.code || 'unknown' }))
+              : null,
+            h(
+              'div',
+              { className: 'dshmp-tabs', role: 'tablist' },
+              TABS.map((entry) =>
+                h(
+                  'button',
+                  {
+                    key: entry.id,
+                    type: 'button',
+                    role: 'tab',
+                    className: 'dshmp-tab',
+                    'aria-selected': tab === entry.id,
+                    onClick: () => setTab(entry.id),
+                  },
+                  h(Icon, { name: entry.icon }),
+                  t(entry.labelKey),
+                ),
+              ),
+            ),
+            h('div', { role: 'tabpanel' }, tabBody),
+            h(
+              'p',
+              { className: 'dshmp-footer' },
+              data.source === 'db-physical' ? t('footnoteDb') : t('footnoteStats'),
+              ' ',
+              t('updatedAt', { time: formatTime(data.generatedAt) }),
+            ),
+          )
+        } else {
+          body = h('div', { className: 'dshmp-state' }, t('loading'))
+        }
+
+        return h(
+          'div',
+          { className: 'dshmp-page' },
+          h('style', { key: 'dshmp-style' }, CSS),
+          h(
+            'div',
+            { className: 'dshmp-scroll' },
+            h(
+              'div',
+              { className: 'dshmp-content' },
+              h(
+                'div',
+                { className: 'dshmp-heading' },
+                h(
+                  'div',
+                  { className: 'dshmp-headingText' },
+                  h('h1', null, t('title')),
+                  h('p', { className: 'dshmp-subtitle' }, t('subtitle')),
+                ),
+                h(
+                  'div',
+                  { className: 'dshmp-actions' },
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'dshmp-button',
+                      onClick: refresh,
+                      disabled: refreshing,
+                      'aria-busy': refreshing,
+                    },
+                    h(Icon, { name: 'refresh' }),
+                    refreshing ? t('refreshing') : t('refresh'),
+                  ),
+                  h(
+                    'button',
+                    { type: 'button', className: 'dshmp-button', onClick: onOpenBrowser },
+                    h(Icon, { name: 'link' }),
+                    browserCopied ? t('copied') : t('openBrowser'),
+                  ),
+                ),
+              ),
+              body,
+            ),
+          ),
+        )
+      }
+
+      /**
+       * Left-sidebar launcher glyph: a note card with text lines.
+       * @param {{ size?: number, active?: boolean }} props - sidebar icon share.
+       * @returns {import('react').ReactElement} the icon.
+       */
+      function MemoryPanelIcon(props) {
+        const size = Number(props && props.size) || 16
+        return h(
+          'svg',
+          {
+            width: size,
+            height: size,
+            viewBox: '0 0 16 16',
+            fill: 'none',
+            stroke: 'currentColor',
+            strokeWidth: 1.25,
+            strokeLinecap: 'round',
+            strokeLinejoin: 'round',
+            'aria-hidden': 'true',
+            focusable: 'false',
+            style: { display: 'block' },
+          },
+          h('rect', { x: 2.4, y: 2.4, width: 11.2, height: 11.2, rx: 2.6 }),
+          h('path', { d: 'M5.1 5.9h5.8' }),
+          h('path', { d: 'M5.1 8h5.8' }),
+          h('path', { d: 'M5.1 10.1h3.4' }),
+        )
+      }
+
+
+      const __panelExports = {
+        inject: ['slots', 'locale'],
+        apply(ctx) {
+          ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'memory-panel: dictionaries')
+          const t = ctx.locale.bind(NS)
+
+          ctx.effect(
+            () => () => {
+              try {
+                const layout = ctx.get('layout')
+                const info = layout && layout.panelInfo
+                const snapshot = info && typeof info.getSnapshot === 'function' ? info.getSnapshot() : undefined
+                if (snapshot && snapshot.activePanelId === PANEL_ID) layout.selectPanel(null)
+              } catch {
+                /* leaving the panel is best effort during teardown */
+              }
+            },
+            'memory-panel: leave the panel on unload',
+          )
+
+          ctx.slots.inject('main', () =>
+            ctx.slots.register(
+              {
+                name: 'main',
+                key: PANEL_ID,
+                locale: NS,
+                // [4.5.50] 第 7 个 Tab「基础设置」要复用 dsh-memory 的 MemorySettingsRow，
+                //   它需要 useStore / setConfigField ⇒ 从外层传入。
+                store: outerStore,
+                inject: panelInjected,
+              },
+              MemoryPanelPage,
+            ),
+          )
+
+          ctx.slots.inject('sidebar.panellist', () =>
+            ctx.slots.register(
+              {
+                name: 'sidebar.panellist',
+                id: PANEL_ID,
+                order: 100,
+                locale: NS,
+                label: () => t('panel'),
+              },
+              MemoryPanelIcon,
+            ),
+          )
+        }
+      }
+
+      /** 六分区面板的 apply（由 dsh-memory apply 在其后调用；失败仅 warn） */
+      function panelClientApply(ctx) {
+        try {
+          if (__panelExports && typeof __panelExports.apply === "function") return __panelExports.apply(ctx);
+        } catch (ePanel) {
+          console.warn("[dsh-memory-client] 六分区面板注册失败（不影响设置页）:", ePanel && ePanel.message ? ePanel.message : String(ePanel));
+        }
+      }
+    return { apply: panelClientApply };
+	});
+	/** 实例化六分区面板（幂等：多次调用复用同一实例） */
+	let __panelInstance = null;
+	function __panelGet() {
+		if (!__panelInstance) __panelInstance = __panelFactory(store, () => boundActions);
+		return __panelInstance;
+	}
+
+
+	// [4.5.50] 六分区面板需要 slots / locale（原插件自带，合并进来）
+	for (const dep of ["slots", "locale"]) { if (!inject.includes(dep)) inject.push(dep); }
 		exports.inject = inject;
 		exports.apply = apply;
 		return module.exports;

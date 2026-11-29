@@ -106,7 +106,11 @@ const ok = (cond, name, detail) => {
   ok(/slots\.inject\("settings\.general\.item"/.test(src), '6a settings.general.item 仍在');
   ok(/slots\.inject\("conversation\.session\.header\.actions"/.test(src), '6b 标题栏记忆状态仍在');
   ok(/slots\.inject\("shell\.overlay"/.test(src), '6c Toast 浮层仍在');
-  ok(/slots\.inject\("main"/.test(src) && /slots\.inject\("sidebar\.panellist"/.test(src), '6d 左侧面板注册仍在');
+  // [4.5.50] 架构变更：左侧面板槽位由**六分区面板**（原独立插件整合）注册，
+  //   dsh-memory 自己的两节面板不再注册 main/sidebar（改作第 7 个 Tab「设置」）。
+  ok(/ctx\.slots\.inject\('main'/.test(src) && /ctx\.slots\.inject\('sidebar\.panellist'/.test(src), '6d 六分区面板注册 main + sidebar.panellist');
+  ok(/__panelGet\(\)\.apply\(ctx\)/.test(src), '6e 六分区面板由 dsh-memory apply 挂载');
+  ok(/id: 'settings'/.test(src), '6f 基础设置作为第 7 个 Tab 保留');
 }
 
 // ── 7. 安全：绝不出现明文 Key 输入 ──

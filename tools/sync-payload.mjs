@@ -106,7 +106,9 @@ function collect() {
   // [4.5.10 MF4] P3 模块必须随 payload 分发：index.js 静态 import 它们，缺文件 = 插件加载失败
   //   （本机走 _verify/deploy-p3.mjs 复制模块所以长期未暴露；从 payload/install.ps1 全新安装会挂）。
   for (const rel of ['index.js', 'package.json', 'version.txt', 'AGENTS.template.md', 'tools/session-search.mjs',
-    'p3-cost.js', 'p3-triggers.js', 'p3-readside.js', 'p25-topics.js']) {
+    'p3-cost.js', 'p3-triggers.js', 'p3-readside.js', 'p25-topics.js',
+    // [4.5.50] 六分区面板快照后端（原独立插件整合）：index.js 静态 import，缺文件 = 插件加载失败
+    'panel-snapshot.js']) {
     const abs = path.join(ROOT, rel);
     if (!fs.existsSync(abs)) fail(`missing required input: ${rel}`);
     files.push(rel);
