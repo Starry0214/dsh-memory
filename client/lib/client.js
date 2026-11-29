@@ -105,11 +105,24 @@ window.__ModuleLoader__.load({
 		//   结构：① 序号+标题+状态徽标 ② 一句话作用 ③ 具体例子 ④ 代价提示
 		//        ⑤ 三步配置（带序号的小提示）⑥ 输入框（标签说清填什么）⑦ 保存+测试
 		function CloudCard(props) {
-			const { guide: g, value: v, onField, onSave, onTest, feedback, descStyle } = props;
+			const { guide: g, value: rawValue, onField, onSave, onTest, feedback, descStyle, credSet, hostAiReady } = props;
+			// [4.5.53] 把外部查询到的凭据状态并入 value（v.__credSet 由父组件探测后注入）
+			const v = Object.assign({}, rawValue || {}, { __credSet: credSet === true, __hostAiReady: hostAiReady === true });
 			const [showSteps, setShowSteps] = react.useState(false);
 			const on = !!(v && v.enabled);
-			const configured = !!(v && (v.endpoint || v.baseUrl) && v.model);
-			const badgeText = !on ? "未启用" : (configured ? "已启用" : "还缺配置");
+			// [4.5.53 修] 状态徽标判据错误，两处都错：
+			//   ① ①② 语义检索/精排：旧判据只看 endpoint+model，**完全没查 Key 是否已存**
+			//      ⇒ 用户已把 Key 存进 DSH 凭据库（实测 set:true），面板仍显示「⚠️ 未设置」。
+			//   ② ③④ 零命中改写/维护模型：它们是 hostAi 型，**复用 DSH 已配的 DeepSeek 凭据**，
+			//      本就没有 endpoint/model 可填 ⇒ 旧判据恒为 false ⇒ 误报「还缺配置」。
+			//   新判据分两类：
+			//     hostAi（③④）      ⇒ 有 getHostAiReady 结果就够（不需要 endpoint/model）
+			//     自填接口（①②）    ⇒ endpoint/baseUrl + model 齐全，且 Key 已存
+			const isHostAi = g && g.hostAi === true;
+			const credReady = v && v.__credSet === true;
+			const selfReady = !!(v && (v.endpoint || v.baseUrl) && v.model);
+			const configured = isHostAi ? (v && v.__hostAiReady === true) : (selfReady && credReady);
+			const badgeText = !on ? "未启用" : (configured ? "已启用" : (isHostAi ? "待确认" : "还缺配置"));
 			const badgeColor = !on ? "var(--dsw-alias-label-tertiary)"
 				: (configured ? "var(--dsw-alias-state-success-primary, #16a34a)" : "var(--dsw-alias-state-warning-primary, #d97706)");
 
@@ -247,6 +260,38 @@ window.__ModuleLoader__.load({
 			const [open, setOpen] = react.useState(props && props.defaultOpen === true);
 			const [drafts, setDrafts] = react.useState({});
 			const [feedback, setFeedback] = react.useState({});
+			// [4.5.53 修] 凭据状态缓存：{ [sectionKey]: true/false }
+			//   旧代码里 CloudCard 读 `v.__credSet`，但**从来没有任何地方赋值**
+			//   ⇒ 即使 Key 已在 DSH 凭据库里，面板也恒显示「⚠️ 未设置」。
+			//   现在展开时向 /dsh-memory/credential 逐个查询（只读，不回传 Key 值）。
+			const [credSet, setCredSet] = react.useState({});
+			react.useEffect(() => {
+				if (!open) return;
+				let alive = true;
+				const probe = (key, name) => {
+					if (!name) return Promise.resolve();
+					return fetch("/dsh-memory/credential?name=" + encodeURIComponent(name), { cache: "no-store" })
+						.then((r) => (r && r.ok ? r.json() : null))
+						.then((j) => {
+							if (!alive || !j || !j.status) return;
+							setCredSet((prev) => Object.assign({}, prev, { [key]: j.status.set === true }));
+						})
+						.catch(() => { /* 静默：查不到就按未设置显示 */ });
+				};
+				probe("semanticSearch", semanticSearch.apiKeyEnv);
+				probe("reranker", reranker.apiKeyEnv);
+				// [4.5.53] ③④（hostAi 型）复用 DSH 已配的 DeepSeek 凭据，探测该凭据是否存在。
+				//   存在的判据：credentialRef（默认 DEEPSEEK_API_KEY）能 resolve 到值。
+				fetch("/dsh-memory/credential?name=" + encodeURIComponent("DEEPSEEK_API_KEY"), { cache: "no-store" })
+					.then((r) => (r && r.ok ? r.json() : null))
+					.then((j) => {
+						if (!alive || !j || !j.status) return;
+						const okHost = j.status.set === true;
+						setCredSet((prev) => Object.assign({}, prev, { __hostAi: okHost }));
+					})
+					.catch(() => { /* 静默 */ });
+				return () => { alive = false; };
+			}, [open, semanticSearch.apiKeyEnv, reranker.apiKeyEnv]);
 
 			const textInputStyle = {
 				flex: 1, minWidth: "140px", height: "30px",
@@ -441,6 +486,9 @@ window.__ModuleLoader__.load({
 				const v = curOf(key, liveObj);
 				return react.createElement(CloudCard, {
 					key: key, guide: g, value: v, kind: kind, descStyle: descStyle,
+					// [4.5.53] 把查询到的凭据状态注入（CloudCard 读 v.__credSet）
+					credSet: credSet[key] === true,
+					hostAiReady: credSet.__hostAi === true,
 					onField: (f, val) => setDraftField(key, f, val),
 					onSave: () => saveSection(key, liveObj),
 					onTest: () => testSection(key, kind, liveObj),
@@ -449,18 +497,9 @@ window.__ModuleLoader__.load({
 			};
 
 			const enabledCnt = [semanticSearch, reranker, queryExpansion, maintenanceLlm].filter((x) => x && x.enabled).length;
-			// [4.5.47] 每张卡片右上角显式状态徽标（原来只有一个 checkbox，看不出"配没配好"）
-			const badge = (v) => {
-				const on = !!(v && v.enabled);
-				const configured = !!(v && (v.endpoint || v.baseUrl) && v.model);
-				const label = !on ? "未启用" : (configured ? "已启用" : "缺地址/模型");
-				const color = !on ? "var(--dsw-alias-label-tertiary)"
-					: (configured ? "var(--dsw-alias-state-success-primary, #16a34a)" : "var(--dsw-alias-state-warning-primary, #d97706)");
-				return react.createElement("span", {
-					style: { fontSize: "11px", padding: "1px 7px", borderRadius: "9px",
-						border: "1px solid currentColor", color, whiteSpace: "nowrap" }
-				}, label);
-			};
+			// [4.5.53] 删掉未使用的 badge(v) 函数——它是旧判据（只看 endpoint+model，不查 Key），
+			//   且全文件**从未被调用**（卡片状态已由 CloudCard 内的 badgeText 负责）。
+			//   留着会误导后续维护者以为某处还在用旧判据。
 			// [4.5.47] 双列网格：面板横向空间比设置页宽，单列会留大片空白（用户批评"丑"）
 			const gridStyle = {
 				marginTop: "12px", display: "grid", gap: "10px",

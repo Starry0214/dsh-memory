@@ -79,6 +79,18 @@ const ok = (cond, name, detail) => {
       `what=${has('what')} example=${has('example')} cost=${has('cost')} steps=${has('steps')} hostAi=${has('hostAi')}`);
   }
   ok(/hostAi\s*\?/.test(src), '4e hostAi 型卡片走"只给开关"分支');
+  // [4.5.53] 状态徽标判据：分两类，且必须查 Key
+  //   事故一：①② 已把 Key 存进 DSH 凭据库，面板仍显示「⚠️ 未设置」
+  //           —— configured 只看 endpoint+model，且 v.__credSet 从无赋值处。
+  //   事故二：③④ 是 hostAi 型（复用 DSH 凭据），本无 endpoint/model，被误判「还缺配置」。
+  ok(/const isHostAi = g && g\.hostAi === true/.test(src), '4n 徽标区分 hostAi / 自填接口两类');
+  ok(/const credReady = v && v\.__credSet === true/.test(src), '4o ①② 判据纳入 Key 是否已存');
+  ok(/const configured = isHostAi \? \(v && v\.__hostAiReady === true\) : \(selfReady && credReady\)/.test(src), '4p ①②需 endpoint+model+Key；③④只看宿主凭据');
+  ok(!/const configured = !!\(v && \(v\.endpoint \|\| v\.baseUrl\) && v\.model\);/.test(src), '4q 旧的"只看 endpoint+model"判据已移除');
+  ok(/\/dsh-memory\/credential\?name=/.test(src), '4r 前端**实际查询**凭据状态（旧代码 __credSet 从无赋值）');
+  ok(/setCredSet\(/.test(src) && /j\.status\.set === true/.test(src), '4s 查询结果写入 credSet 状态');
+  ok(/credSet: credSet\[key\] === true/.test(src) && /hostAiReady: credSet\.__hostAi === true/.test(src), '4t 状态透传给 CloudCard');
+
   ok(/无需单独配置：直接复用你在 DSH 里已配好的 DeepSeek 凭据/.test(src), '4f 明示无需单独配置');
   ok(/填.*向量接口|通常以 \/embeddings 结尾/.test(src), '4f 地址输入框说明填什么');
   // [4.5.48] 用户口径变更：「面板上写的是 key 变量名！逻辑不对，是要 key」
