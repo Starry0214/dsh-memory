@@ -15795,7 +15795,9 @@ export default {
                 try { parsed = JSON.parse(body || "{}"); } catch (e) { return reply(400, { ok: false, error: "invalid json" }); }
                 const kind = String((parsed && parsed.kind) || "");
                 const cfgObj = (parsed && parsed.cfg && typeof parsed.cfg === "object") ? parsed.cfg : {};
-                cloudLlm.testCloudEndpoint(kind, cfgObj)
+                // [4.5.48] 把宿主 credentials 服务一并传入：③④ 复用 DSH 已配的 DeepSeek 凭据，
+                //   否则 testCloudEndpoint 只能看环境变量（而用户是在 DSH 设置里配的）。
+                cloudLlm.testCloudEndpoint(kind, { ...cfgObj, __credentials: HOST_CREDENTIALS })
                   .then((r) => reply(200, r))
                   .catch((e) => reply(500, { ok: false, message: String((e && e.message) || e) }));
               });

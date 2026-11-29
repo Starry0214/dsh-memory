@@ -163,5 +163,29 @@ const creds = (value) => ({ resolve: async () => (value == null ? null : { value
   ok(/fetch\(/.test(src) || /doFetch\(/.test(src), '10b 用 fetch 直调');
 }
 
+// ── 11. 探活（testCloudEndpoint）③④ 必须走宿主通道，不能要求填 endpoint/model ──
+{
+  const { testCloudEndpoint } = await import('../memtopic/src/cloud-llm-assist.mjs');
+  const http = await import('node:http');
+  const srv = http.createServer((req, res) => { req.on('data', () => {}); req.on('end', () => { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify({ choices: [{ message: { content: 'OK' } }] })); }); });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const port = srv.address().port;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (u, i) => origFetch(String(u).replace('https://api.deepseek.com', `http://127.0.0.1:${port}`), i);
+
+  const credsOk = { resolve: async () => ({ value: 'sk-test' }) };
+  for (const k of ['expansion', 'maintenance']) {
+    const r = await testCloudEndpoint(k, { enabled: true, __credentials: credsOk });
+    ok(r.ok === true, `11a ${k} 有凭据时探活成功（不要求填 endpoint/model）`, `ok=${r.ok} msg=${r.message}`);
+    ok(!/请先填写 endpoint/.test(r.message), `11b ${k} 不再报"请先填写 endpoint"`);
+  }
+  const r2 = await testCloudEndpoint('expansion', { enabled: true, __credentials: { resolve: async () => null } });
+  ok(r2.ok === false && r2.hasEnvKey === false, '11c 无凭据时明确报错');
+  ok(/未找到 DeepSeek 凭据/.test(r2.message), '11d 错误信息给出可操作指引', r2.message);
+
+  globalThis.fetch = origFetch;
+  srv.close();
+}
+
 console.log('\nopt-host-ai-selftest: ' + (fails.length ? (pass + ' PASS / ' + fails.length + ' FAIL') : 'ALL PASS (' + pass + ' 项)'));
 if (fails.length) console.log('FAIL: ' + fails.join(' | '));

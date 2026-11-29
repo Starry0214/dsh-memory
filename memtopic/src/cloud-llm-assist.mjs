@@ -369,12 +369,34 @@ export async function testCloudEndpoint(kind, rawCfg = {}) {
       } finally { clearTimeout(tm); }
     }
     if (k === 'expansion' || k === 'maintenance') {
+      // [4.5.48] ③④ 已收敛为"只给开关 + 复用 DSH 原生 DeepSeek"，不再有 endpoint/model 可填。
+      //   原判据 `!url || !cfg.model ⇒ 请先填写 endpoint 与 model` 对它们永远成立，
+      //   导致面板点「测试连通性」必然报错（真机实测 400）。
+      //   改为：走 callHostDeepSeek，真正打一次官方 /chat/completions。
       const cfg = k === 'expansion' ? normalizeExpansionCfg({ ...(rawCfg || {}), enabled: true }) : normalizeMaintLlmCfg({ ...(rawCfg || {}), enabled: true });
-      const url = resolveChatEndpoint(cfg);
-      if (!url || !cfg.model) return { ok: false, status: 400, latencyMs: Date.now() - t0, hasEnvKey: false, message: '请先填写 endpoint（完整地址）与 model' };
-      const apiKey = resolveEnvKey(cfg.apiKeyEnv);
-      const out = await postChatCompletion({ ...cfg, timeoutMs: Math.min(cfg.timeoutMs, 6000) }, [{ role: 'user', content: '回复 OK' }], { maxTokens: 8, temperature: 0 });
-      return { ok: !!out, status: out ? 200 : 0, latencyMs: Date.now() - t0, hasEnvKey: !!apiKey, message: out ? '模型连通正常' : '请求失败或超时（请检查 endpoint / model / 环境变量）' };
+      const out = await callHostDeepSeek(
+        { credentials: rawCfg && rawCfg.__credentials, env: (typeof process !== 'undefined' ? process.env : {}) },
+        { ...cfg, timeoutMs: Math.min(cfg.timeoutMs, 6000) },
+        [{ role: 'user', content: '回复 OK' }],
+        { maxTokens: 8, temperature: 0 },
+      );
+      if (out) return { ok: true, status: 200, latencyMs: Date.now() - t0, hasEnvKey: true, message: '模型连通正常（复用 DSH 已配的 DeepSeek 凭据）' };
+      // 区分"没凭据"与"请求失败"，让用户知道该去配 Key 还是查网络
+      let hasKey = false;
+      try {
+        const svc = rawCfg && rawCfg.__credentials;
+        if (svc && typeof svc.resolve === 'function') {
+          const hit = await svc.resolve(cfg.credentialRef);
+          hasKey = !!(hit && typeof hit.value === 'string' && hit.value.trim());
+        }
+        if (!hasKey) hasKey = !!String(((typeof process !== 'undefined' ? process.env : {}) || {})[cfg.credentialRef] || '').trim();
+      } catch { /* 忽略 */ }
+      return {
+        ok: false, status: 0, latencyMs: Date.now() - t0, hasEnvKey: hasKey,
+        message: hasKey
+          ? '请求失败或超时（请检查网络 / DeepSeek 服务状态）'
+          : '未找到 DeepSeek 凭据：请先在 DSH「设置 → 模型」里配一次，或设置环境变量 ' + cfg.credentialRef,
+      };
     }
     if (k === 'embedding') {
       const cfg = normalizeSemanticCfg({ ...(rawCfg || {}), enabled: true });
