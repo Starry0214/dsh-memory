@@ -63,13 +63,23 @@ const ok = (cond, name, detail) => {
   ok(/const GUIDE = \{/.test(src), '4c 有 GUIDE 逐项人话说明');
   // 每项必须回答「有什么用」「例子」「代价」「怎么配」
   for (const k of ['semanticSearch', 'reranker', 'queryExpansion', 'maintenanceLlm']) {
-    const seg = src.match(new RegExp('\\b' + k + ':\\s*\\{[\\s\\S]*?\\n\\t\\t\\t\\t\\},'));
+    // 只在 GUIDE 常量块内找（避免匹配到 L39 那行 store 初始值里的同名键）
+    const guideStart = src.indexOf('const GUIDE = {');
+    const guideEnd = src.indexOf('\n\t\t\t};', guideStart);
+    const guide = src.slice(guideStart, guideEnd);
+    const seg = guide.match(new RegExp('\\b' + k + ':\\s*\\{[\\s\\S]*?\\n\\t\\t\\t\\t\\},'));
     const body = seg ? seg[0] : '';
     const has = (f) => new RegExp('\\b' + f + ':').test(body);
-    ok(has('what') && has('example') && has('cost') && has('steps'),
-      `4d ${k} 含 what/example/cost/steps`, `what=${has('what')} example=${has('example')} cost=${has('cost')} steps=${has('steps')}`);
+    // hostAi 型（③④）只要求 what/example/cost（用户口径：只给开关，不填 endpoint/model）
+    const needSteps = k === 'semanticSearch' || k === 'reranker';
+    const coreOk = has('what') && has('example') && has('cost');
+    const stepsOk = needSteps ? has('steps') : has('hostAi');
+    ok(coreOk && stepsOk,
+      `4d ${k} 含 what/example/cost${needSteps ? '+steps' : '+hostAi'}`,
+      `what=${has('what')} example=${has('example')} cost=${has('cost')} steps=${has('steps')} hostAi=${has('hostAi')}`);
   }
-  ok(/不知道怎么配？点这里看 3 步/.test(src), '4e 有「怎么配」展开提示');
+  ok(/hostAi\s*\?/.test(src), '4e hostAi 型卡片走"只给开关"分支');
+  ok(/无需单独配置：直接复用你在 DSH 里已配好的 DeepSeek 凭据/.test(src), '4f 明示无需单独配置');
   ok(/填.*向量接口|通常以 \/embeddings 结尾/.test(src), '4f 地址输入框说明填什么');
   ok(/不是 Key 本身/.test(src), '4g Key 输入框明确「不是 Key 本身」');
   ok(/borderLeft: on \? "3px solid/.test(src), '4h 已启用卡片加绿色左边条');

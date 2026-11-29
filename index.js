@@ -9331,6 +9331,9 @@ function normalizeCfg(raw) {
   cfg.reranker = cloudRerank.normalizeRerankCfg(cfg.reranker);
   cfg.queryExpansion = cloudLlm.normalizeExpansionCfg(cfg.queryExpansion);
   cfg.maintenanceLlm = cloudLlm.normalizeMaintLlmCfg(cfg.maintenanceLlm);
+  // [4.5.47] maintenanceLlm 接入（原为"配了不生效"：模块与 UI 都有，但无任何业务代码调用）
+  //   用途：dream/整合时判断「新结论是否在更新同一事实」（judgeFactSupersede）；
+  //         未启用时沿用原正则/启发式判定，行为不变。
   return cfg;
 }
 
@@ -10264,14 +10267,28 @@ function topicDbRenderSearch(store, q, { budget = TOPICDB_SEARCH_BUDGET, brief =
   return out;
 }
 /**
+ * [4.5.47] 宿主 AI 通道依赖注入（用户口径：「只调 DSH 原生官方 DP 接口，只给用户开关」）
+ *
+ * 为什么用模块级变量：topicDbRenderSearchAsync / 判定链都是模块级纯函数，拿不到 ctx；
+ *   而 cordis 服务只能在 apply(ctx) 里 `ctx.get('credentials')` 取。
+ *   ⇒ apply 时把服务存进 HOST_CREDENTIALS，再由 HOST_AI_DEPS() 组装成调用依赖。
+ *
+ * 与 @local/dsh-batch-llm-v8 同款做法（它也是 ctx.get('credentials').resolve(ref) 然后直接 HTTP），
+ *   **不新开子代理** —— 一次 HTTP、几百 token、秒级返回。
+ */
+let HOST_CREDENTIALS = null;
+function HOST_AI_DEPS() {
+  return { credentials: HOST_CREDENTIALS, env: (typeof process !== "undefined" ? process.env : {}) };
+}
+
+/**
  * [4.5.46] 异步增强版检索渲染（仅由 async memory_search 调用；默认零额外开销）：
- *   1) 本地首轮 0 命中且开启 queryExpansion ⇒ 调云端轻量模型扩写 3-5 个检索词二次召回；
+ *   1) 本地首轮 0 命中且开启 queryExpansion ⇒ 调宿主 DeepSeek 扩写 3-5 个检索词二次召回；
  *   2) 命中 >=2 个主题且开启 reranker ⇒ 调云端 /rerank 精排（超时自动降级原序）。
  */
 async function topicDbRenderSearchAsync(store, q, { budget = TOPICDB_SEARCH_BUDGET, brief = false } = {}) {
   const rerankCfg = PLUGIN_CFG && PLUGIN_CFG.reranker;
-  const expCfg = PLUGIN_CFG && PLUGIN_CFG.queryExpansion;
-  const wantRerank = !!(rerankCfg && rerankCfg.enabled === true);
+  const expCfg = PLUGIN_CFG && PLUGIN_CFG.queryExpansion;  const wantRerank = !!(rerankCfg && rerankCfg.enabled === true);
   const wantExpand = !!(expCfg && expCfg.enabled === true);
   if (!wantRerank && !wantExpand) {
     return topicDbRenderSearch(store, q, { budget, brief });
@@ -10280,7 +10297,8 @@ async function topicDbRenderSearchAsync(store, q, { budget = TOPICDB_SEARCH_BUDG
   let res = topicDbSearchTopics(store, effectiveQ, { maxTopics: wantRerank ? 15 : 10 });
   if (!res.hits.length && wantExpand) {
     try {
-      const kws = await cloudLlm.expandZeroHitQuery(q, expCfg);
+      // [4.5.47] 走宿主 DeepSeek（复用 DSH 已配凭据，一次 HTTP，不开子代理）
+      const kws = await cloudLlm.expandZeroHitQueryViaHost(HOST_AI_DEPS(), expCfg, q);
       if (kws && kws.length) {
         effectiveQ = kws.join(" ");
         res = topicDbSearchTopics(store, effectiveQ, { maxTopics: wantRerank ? 15 : 10 });
@@ -15318,6 +15336,25 @@ export default {
   //   这里恢复成"顶层 inject + 直接注册"（这套配置已稳定运行数月）；可选注入代码保留作兜底，不影响行为。
   inject: ["fs", "timer", "commands", "skills"],   // [Lead 2026-10-30] 恢复 commands/skills（3.5.0 命令消失回归）
   apply(ctx, config) {
+    // [4.5.47] 取宿主 credentials 服务（供 zero-hit 改写 / dream 事实判定复用 DSH 已配的 DeepSeek Key）
+    try {
+      const credSvc = ctx.get("credentials");
+      if (credSvc && typeof credSvc.resolve === "function") {
+        HOST_CREDENTIALS = credSvc;
+        clog("[dsh-memory] 宿主 credentials 服务就绪：云端增强将复用 DSH 已配的 DeepSeek 凭据（零配置）");
+      } else {
+        // 服务还没注册（可选依赖）：延迟再取一次，仍失败则回落环境变量
+        setTimeout(() => {
+          try {
+            const s2 = ctx.get("credentials");
+            if (s2 && typeof s2.resolve === "function") HOST_CREDENTIALS = s2;
+          } catch (eL) { /* 忽略 */ }
+        }, 3000);
+        cwarn("[dsh-memory] 宿主 credentials 服务暂不可用：云端增强将回退 DEEPSEEK_API_KEY 环境变量");
+      }
+    } catch (eCred) {
+      cwarn("[dsh-memory] 取 credentials 服务异常（云端增强回落环境变量）：", (eCred && eCred.message) || String(eCred));
+    }
     // [task-49] 韧性改造：commands / skills 从**顶层 inject** 降为**动态可选注入** ——
     //   顶层 inject 缺失会让 cordis 把整个插件判 pending（工具集体消失）；改为回调式后"有则用、无则跳过"，
     //   缺失只由 compat 自检记 absent。命令注册走 compatCommand、skills 读取走 compatSkillsList（都带守卫）。

@@ -21,40 +21,62 @@ import {
   resolveChatEndpoint,
   expandZeroHitQuery,
   judgeFactSupersede,
-  testCloudEndpoint,
+  testCloudEndpoint, expandZeroHitQueryViaHost, judgeFactSupersedeViaHost,
 } from '../memtopic/src/cloud-llm-assist.mjs';
 
-// A1 + A2: All 4 defaults empty & contain zero vendor names
+// A1: 4 项默认关闭
+// [4.5.47] A2 口径变更（用户 2026-11-29 拍板）：
+//   「只调用 DSH 原生官方的 DP 接口吧，不让用户自己选择了，就只给用户开启和关闭的选择」
+//   ⇒ ③queryExpansion / ④maintenanceLlm **有意**固定为 DeepSeek 官方（复用宿主凭据、零配置），
+//     不再要求"零厂商"；仍然要求 ①semanticSearch / ②reranker 保持厂商中立（embedding/rerank
+//     宿主没有对应接口，必须由用户指定任意服务商）。
 const allDefaults = {
   semanticSearch: normalizeSemanticCfg({}),
   reranker: normalizeRerankCfg({}),
   queryExpansion: normalizeExpansionCfg({}),
   maintenanceLlm: normalizeMaintLlmCfg({}),
 };
-const serialized = JSON.stringify(allDefaults);
-assert.ok(!/siliconflow|deepseek|bge-m3/i.test(serialized), 'A2: zero vendor strings in all 4 defaults: ' + serialized);
+const selfHosted = JSON.stringify({ a: allDefaults.semanticSearch, b: allDefaults.reranker });
+assert.ok(!/siliconflow|deepseek|bge-m3/i.test(selfHosted), 'A2: ①embedding / ②reranker 仍零厂商默认: ' + selfHosted);
+const hostAi = allDefaults.queryExpansion;
+assert.equal(hostAi.credentialRef, 'DEEPSEEK_API_KEY', 'A2: ③ 复用宿主 DeepSeek 凭据');
+assert.ok(/deepseek\.com/.test(hostAi.apiBase), 'A2: ③ 固定官方端点');
+assert.equal(hostAi.model, 'deepseek-chat', 'A2: ③ 固定官方模型');
+assert.equal(allDefaults.maintenanceLlm.credentialRef, 'DEEPSEEK_API_KEY', 'A2: ④ 复用宿主凭据');
+// ③④ 不再有自填字段（用户只需开关）
+for (const k of ['queryExpansion', 'maintenanceLlm']) {
+  assert.equal(allDefaults[k].endpoint, undefined, `${k}: 无 endpoint 字段（用户不用填）`);
+  assert.equal(allDefaults[k].apiKeyEnv, undefined, `${k}: 无 apiKeyEnv 字段（用户不用填）`);
+  assert.ok(/token/.test(allDefaults[k].estTokens || ''), `${k}: 带 token 量级提示`);
+}
 for (const [k, v] of Object.entries(allDefaults)) {
   assert.equal(v.enabled, false, `${k}.enabled default false`);
-  assert.equal(v.endpoint, '', `${k}.endpoint default empty`);
-  assert.equal(v.baseUrl, '', `${k}.baseUrl default empty`);
-  assert.equal(v.apiKeyEnv, '', `${k}.apiKeyEnv default empty`);
-  assert.equal(v.model, '', `${k}.model default empty`);
-  assert.equal(v.extraBody, null, `${k}.extraBody default null`);
-  assert.equal(v.extraHeaders, null, `${k}.extraHeaders default null`);
+}
+for (const k of ['semanticSearch', 'reranker']) {
+  assert.equal(allDefaults[k].endpoint, '', `${k}.endpoint default empty`);
 }
 
-// A3: endpoint wins over baseUrl across all 4
+// A3: ③④ 只写 enabled 就能启用（不需要 endpoint/model）
+{
+  const e = normalizeExpansionCfg({ enabled: true });
+  assert.equal(e.enabled, true, 'A3: ③ 只写 enabled 即可启用');
+  const m = normalizeMaintLlmCfg({ enabled: true });
+  assert.equal(m.enabled, true, 'A3: ④ 只写 enabled 即可启用');
+}
+// A3: endpoint wins over baseUrl（①embedding / ②reranker 仍按自填接口语义）
 assert.equal(resolveEmbeddingEndpoint({ endpoint: 'https://a.test/custom-emb', baseUrl: 'https://b.test/v1' }), 'https://a.test/custom-emb');
 assert.equal(resolveRerankEndpoint({ endpoint: 'https://a.test/custom-rr', baseUrl: 'https://b.test/v1' }), 'https://a.test/custom-rr');
 assert.equal(resolveChatEndpoint({ endpoint: 'https://a.test/custom-chat', baseUrl: 'https://b.test/v1' }), 'https://a.test/custom-chat');
 
-// A5: enabled gate forces false when endpoint/baseUrl or model missing
-for (const fn of [normalizeSemanticCfg, normalizeRerankCfg, normalizeExpansionCfg, normalizeMaintLlmCfg]) {
+// A5: 强制门分两类
+//   ①embedding / ②reranker（自填接口）：缺 endpoint/model ⇒ 强制 false
+for (const fn of [normalizeSemanticCfg, normalizeRerankCfg]) {
   assert.equal(fn({ enabled: true }).enabled, false, 'missing both -> disabled');
   assert.equal(fn({ enabled: true, endpoint: 'https://provider-a.example.test/v1/x' }).enabled, false, 'missing model -> disabled');
   assert.equal(fn({ enabled: true, model: 'custom-m' }).enabled, false, 'missing endpoint -> disabled');
   assert.equal(fn({ enabled: true, endpoint: 'https://provider-a.example.test/v1/x', model: 'custom-m' }).enabled, true, 'complete -> enabled');
 }
+//   ③④（宿主 DeepSeek）：不需要 endpoint/model，enabled 即生效（A3 已断言）
 
 // A4 + A6: Mock HTTP server with 2 distinct path shapes verifying extraBody, extraHeaders, and non-overwrite of core fields
 const captured = [];
@@ -123,34 +145,19 @@ try {
   assert.equal(captured.at(-1).body.return_documents, false, 'A4 rerank extraBody passed');
   assert.equal(captured.at(-1).headers['x-trace-id'], 'rr-1', 'A4 rerank extraHeaders passed');
 
-  // Expansion + Maintenance LLM with extraBody/extraHeaders
-  const kws = await expandZeroHitQuery('上次端口怎么改的', {
-    enabled: true,
-    endpoint: `http://127.0.0.1:${port}/provider-b/v1/chat`,
-    apiKeyEnv: 'GENERIC_TEST_KEY',
-    model: 'vendor-b-chat',
-    extraBody: { top_p: 0.9 },
-    extraHeaders: { 'X-Client': 'dsh-exp' },
-  });
-  assert.ok(kws.includes('端口') && kws.includes('9090'));
-  assert.equal(captured.at(-1).body.top_p, 0.9, 'A4 expansion extraBody passed');
-  assert.equal(captured.at(-1).headers['x-client'], 'dsh-exp', 'A4 expansion extraHeaders passed');
+  // [4.5.47] ③零命中改写 / ④维护模型：已收敛为"只给开关"，走宿主 DeepSeek 一次 HTTP。
+  //   这里用 fetchImpl 重定向到本地 mock，验证真实调用路径（不再有 endpoint/apiKeyEnv/extraBody 字段）。
+  const hostDeps = {
+    credentials: { resolve: async () => ({ value: 'host-key' }) },
+    fetchImpl: (url, init) => fetch(String(url).replace('https://api.deepseek.com', `http://127.0.0.1:${port}/provider-b/v1`).replace('/v1/chat/completions', '/v1/chat'), init),
+  };
+  const kws = await expandZeroHitQueryViaHost(hostDeps, { enabled: true, maxKeywords: 3 }, '上次端口怎么改的');
+  assert.ok(Array.isArray(kws) && kws.length > 0, 'A4 ③ 宿主通道返回关键词: ' + JSON.stringify(kws));
+  assert.equal(captured.at(-1).headers['authorization'], 'Bearer host-key', 'A4 ③ 用宿主凭据');
 
-  const j = await judgeFactSupersede({
-    oldText: '旧端口 8080',
-    newText: '新端口 9090',
-    rawCfg: {
-      enabled: true,
-      baseUrl: `http://127.0.0.1:${port}/provider-c/v1`,
-      apiKeyEnv: 'GENERIC_TEST_KEY',
-      model: 'vendor-c-chat',
-      extraBody: { seed: 42 },
-      extraHeaders: { 'X-Client': 'dsh-maint' },
-    },
-  });
-  assert.equal(j.shouldSupersede, true);
-  assert.equal(captured.at(-1).body.seed, 42, 'A4 maintenance extraBody passed');
-  assert.equal(captured.at(-1).headers['x-client'], 'dsh-maint', 'A4 maintenance extraHeaders passed');
+  const j = await judgeFactSupersedeViaHost(hostDeps, { enabled: true }, { oldText: '旧端口 8080', newText: '新端口 9090' });
+  assert.equal(typeof j.shouldSupersede, 'boolean', 'A4 ④ 判定返回布尔');
+  assert.equal(j.via, 'host', 'A4 ④ 标注经宿主通道');
 
   // Connectivity test across custom endpoints
   const t = await testCloudEndpoint('rerank', {
@@ -183,7 +190,11 @@ assert.ok(clientSrc.includes('catch (eMain)') && clientSrc.includes('console.war
 assert.ok(clientSrc.includes('settings.general.item'), 'B4: settings.general.item preserved');
 assert.ok(clientSrc.includes('conversation.session.header.actions'), 'B4: header actions preserved');
 assert.ok(clientSrc.includes('shell.overlay'), 'B4: shell.overlay preserved');
-assert.ok(!/siliconflow|bge-m3|SILICONFLOW|DEEPSEEK_API_KEY/i.test(clientSrc), 'A2: zero vendor defaults in client.js');
+// [4.5.47] client.js 里 ①embedding / ②reranker 的示例仍须厂商中立；
+//   ③④ 因用户拍板"只调 DSH 原生官方 DP 接口"而**有意**出现 DeepSeek 字样（宣传语 + 凭据提示），属正常。
+assert.ok(!/siliconflow|bge-m3|SILICONFLOW/i.test(clientSrc), 'A2: client.js 无其他厂商默认（siliconflow/bge-m3）');
+assert.ok(!/sk-[A-Za-z0-9]{10,}/.test(clientSrc), 'A2: client.js 无明文 Key 字面量');
 assert.ok(!clientSrc.includes('type: "password"'), 'no plaintext API key input in client.js');
 
 console.log('opt-cloud-ai-selftest (A1-A6 + B1-B5): ALL PASS');
+

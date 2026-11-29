@@ -7,30 +7,59 @@
 import { normalizeRerankCfg, resolveRerankEndpoint, resolveEnvKey } from './cloud-rerank.mjs';
 import { normalizeSemanticCfg, resolveEmbeddingEndpoint } from './semantic-ollama.mjs';
 
-export const DEFAULT_EXPANSION_CFG = Object.freeze({
+// [4.5.47] 用户口径：「只想给用户开启和关闭的选择」⇒ 配置面收敛到 enabled（+ 极少数可调项）。
+//   凭据复用 DSH 已配的 DeepSeek Key（ctx.get('credentials')），端点/模型固定官方默认，
+//   用户不需要也不应该填 endpoint / apiKeyEnv / model。
+//   保留 hostModel/apiBase/model 作为高级覆盖（默认空，面板不暴露），便于将来换模型。
+const HOST_AI_DEFAULT = Object.freeze({
   enabled: false,
-  protocol: 'openai-compatible',
-  endpoint: '',
-  baseUrl: '',
-  apiKeyEnv: '',
-  model: '',
-  extraBody: null,
-  extraHeaders: null,
-  timeoutMs: 2000,
+  credentialRef: 'DEEPSEEK_API_KEY',   // 与 @local/dsh-batch-llm-v8 同款 ref，复用同一份宿主凭据
+  apiBase: 'https://api.deepseek.com',
+  model: 'deepseek-chat',
+  timeoutMs: 8000,
+  /** 仅用于面板提示：单次调用的 token 量级 */
+  estTokens: '约 100~400 tokens/次',
+});
+
+export const DEFAULT_EXPANSION_CFG = Object.freeze({
+  ...HOST_AI_DEFAULT,
+  timeoutMs: 5000,
   maxKeywords: 5,
 });
 
 export const DEFAULT_MAINT_LLM_CFG = Object.freeze({
-  enabled: false,
-  protocol: 'openai-compatible',
-  endpoint: '',
-  baseUrl: '',
-  apiKeyEnv: '',
-  model: '',
-  extraBody: null,
-  extraHeaders: null,
+  ...HOST_AI_DEFAULT,
   timeoutMs: 15000,
 });
+
+/**
+ * [4.5.47] 归一化：从「用户填 endpoint/model/key」简化为「只有 enabled」。
+ *   仍然容忍旧配置里的 endpoint/apiKeyEnv/model 字段（向后兼容，不报错、不生效），
+ *   但**不再强制要求**它们 —— 凭据与端点都由宿主提供。
+ */
+function normalizeHostAi(raw, dflt) {
+  const n = { ...dflt };
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    if (typeof raw.enabled === 'boolean') n.enabled = raw.enabled;
+    if (typeof raw.credentialRef === 'string' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(raw.credentialRef.trim())) n.credentialRef = raw.credentialRef.trim();
+    if (typeof raw.apiBase === 'string' && /^https?:\/\/.+/.test(raw.apiBase.trim())) n.apiBase = raw.apiBase.trim().replace(/\/+$/, '');
+    if (typeof raw.model === 'string' && raw.model.trim()) n.model = raw.model.trim();
+    const t = Number(raw.timeoutMs);
+    if (Number.isFinite(t) && t >= 300 && t <= 60000) n.timeoutMs = Math.round(t);
+  }
+  return n;
+}
+
+export function normalizeExpansionCfg(raw) {
+  const n = normalizeHostAi(raw, DEFAULT_EXPANSION_CFG);
+  const k = Number(raw && raw.maxKeywords);
+  if (Number.isFinite(k) && k >= 2 && k <= 10) n.maxKeywords = Math.round(k);
+  return n;
+}
+
+export function normalizeMaintLlmCfg(raw) {
+  return normalizeHostAi(raw, DEFAULT_MAINT_LLM_CFG);
+}
 
 function sanitizePlainObj(v) {
   if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
@@ -49,32 +78,119 @@ export function resolveChatEndpoint(cfg = {}) {
   return `${base}/chat/completions`;
 }
 
-function normChatBase(raw, dflt) {
-  const norm = { ...dflt };
-  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
-    if (typeof raw.enabled === 'boolean') norm.enabled = raw.enabled;
-    if (typeof raw.endpoint === 'string' && /^https?:\/\/.+/.test(raw.endpoint.trim())) norm.endpoint = raw.endpoint.trim();
-    if (typeof raw.baseUrl === 'string' && /^https?:\/\/.+/.test(raw.baseUrl.trim())) norm.baseUrl = raw.baseUrl.trim().replace(/\/+$/, '');
-    if (typeof raw.apiKeyEnv === 'string' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(raw.apiKeyEnv.trim())) norm.apiKeyEnv = raw.apiKeyEnv.trim();
-    if (typeof raw.model === 'string' && raw.model.trim()) norm.model = raw.model.trim();
-    norm.extraBody = sanitizePlainObj(raw.extraBody);
-    norm.extraHeaders = sanitizePlainObj(raw.extraHeaders);
-    const t = Number(raw.timeoutMs);
-    if (Number.isFinite(t) && t >= 300 && t <= 60000) norm.timeoutMs = Math.round(t);
+
+/**
+ * [4.5.47] DSH 原生 DeepSeek 直调 —— 用户 2026-11-29 拍板：
+ *   「那就再简化一下，只调用 dsh 原生官方的 dp 接口吧，不让用户自己选择了，就只给用户开启和关闭的选择」
+ *
+ * 设计要点（对照 @local/dsh-batch-llm-v8 的成熟做法，**不新开子代理**，就是一次 HTTP）：
+ *   1) 凭据复用宿主：`ctx.get('credentials').resolve(ref)`，回退 `process.env[ref]`
+ *      —— 用户在 DSH 设置里配过一次 DeepSeek Key，这里直接可用，零配置。
+ *   2) 端点固定官方：默认 https://api.deepseek.com，模型默认 deepseek-chat。
+ *   3) 短提示 + 小 max_tokens：单次约 100~400 tokens。
+ *   4) 任何失败一律返回 null（调用方静默回落本地启发式），绝不阻塞主流程。
+ *
+ * @param {object} deps   { credentials?: {resolve}, env?: object, fetchImpl?: Function }
+ * @param {object} cfg    { provider:'deepseek', credentialRef, apiBase, model, timeoutMs, ... }
+ * @param {Array}  messages  标准 chat messages
+ * @param {object} opts   { maxTokens, temperature }
+ * @returns {Promise<string|null>}
+ */
+export async function callHostDeepSeek(deps, cfg = {}, messages, opts = {}) {
+  const d = deps || {};
+  // [4.5.47] 总开关：未启用时一次请求都不发、一个 token 都不花（面板关闭 = 真零开销）
+  if (!cfg || cfg.enabled !== true) return null;
+  if (!Array.isArray(messages) || !messages.length) return null;
+  const ref = String((cfg && cfg.credentialRef) || 'DEEPSEEK_API_KEY').trim() || 'DEEPSEEK_API_KEY';
+  const apiBase = String((cfg && cfg.apiBase) || 'https://api.deepseek.com').replace(/\/+$/, '');
+  const model = String((cfg && cfg.model) || 'deepseek-chat').trim() || 'deepseek-chat';
+  const timeoutMs = Math.max(300, Number(cfg && cfg.timeoutMs) || 8000);
+  const maxTokens = Math.max(8, Number(opts.maxTokens) || 128);
+  const temperature = Number.isFinite(Number(opts.temperature)) ? Number(opts.temperature) : 0;
+
+  // ① 取 key：宿主 credentials 服务优先（用户已在 DSH 设置里配过），再回退环境变量
+  let apiKey = '';
+  try {
+    const svc = d.credentials;
+    if (svc && typeof svc.resolve === 'function') {
+      const hit = await svc.resolve(ref);
+      if (hit && typeof hit.value === 'string' && hit.value.trim()) apiKey = hit.value.trim();
+    }
+  } catch { /* 忽略，回退环境变量 */ }
+  if (!apiKey) {
+    const env = d.env || (typeof process !== 'undefined' ? process.env : {}) || {};
+    const v = env[ref];
+    if (typeof v === 'string' && v.trim()) apiKey = v.trim();
   }
-  if (norm.enabled && (!resolveChatEndpoint(norm) || !norm.model)) norm.enabled = false;
-  return norm;
+  if (!apiKey) return null;   // 没配 Key ⇒ 静默不可用（UI 会提示"未配置 DSH 的 DeepSeek 凭据"）
+
+  const doFetch = d.fetchImpl || (typeof fetch === 'function' ? fetch : null);
+  if (!doFetch) return null;
+
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await doFetch(`${apiBase}/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${apiKey}` },
+      body: JSON.stringify({ model, messages, max_tokens: maxTokens, temperature, stream: false }),
+      signal: ctrl.signal,
+    });
+    if (!res || !res.ok) return null;
+    const data = await res.json();
+    const content = data && data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content;
+    return typeof content === 'string' ? content.trim() : null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
-export function normalizeExpansionCfg(raw) {
-  const norm = normChatBase(raw, DEFAULT_EXPANSION_CFG);
-  const k = Number(raw && raw.maxKeywords);
-  if (Number.isFinite(k) && k >= 2 && k <= 10) norm.maxKeywords = Math.round(k);
-  return norm;
+/**
+ * [4.5.47] 判断「新结论是否在更新/纠正旧结论的同一事实」——由宿主 DeepSeek 完成。
+ *   返回 { shouldSupersede:boolean, reason:string, via:'host'|'disabled'|'error' }
+ *   未启用 / 无凭据 / 失败 ⇒ shouldSupersede=false（调用方沿用原启发式，行为不变）。
+ */
+export async function judgeFactSupersedeViaHost(deps, cfg, { oldText, newText } = {}) {
+  const o = String(oldText || '').trim().slice(0, 300);
+  const n = String(newText || '').trim().slice(0, 300);
+  if (!cfg || cfg.enabled !== true || !o || !n) return { shouldSupersede: false, reason: 'disabled' };
+  const reply = await callHostDeepSeek(deps, cfg, [
+    {
+      role: 'system',
+      content: '判断「新结论」是否在更新或纠正「旧结论」所描述的同一事实（如端口、路径、版本、方案变更）。只输出 JSON：{"shouldSupersede":true/false,"reason":"简短理由"}',
+    },
+    { role: 'user', content: `旧结论：${o}\n新结论：${n}` },
+  ], { maxTokens: 96, temperature: 0 });
+  if (!reply) return { shouldSupersede: false, reason: 'error' };
+  try {
+    const a = reply.indexOf('{');
+    const b = reply.lastIndexOf('}');
+    if (a < 0 || b <= a) return { shouldSupersede: false, reason: 'error' };
+    const v = JSON.parse(reply.slice(a, b + 1));
+    return { shouldSupersede: v && v.shouldSupersede === true, reason: String((v && v.reason) || '').slice(0, 120), via: 'host' };
+  } catch {
+    return { shouldSupersede: false, reason: 'error' };
+  }
 }
 
-export function normalizeMaintLlmCfg(raw) {
-  return normChatBase(raw, DEFAULT_MAINT_LLM_CFG);
+/**
+ * [4.5.47] 零命中改写 ——由宿主 DeepSeek 完成（同样是一次 HTTP，不开子代理）。
+ */
+export async function expandZeroHitQueryViaHost(deps, cfg, query) {
+  const q = String(query || '').trim();
+  if (!cfg || cfg.enabled !== true || !q) return [];
+  const maxKeywords = Math.max(2, Math.min(10, Number(cfg.maxKeywords) || 5));
+  const text = await callHostDeepSeek(deps, cfg, [
+    {
+      role: 'system',
+      content: `你是记忆检索关键词提取器。将用户口语问题改写为 ${maxKeywords} 个最可能出现在技术/项目笔记中的简短中文或英文关键词。只输出 JSON 数组，如 ["关键词1","关键词2"]，不要任何解释。`,
+    },
+    { role: 'user', content: q.slice(0, 300) },
+  ], { maxTokens: 64, temperature: 0 });
+  if (!text) return [];
+  return parseKeywordList(text, maxKeywords);
 }
 
 async function postChatCompletion(cfg, messages, { maxTokens = 128, temperature = 0 } = {}) {

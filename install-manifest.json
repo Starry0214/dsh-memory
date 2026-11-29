@@ -1,6 +1,6 @@
 {
   "version": "4.5.46",
-  "generatedAt": "2026-11-29T05:26:57.662Z",
+  "generatedAt": "2026-11-29T06:09:02.560Z",
   "files": [
     {
       "path": "AGENTS.template.md",
@@ -9,8 +9,8 @@
     },
     {
       "path": "client/lib/client.js",
-      "bytes": 79658,
-      "sha256": "6aeb0fc650833f901b329d4ccfd0f1a0ffe0385f701809354faa73ba28beaf50"
+      "bytes": 80748,
+      "sha256": "f6a1b05a40196983a0777ff0700e338e010031b2e33f3b88401fb8839f558e1e"
     },
     {
       "path": "client/lib/index.js",
@@ -24,8 +24,8 @@
     },
     {
       "path": "index.js",
-      "bytes": 1869292,
-      "sha256": "9821d4344ddc50dbcc2c3975a4f12277fa9c59c6b9977cc13513c3098dedfd59"
+      "bytes": 1871548,
+      "sha256": "a3c02334780f0775c65225d7eeb54a441af78ad64047703ec70c68b72141cefa"
     },
     {
       "path": "memtopic/src/backend-ledger.mjs",
@@ -39,8 +39,8 @@
     },
     {
       "path": "memtopic/src/cloud-llm-assist.mjs",
-      "bytes": 14600,
-      "sha256": "33af76403826a207066215bf4246bee9e58ed1d6acf40164a005c8411477ecb1"
+      "bytes": 21165,
+      "sha256": "fe64fe938ebff65a86541e736c2ac327cc332729a46f4bebfb00eaa2cb2433da"
     },
     {
       "path": "memtopic/src/cloud-rerank.mjs",
@@ -171,7 +171,7 @@
   ],
   "zip": {
     "name": "dsh-memory-4.5.46.zip",
-    "bytes": 1722118,
-    "sha256": "15f6301b7f0733d87ac01598a8173401b9d04053279c176899d8d95fc3159124"
+    "bytes": 1725396,
+    "sha256": "d06b9b38699b2b76aa1ecb5aa27e096ecbcbc840807e0b8d48fccefab5e1e749"
   }
 }

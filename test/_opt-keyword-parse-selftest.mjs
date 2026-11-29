@@ -1,7 +1,7 @@
 // test/_opt-keyword-parse-selftest.mjs —— parseKeywordList 对 LLM 各种返回格式的稳健性
 // 背景：原实现只做 split(/[\s,，、;；\n]+/)，遇 JSON 会把 `["故障"` 这类碎片当关键词
 //   （实测得到 ["[\"故障\"", "\"排查\""]）。本测试锁定所有降级路径。
-import { parseKeywordList, expandZeroHitQuery } from '../memtopic/src/cloud-llm-assist.mjs';
+import { parseKeywordList, expandZeroHitQueryViaHost } from '../memtopic/src/cloud-llm-assist.mjs';
 import http from 'node:http';
 
 let pass = 0;
@@ -81,12 +81,19 @@ await new Promise((r) => server.listen(0, '127.0.0.1', r));
 const base = `http://127.0.0.1:${server.address().port}`;
 for (const c of cases) {
   curReply = c.reply;
-  const r = await expandZeroHitQuery('用户问题', {
-    enabled: true, endpoint: `${base}/v1/chat/completions`, model: 'm', maxKeywords: 5,
-  });
+  // [4.5.47] 走宿主 DeepSeek 通道；fetchImpl 指向本地 mock server（验证的是一次 HTTP 调用路径）
+  const r = await expandZeroHitQueryViaHost(
+    {
+      credentials: { resolve: async () => ({ value: 'sk-test' }) },
+      fetchImpl: (url, init) => fetch(String(url).replace('https://api.deepseek.com', base), init),
+    },
+    { enabled: true, maxKeywords: 5 },
+    '用户问题',
+  );
   eq(r, c.expect, c.name);
 }
 server.close();
 
 console.log('\nopt-keyword-parse-selftest: ' + (fails.length ? (pass + ' PASS / ' + fails.length + ' FAIL') : 'ALL PASS (' + pass + ' 项)'));
 if (fails.length) console.log('FAIL 清单：\n- ' + fails.join('\n- '));
+

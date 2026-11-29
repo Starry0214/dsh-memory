@@ -171,43 +171,62 @@ window.__ModuleLoader__.load({
 						react.createElement("span", { style: { fontSize: "10px", color: "var(--dsw-alias-label-tertiary)" } }, on ? "已开" : "关闭")
 					)
 				),
-				// ⑤ 三步配置提示（默认收起，勾选后自动提示）
-				react.createElement("div", null,
-					react.createElement("span", {
-						style: { fontSize: "11.5px", color: "var(--dsw-alias-link, #3b82f6)", cursor: "pointer", userSelect: "none" },
-						onClick: () => setShowSteps(!showSteps)
-					}, showSteps ? "配置步骤 ▲" : "不知道怎么配？点这里看 3 步 →"),
-					showSteps ? react.createElement("ol", {
-						style: { margin: "6px 0 0", paddingLeft: "18px", fontSize: "11.5px", color: "var(--dsw-alias-label-secondary, var(--dsw-alias-label-tertiary))", lineHeight: "19px" }
-					}, (g.steps || []).map((s, i) => react.createElement("li", { key: i, style: { marginBottom: "2px" } }, s))) : null
-				),
-				// ⑥ 输入区
-				react.createElement("div", { style: { display: "flex", flexDirection: "column", gap: "7px", marginTop: "2px" } },
-					field("服务地址", "完整 URL", react.createElement("input", {
-						type: "text", value: String(v.endpoint || v.baseUrl || ""),
-						placeholder: "https://your-provider.example.com" + (g.epHint || "/v1/..."),
-						style: inputStyle,
-						onChange: (e) => onField("endpoint", e.target.value)
-					})),
-					field("Key 变量名", "不是 Key 本身", react.createElement("input", {
-						type: "text", value: String(v.apiKeyEnv || ""),
-						placeholder: "如 MY_API_KEY（先在系统里设该环境变量）",
-						style: inputStyle,
-						onChange: (e) => onField("apiKeyEnv", e.target.value)
-					})),
-					field("模型名", "服务商给的", react.createElement("input", {
-						type: "text", value: String(v.model || ""),
-						placeholder: g.modelHint || "模型名",
-						style: inputStyle,
-						onChange: (e) => onField("model", e.target.value)
-					}))
-				),
-				// ⑦ 操作行
-				react.createElement("div", { style: { display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap", marginTop: "2px" } },
-					react.createElement("button", { type: "button", style: btnStyle, onClick: onSave }, "保存"),
-					react.createElement("button", { type: "button", style: btnStyle, onClick: onTest }, "测试连通性"),
-					feedback ? react.createElement("span", { style: Object.assign({}, descStyle, { fontSize: "11.5px" }) }, feedback) : null
-				)
+				// ⑤ 配置区：hostAi 型（复用 DSH 原生 DeepSeek）只给开关，不要求填任何东西
+				g.hostAi
+					? react.createElement("div", { style: { display: "flex", flexDirection: "column", gap: "6px" } },
+						// 凭据状态提示（模拟：有 DEEPSEEK_API_KEY 就能用）
+						react.createElement("div", {
+							style: { fontSize: "11.5px", lineHeight: "18px", padding: "8px 10px", borderRadius: "8px",
+								background: "var(--dsw-alias-bg-base, transparent)",
+								border: "1px dashed var(--dsw-alias-border-l2)",
+								color: "var(--dsw-alias-label-secondary, var(--dsw-alias-label-tertiary))" }
+						},
+							"无需单独配置：直接复用你在 DSH 里已配好的 DeepSeek 凭据（官方接口），勾选开关即生效。",
+							react.createElement("br", null),
+							"若未生效，说明 DSH 侧还没配 DeepSeek Key —— 去「设置 → 模型」配一次即可，此处不用重复填。"
+						),
+						react.createElement("div", { style: { display: "flex", alignItems: "center", gap: "8px" } },
+							react.createElement("button", { type: "button", style: btnStyle, onClick: onSave }, "保存"),
+							react.createElement("button", { type: "button", style: btnStyle, onClick: onTest }, "测试连通性"),
+							feedback ? react.createElement("span", { style: Object.assign({}, descStyle, { fontSize: "11.5px" }) }, feedback) : null
+						)
+					)
+					: react.createElement("div", { style: { display: "flex", flexDirection: "column", gap: "7px", marginTop: "2px" } },
+						// ⑤'-1 三步配置提示（仅自填接口型需要）
+						(g.steps && g.steps.length) ? react.createElement("div", null,
+							react.createElement("span", {
+								style: { fontSize: "11.5px", color: "var(--dsw-alias-link, #3b82f6)", cursor: "pointer", userSelect: "none" },
+								onClick: () => setShowSteps(!showSteps)
+							}, showSteps ? "配置步骤 ▲" : "不知道怎么配？点这里看 3 步 →"),
+							showSteps ? react.createElement("ol", {
+								style: { margin: "6px 0 0", paddingLeft: "18px", fontSize: "11.5px", color: "var(--dsw-alias-label-secondary, var(--dsw-alias-label-tertiary))", lineHeight: "19px" }
+							}, g.steps.map((s, i) => react.createElement("li", { key: i, style: { marginBottom: "2px" } }, s))) : null
+						) : null,
+						field("服务地址", "完整 URL", react.createElement("input", {
+							type: "text", value: String(v.endpoint || v.baseUrl || ""),
+							placeholder: "https://your-provider.example.com" + (g.epHint || "/v1/..."),
+							style: inputStyle,
+							onChange: (e) => onField("endpoint", e.target.value)
+						})),
+						field("Key 变量名", "不是 Key 本身", react.createElement("input", {
+							type: "text", value: String(v.apiKeyEnv || ""),
+							placeholder: "如 MY_API_KEY（先在系统里设该环境变量）",
+							style: inputStyle,
+							onChange: (e) => onField("apiKeyEnv", e.target.value)
+						})),
+						field("模型名", "服务商给的", react.createElement("input", {
+							type: "text", value: String(v.model || ""),
+							placeholder: g.modelHint || "模型名",
+							style: inputStyle,
+							onChange: (e) => onField("model", e.target.value)
+						})),
+						// 操作行
+						react.createElement("div", { style: { display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap", marginTop: "2px" } },
+							react.createElement("button", { type: "button", style: btnStyle, onClick: onSave }, "保存"),
+							react.createElement("button", { type: "button", style: btnStyle, onClick: onTest }, "测试连通性"),
+							feedback ? react.createElement("span", { style: Object.assign({}, descStyle, { fontSize: "11.5px" }) }, feedback) : null
+						)
+					)
 			);
 		}
 
@@ -314,30 +333,20 @@ window.__ModuleLoader__.load({
 				queryExpansion: {
 					no: "③",
 					title: "零命中改写",
-					what: "**搜不到结果时**，让 AI 换个说法再搜一次",
+					what: "搜不到结果时，让 AI 换个说法再搜一次",
 					example: "搜「上传失败」没结果 → 自动改写成「推送 报错 500」重搜",
-					cost: "用 1 个对话模型 · 只在完全搜不到时才调用（平时零开销）",
-					steps: [
-						"填入对话接口地址（通常以 /chat/completions 结尾）",
-						"填入存放 Key 的环境变量名",
-						"填入对话模型名 → 保存 → 测试",
-					],
-					epHint: "…/v1/chat/completions",
-					modelHint: "如 qwen-plus、deepseek-chat",
+					cost: "约 100~400 tokens/次 · 只在完全搜不到时才调用（平时零开销）",
+					// [4.5.47] 用户口径「只给开启和关闭的选择」：这两项走 DSH 原生 DeepSeek，
+					//   复用 DSH 已配好的凭据，**不需要**填 endpoint / Key / 模型名。
+					hostAi: true,
 				},
 				maintenanceLlm: {
 					no: "④",
 					title: "后台维护模型",
-					what: "dream 整合时，用这个模型判断「新旧结论是不是同一件事」",
-					example: "「端口从 8080 改到 9090」→ 判定为新旧替代，自动合并",
-					cost: "用 1 个对话模型 · 纯后台，不影响对话速度",
-					steps: [
-						"填入对话接口地址（通常以 /chat/completions 结尾）",
-						"填入存放 Key 的环境变量名",
-						"填入对话模型名 → 保存 → 测试",
-					],
-					epHint: "…/v1/chat/completions",
-					modelHint: "可用便宜的小模型，如 qwen-turbo",
+					what: "dream 整合时判断「新旧结论是不是同一件事」",
+					example: "「端口从 8080 改到 9090」→ 判为新旧替代，自动合并",
+					cost: "约 100~400 tokens/次 · 纯后台，不影响对话速度",
+					hostAi: true,
 				},
 			};
 
