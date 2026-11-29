@@ -31,18 +31,24 @@ function sanitizePlainObj(v) {
 }
 
 /**
- * [4.5.48] 与 embedding 同口径：填基地址自动补 `/rerank`，填完整端点则原样用。
- *   （用户实测：不填全路径就 404 —— 不该让用户去理解 endpoint 与 baseUrl 的差别）
+ * [4.5.48] endpoint 解析。三种情况：
+ *   1) 已是完整端点（含 /rerank 或 DashScope 的 /services/rerank/...）⇒ 原样用
+ *   2) 基地址（如 https://api.siliconflow.cn/v1）⇒ 补 /rerank
+ *   3) 空 ⇒ 从 baseUrl 补
+ *   用户实测 404 教训：填 .../compatible-mode/v1 时补 /rerank 得到 404，因为那个入口没有 rerank；
+ *   DashScope 的真实路径完全不同（/api/v1/services/rerank/text-rerank/text-rerank），必须让用户填全。
  */
 export function resolveRerankEndpoint(cfg = {}) {
   const ep = typeof cfg.endpoint === 'string' ? cfg.endpoint.trim() : '';
   if (ep) {
     const noSlash = ep.replace(/\/+$/, '');
-    if (/\/rerank$/i.test(noSlash)) return noSlash;
+    // DashScope 完整路径 / OpenAI 兼容完整路径 ⇒ 原样
+    if (/\/services\/rerank\//i.test(noSlash) || /\/rerank$/i.test(noSlash)) return noSlash;
     return noSlash + '/rerank';
   }
   const base = typeof cfg.baseUrl === 'string' ? cfg.baseUrl.trim().replace(/\/+$/, '') : '';
   if (!base) return '';
+  if (/\/services\/rerank\//i.test(base) || /\/rerank$/i.test(base)) return base;
   return `${base}/rerank`;
 }
 
@@ -65,17 +71,88 @@ export function normalizeRerankCfg(raw) {
   return norm;
 }
 
-export function resolveEnvKey(apiKeyEnv) {
+export function resolveEnvKey(apiKeyEnv, deps) {
   const name = String(apiKeyEnv || '').trim();
-  if (!name || typeof process === 'undefined' || !process.env) return '';
-  return String(process.env[name] || '').trim();
+  if (!name) return '';
+  // [4.5.48] 支持宿主凭据服务（同步拿不到，故仅在 async 路径用 resolveRerankKey）
+  if (typeof process !== 'undefined' && process.env) {
+    const fromEnv = String(process.env[name] || '').trim();
+    if (fromEnv) return fromEnv;
+  }
+  return '';
 }
 
-export async function fetchCloudRerank(query, documents, rawCfg = {}) {
+/**
+ * [4.5.48] 异步解析 Key：宿主凭据库优先（用户口径「是要 key，我们自动去设置系统参数」）。
+ *   顺序：deps.credentials.resolve(name) → process.env[name]
+ */
+export async function resolveRerankKey(apiKeyEnv, deps) {
+  const name = String(apiKeyEnv || '').trim();
+  if (!name) return '';
+  try {
+    const svc = deps && deps.credentials;
+    if (svc && typeof svc.resolve === 'function') {
+      const hit = await svc.resolve(name);
+      if (hit && typeof hit.value === 'string' && hit.value.trim()) return hit.value.trim();
+    }
+  } catch { /* 回退环境变量 */ }
+  if (typeof process !== 'undefined' && process.env) {
+    return String(process.env[name] || '').trim();
+  }
+  return '';
+}
+
+/**
+ * [4.5.48] 识别协议：DashScope 原生 rerank 与 OpenAI 兼容 rerank 的**请求体与响应结构都不同**。
+ *   实测证据（2026-11-29，用户提供 + 真机验证）：
+ *     POST https://maas.qianwenaiapi.com/api/v1/services/rerank/text-rerank/text-rerank
+ *     body { model, input:{query, documents}, parameters:{top_n, return_documents} }
+ *     resp { output:{ results:[{index, relevance_score, document}] }, usage, request_id }
+ *   而 OpenAI 兼容风格（硅基流动/Jina/Cohere）是：
+ *     body { model, query, documents, top_n }
+ *     resp { results:[{index, relevance_score}] }
+ *   旧实现只支持后者 ⇒ 对 DashScope 端点必然失败（即使路径填对了）。
+ */
+function detectRerankProtocol(cfg) {
+  const p = String((cfg && cfg.protocol) || '').toLowerCase();
+  if (p === 'dashscope') return 'dashscope';
+  const u = String((cfg && cfg.endpoint) || cfg && cfg.baseUrl || '').toLowerCase();
+  // 自动识别：路径含 services/rerank 或域名是 dashscope/aliyuncs
+  if (/\/services\/rerank\//.test(u) || /dashscope|aliyuncs\.com/.test(u)) return 'dashscope';
+  return 'openai';
+}
+
+/** 按协议组装请求体 */
+function buildRerankBody(cfg, proto, query, documents) {
+  const docs = documents.map((d) => String(d || '').slice(0, 600));
+  const topN = Math.min(cfg.topN, docs.length);
+  if (proto === 'dashscope') {
+    const core = {
+      model: cfg.model,
+      input: { query: String(query), documents: docs },
+      parameters: { top_n: topN, return_documents: false },
+    };
+    return cfg.extraBody ? { ...cfg.extraBody, ...core, input: { ...(cfg.extraBody.input || {}), ...core.input }, parameters: { ...(cfg.extraBody.parameters || {}), ...core.parameters } } : core;
+  }
+  const core = { model: cfg.model, query: String(query), documents: docs, top_n: topN };
+  return cfg.extraBody ? { ...cfg.extraBody, ...core } : core;
+}
+
+/** 按协议取出 results 数组 */
+function pickResults(data, proto) {
+  if (!data) return null;
+  if (proto === 'dashscope') {
+    const out = data.output || {};
+    return Array.isArray(out.results) ? out.results : null;
+  }
+  return Array.isArray(data.results) ? data.results : null;
+}
+
+export async function fetchCloudRerank(query, documents, rawCfg = {}, deps = {}) {
   const cfg = normalizeRerankCfg(rawCfg);
   const url = resolveRerankEndpoint(cfg);
   if (!cfg.enabled || !url || !cfg.model || !query || !Array.isArray(documents) || documents.length < 2) return null;
-  const apiKey = resolveEnvKey(cfg.apiKeyEnv);
+  const apiKey = await resolveRerankKey(cfg.apiKeyEnv, deps);
   const headers = { 'content-type': 'application/json' };
   if (apiKey) headers.authorization = `Bearer ${apiKey}`;
   if (cfg.extraHeaders) {
@@ -83,20 +160,15 @@ export async function fetchCloudRerank(query, documents, rawCfg = {}) {
       if (v != null) headers[k.toLowerCase()] = String(v);
     }
   }
-  const coreBody = {
-    model: cfg.model,
-    query: String(query),
-    documents: documents.map((d) => String(d || '').slice(0, 600)),
-    top_n: Math.min(cfg.topN, documents.length),
-  };
-  const body = cfg.extraBody ? { ...cfg.extraBody, ...coreBody } : coreBody;
+  const proto = detectRerankProtocol(cfg);
+  const body = buildRerankBody(cfg, proto, query, documents);
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), cfg.timeoutMs);
   try {
     const res = await fetch(url, { method: 'POST', headers, body: JSON.stringify(body), signal: ctrl.signal });
     if (!res.ok) return null;
     const data = await res.json();
-    const list = Array.isArray(data && data.results) ? data.results : null;
+    const list = pickResults(data, proto);
     if (!list || !list.length) return null;
     return list
       .map((r) => ({ index: Number(r.index), score: Number(r.relevance_score ?? r.score ?? 0) }))
@@ -109,7 +181,7 @@ export async function fetchCloudRerank(query, documents, rawCfg = {}) {
   }
 }
 
-export async function rerankSearchHits(query, hits, rawCfg = {}) {
+export async function rerankSearchHits(query, hits, rawCfg = {}, deps = {}) {
   if (!Array.isArray(hits) || hits.length < 2) return hits;
   const cfg = normalizeRerankCfg(rawCfg);
   if (!cfg.enabled) return hits;
@@ -119,7 +191,7 @@ export async function rerankSearchHits(query, hits, rawCfg = {}) {
     const snips = Array.isArray(h.hits) ? h.hits.map((x) => x.text || '').join(' | ') : '';
     return `${head}\n${snips}`.trim();
   });
-  const ranked = await fetchCloudRerank(query, docs, cfg);
+  const ranked = await fetchCloudRerank(query, docs, cfg, deps);
   if (!ranked || !ranked.length) return hits;
   const seen = new Set();
   const out = [];

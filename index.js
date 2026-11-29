@@ -10411,7 +10411,7 @@ async function topicDbRenderSearchAsync(store, q, { budget = TOPICDB_SEARCH_BUDG
   if (!res.hits.length && !res.conflicts.length) return null;
   if (wantRerank && res.hits.length >= 2) {
     try {
-      res = { ...res, hits: (await cloudRerank.rerankSearchHits(q, res.hits, rerankCfg)).slice(0, 10) };
+      res = { ...res, hits: (await cloudRerank.rerankSearchHits(q, res.hits, rerankCfg, HOST_AI_DEPS())).slice(0, 10) };
     } catch (eRr) { /* 精排失败静默回落原序 */ }
   }
   // 复用同步渲染格式：若未发生扩写/精排直接走同步渲染；否则按重排后顺序渲染

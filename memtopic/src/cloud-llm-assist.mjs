@@ -4,7 +4,7 @@
  * 全部默认空、默认关闭；endpoint 优先于 baseUrl；支持 extraBody / extraHeaders；
  * enabled=true 但缺 endpoint(或 baseUrl) 或缺 model ⇒ 强制 enabled=false。
  */
-import { normalizeRerankCfg, resolveRerankEndpoint, resolveEnvKey } from './cloud-rerank.mjs';
+import { normalizeRerankCfg, resolveRerankEndpoint, resolveEnvKey, resolveRerankKey, fetchCloudRerank } from './cloud-rerank.mjs';
 import { normalizeSemanticCfg, resolveEmbeddingEndpoint } from './semantic-ollama.mjs';
 
 // [4.5.47] 用户口径：「只想给用户开启和关闭的选择」⇒ 配置面收敛到 enabled（+ 极少数可调项）。
@@ -362,18 +362,22 @@ export async function testCloudEndpoint(kind, rawCfg = {}) {
       const cfg = normalizeRerankCfg({ ...(rawCfg || {}), enabled: true });
       const url = resolveRerankEndpoint(cfg);
       if (!url || !cfg.model) return { ok: false, status: 400, latencyMs: Date.now() - t0, hasEnvKey: false, message: '请先填写 endpoint（完整地址）与 model' };
-      const apiKey = resolveEnvKey(cfg.apiKeyEnv);
-      const headers = { 'content-type': 'application/json' };
-      if (apiKey) headers.authorization = `Bearer ${apiKey}`;
-      if (cfg.extraHeaders) for (const [hk, hv] of Object.entries(cfg.extraHeaders)) if (hv != null) headers[hk.toLowerCase()] = String(hv);
-      const core = { model: cfg.model, query: 'ping', documents: ['ping test', 'other'], top_n: 1 };
-      const body = cfg.extraBody ? { ...cfg.extraBody, ...core } : core;
-      const ctrl = new AbortController();
-      const tm = setTimeout(() => ctrl.abort(), Math.min(cfg.timeoutMs, 6000));
-      try {
-        const res = await fetch(url, { method: 'POST', headers, body: JSON.stringify(body), signal: ctrl.signal });
-        return { ok: res.ok, status: res.status, latencyMs: Date.now() - t0, hasEnvKey: !!apiKey, message: res.ok ? 'Reranker 连通正常' : `HTTP ${res.status}` };
-      } finally { clearTimeout(tm); }
+      // [4.5.48] 改为复用 fetchCloudRerank（统一协议识别 + 宿主凭据 + DashScope/OpenAI 双格式），
+      //   否则探活发的是 OpenAI 风格请求体，对 DashScope 端点必然 4xx（与真实调用路径不一致）。
+      const deps = { credentials: rawCfg && rawCfg.__credentials, env: (typeof process !== 'undefined' ? process.env : {}) };
+      let apiKey = '';
+      try { apiKey = await resolveRerankKey(cfg.apiKeyEnv, deps); } catch { /* 忽略 */ }
+      let ranked = null;
+      try { ranked = await fetchCloudRerank('ping', ['ping test', 'other'], { ...cfg, timeoutMs: Math.min(cfg.timeoutMs, 6000) }, deps); } catch (eR) { ranked = null; }
+      if (ranked && ranked.length) {
+        return { ok: true, status: 200, latencyMs: Date.now() - t0, hasEnvKey: !!apiKey, message: 'Reranker 连通正常' };
+      }
+      return {
+        ok: false, status: 0, latencyMs: Date.now() - t0, hasEnvKey: !!apiKey,
+        message: !apiKey
+          ? '未找到 API Key：请在面板填入 Key，或设置凭据 ' + (cfg.apiKeyEnv || '（未填变量名）')
+          : '请求失败（请检查 endpoint 路径是否与厂商文档一致；DashScope 的 rerank 路径形如 /api/v1/services/rerank/text-rerank/text-rerank）',
+      };
     }
     if (k === 'expansion' || k === 'maintenance') {
       // [4.5.48] ③④ 已收敛为"只给开关 + 复用 DSH 原生 DeepSeek"，不再有 endpoint/model 可填。
