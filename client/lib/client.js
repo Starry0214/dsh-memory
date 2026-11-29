@@ -109,7 +109,8 @@ window.__ModuleLoader__.load({
 			const reranker = useStore((s) => s.reranker) || {};
 			const queryExpansion = useStore((s) => s.queryExpansion) || {};
 			const maintenanceLlm = useStore((s) => s.maintenanceLlm) || {};
-			const [open, setOpen] = react.useState(false);
+			// [4.5.47] 默认**展开**：用户诉求是"要能配向量模型"，藏在折叠区等于没做（用户 11-29 明确批评）
+			const [open, setOpen] = react.useState(props && props.defaultOpen === true);
 			const [drafts, setDrafts] = react.useState({});
 			const [feedback, setFeedback] = react.useState({});
 
@@ -171,13 +172,17 @@ window.__ModuleLoader__.load({
 				const v = curOf(key, liveObj);
 				const o = opts || {};
 				return react.createElement("div", { style: cardStyle, key: key },
-					react.createElement("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" } },
-						react.createElement("div", null,
-							react.createElement("div", { style: { fontSize: "13px", fontWeight: 500, color: "var(--dsw-alias-label-primary)" } }, title),
+					react.createElement("div", { style: { display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: "8px" } },
+						react.createElement("div", { style: { flex: 1, minWidth: 0 } },
+							react.createElement("div", { style: { display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" } },
+								react.createElement("span", { style: { fontSize: "13px", fontWeight: 600, color: "var(--dsw-alias-label-primary)" } }, title),
+								o.badge || null
+							),
 							react.createElement("div", { style: descStyle }, subtitle)
 						),
 						react.createElement("input", {
-							type: "checkbox", checked: !!v.enabled, style: { width: "16px", height: "16px", cursor: "pointer" },
+							type: "checkbox", checked: !!v.enabled, title: "启用",
+							style: { width: "16px", height: "16px", cursor: "pointer", flexShrink: 0, marginTop: "2px" },
 							onChange: (e) => setDraftField(key, "enabled", e.target.checked)
 						})
 					),
@@ -216,31 +221,127 @@ window.__ModuleLoader__.load({
 			};
 
 			const enabledCnt = [semanticSearch, reranker, queryExpansion, maintenanceLlm].filter((x) => x && x.enabled).length;
-			return react.createElement("div", { style: { borderBottom: "1px solid var(--dsw-alias-border-l2)", padding: "10px 0" } },
+			// [4.5.47] 每张卡片右上角显式状态徽标（原来只有一个 checkbox，看不出"配没配好"）
+			const badge = (v) => {
+				const on = !!(v && v.enabled);
+				const configured = !!(v && (v.endpoint || v.baseUrl) && v.model);
+				const label = !on ? "未启用" : (configured ? "已启用" : "缺地址/模型");
+				const color = !on ? "var(--dsw-alias-label-tertiary)"
+					: (configured ? "var(--dsw-alias-state-success-primary, #16a34a)" : "var(--dsw-alias-state-warning-primary, #d97706)");
+				return react.createElement("span", {
+					style: { fontSize: "11px", padding: "1px 7px", borderRadius: "9px",
+						border: "1px solid currentColor", color, whiteSpace: "nowrap" }
+				}, label);
+			};
+			// [4.5.47] 双列网格：面板横向空间比设置页宽，单列会留大片空白（用户批评"丑"）
+			const gridStyle = {
+				marginTop: "12px", display: "grid", gap: "10px",
+				gridTemplateColumns: "repeat(auto-fit, minmax(340px, 1fr))", alignItems: "start"
+			};
+			return react.createElement("div", { style: { padding: "14px 0 4px" } },
 				react.createElement("div", {
-					style: { display: "flex", alignItems: "center", justifyContent: "space-between", cursor: "pointer" },
+					style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "10px", cursor: "pointer" },
 					onClick: () => setOpen(!open)
 				},
-					react.createElement("div", { style: labelStyle },
-						"云端模型增强（可选 · 已开 " + enabledCnt + "/4）",
-						react.createElement("div", { style: descStyle }, "Embedding / Reranker / 零命中改写 / 独立维护模型；仅填环境变量名，超时自动回落本地")
+					react.createElement("div", { style: { flex: 1, minWidth: 0 } },
+						react.createElement("div", { style: { display: "flex", alignItems: "center", gap: "8px" } },
+							react.createElement("span", { style: { color: "var(--dsw-alias-label-primary)", fontSize: "14px", fontWeight: 600, lineHeight: "22px" } }, "云端模型增强"),
+							react.createElement("span", {
+								style: { fontSize: "11px", padding: "1px 8px", borderRadius: "9px",
+									border: "1px solid var(--dsw-alias-border-l2)",
+									color: enabledCnt ? "var(--dsw-alias-state-success-primary, #16a34a)" : "var(--dsw-alias-label-tertiary)" }
+							}, "已开 " + enabledCnt + "/4")
+						),
+						react.createElement("div", { style: descStyle }, "Embedding / Reranker / 零命中改写 / 独立维护模型 · 全部默认关闭 · 仅填环境变量名，超时自动回落本地")
 					),
-					react.createElement("span", { style: descStyle }, open ? "收起 ▲" : "展开 ▼")
+					react.createElement("span", { style: { fontSize: "12px", color: "var(--dsw-alias-label-tertiary)", whiteSpace: "nowrap" } }, open ? "收起 ▲" : "展开 ▼")
 				),
-				open ? react.createElement("div", { style: { marginTop: "10px" } },
-					renderCard("semanticSearch", "embedding", "1. 语义检索（Embedding）", "通用开放接口（OpenAI 兼容 / Ollama），与 BM25 做 RRF 融合", semanticSearch, { hasProtocol: true, hasSentenceLevel: true, endpointPlaceholder: "https://your-api.example.com/v1/embeddings" }),
-					renderCard("reranker", "rerank", "2. 精排模型（Reranker）", "对召回的 top-15 主题做跨编码器精排，无需预建索引", reranker, { endpointPlaceholder: "https://your-api.example.com/v1/rerank" }),
-					renderCard("queryExpansion", "expansion", "3. 零命中改写（Query Expansion）", "仅本地首轮 0 命中时扩写 3-5 个检索词二次召回，平时零开销", queryExpansion, { endpointPlaceholder: "https://your-api.example.com/v1/chat/completions" }),
-					renderCard("maintenanceLlm", "maintenance", "4. 独立后台维护模型（Maintenance LLM）", "用独立模型承担后台 Dream/冲突取代判定，与主对话模型解耦", maintenanceLlm, { endpointPlaceholder: "https://your-api.example.com/v1/chat/completions" })
+				open ? react.createElement("div", { style: gridStyle },
+					renderCard("semanticSearch", "embedding", "语义检索（Embedding）", "通用开放接口（OpenAI 兼容 / Ollama），与 BM25 做 RRF 融合", semanticSearch, { hasProtocol: true, hasSentenceLevel: true, endpointPlaceholder: "https://your-api.example.com/v1/embeddings", badge: badge(semanticSearch) }),
+					renderCard("reranker", "rerank", "精排模型（Reranker）", "对召回的 top-15 主题做跨编码器精排，无需预建索引", reranker, { endpointPlaceholder: "https://your-api.example.com/v1/rerank", badge: badge(reranker) }),
+					renderCard("queryExpansion", "expansion", "零命中改写", "仅本地首轮 0 命中时扩写 3-5 个检索词二次召回，平时零开销", queryExpansion, { endpointPlaceholder: "https://your-api.example.com/v1/chat/completions", badge: badge(queryExpansion) }),
+					renderCard("maintenanceLlm", "maintenance", "独立后台维护模型", "用独立模型承担后台 Dream/冲突取代判定，与主对话模型解耦", maintenanceLlm, { endpointPlaceholder: "https://your-api.example.com/v1/chat/completions", badge: badge(maintenanceLlm) })
 				) : null
 			);
 		}
 
 		// [4.5.46] 左侧主面板「记忆」（方案 A：ctx.slots main + sidebar.panellist；照抄 DSH app.asar Plugins/TaskManager 范本）
 		const PANEL_ID = "dsh-memory-panel";
+		// [4.5.47] 面板重排版：原来只是把设置页那一行原样塞进 padding 容器（用户评"丑"）。
+		//   现在改为独立工作台：页面标题 → 状态总览条 → 分区（基础设置 / 云端增强 / 统计与消耗）→ 每区独立卡片。
 		function MemorySidebarPanel(props) {
-			return react.createElement("div", { style: { padding: "20px 24px", maxWidth: "820px", overflowY: "auto", height: "100%", boxSizing: "border-box" } },
-				react.createElement(MemorySettingsRow, props)
+			const { useStore } = props;
+			// 状态总览用的实时值（失败静默，面板不能因为取不到数就白屏）
+			const [live, setLive] = react.useState(null);
+			react.useEffect(() => {
+				let cancelled = false;
+				fetch("/dsh-memory/stats.json", { cache: "no-store" })
+					.then((r) => (r.ok ? r.json() : null))
+					.then((j) => { if (!cancelled && j) setLive(j); })
+					.catch(() => { /* 静默 */ });
+				return () => { cancelled = true; };
+			}, []);
+
+			const semanticSearch = useStore((s) => s.semanticSearch) || {};
+			const reranker = useStore((s) => s.reranker) || {};
+			const queryExpansion = useStore((s) => s.queryExpansion) || {};
+			const maintenanceLlm = useStore((s) => s.maintenanceLlm) || {};
+			const topicDbOn = useStore((s) => s.memoryTopicDbEnabled);
+			const monitorOn = useStore((s) => s.monitorEnabled);
+
+			const pageStyle = { padding: "24px 28px 40px", overflowY: "auto", height: "100%", boxSizing: "border-box" };
+			const sectionStyle = { marginTop: "22px" };
+			const sectionHeadStyle = { color: "var(--dsw-alias-label-primary)", fontSize: "14px", fontWeight: 600, lineHeight: "22px", marginBottom: "2px" };
+			const sectionDescStyle = { color: "var(--dsw-alias-label-tertiary)", fontSize: "12px", lineHeight: "18px", marginBottom: "10px" };
+			const cardBoxStyle = {
+				border: "1px solid var(--dsw-alias-border-l2)", borderRadius: "10px",
+				background: "var(--dsw-alias-bg-module-platform)", padding: "4px 16px"
+			};
+
+			// 状态总览：一行小徽标，让人 1 秒看清"哪些开了"
+			const stat = (label, on, text) => react.createElement("div", {
+				key: label,
+				style: { display: "flex", alignItems: "center", gap: "6px", fontSize: "12px",
+					padding: "4px 10px", borderRadius: "10px", border: "1px solid var(--dsw-alias-border-l2)",
+					color: on ? "var(--dsw-alias-state-success-primary, #16a34a)" : "var(--dsw-alias-label-tertiary)" }
+			},
+				react.createElement("span", { style: { width: "6px", height: "6px", borderRadius: "3px", background: "currentColor", flexShrink: 0 } }),
+				react.createElement("span", null, label + (text ? " " + text : ""))
+			);
+			const cloudOn = [semanticSearch, reranker, queryExpansion, maintenanceLlm].filter((x) => x && x.enabled).length;
+			const topics = (live && (live.topics || (live.counts && live.counts.topics))) || null;
+			const sentences = (live && (live.sentences || (live.counts && live.counts.sentences))) || null;
+
+			const Section = (title, desc, children) => react.createElement("div", { style: sectionStyle },
+				react.createElement("div", { style: sectionHeadStyle }, title),
+				desc ? react.createElement("div", { style: sectionDescStyle }, desc) : null,
+				children
+			);
+
+			return react.createElement("div", { style: pageStyle },
+				// ── 页头 ──
+				react.createElement("div", { style: { display: "flex", alignItems: "baseline", gap: "10px", flexWrap: "wrap" } },
+					react.createElement("div", { style: { color: "var(--dsw-alias-label-primary)", fontSize: "19px", fontWeight: 700, lineHeight: "28px" } }, "记忆"),
+					react.createElement("div", { style: { color: "var(--dsw-alias-label-tertiary)", fontSize: "12px" } }, "dsh-memory · 主题库 / 检索 / 整合 / 消耗")
+				),
+				// ── 状态总览 ──
+				react.createElement("div", { style: { display: "flex", flexWrap: "wrap", gap: "8px", marginTop: "12px" } },
+					stat("主题库", !!topicDbOn, topics != null ? "· " + topics + " 主题" + (sentences != null ? " / " + sentences + " 句" : "") : ""),
+					stat("使用监控", !!monitorOn, ""),
+					stat("云端增强", cloudOn > 0, "· " + cloudOn + "/4")
+				),
+				// ── 基础设置（整合节奏 / 监控 / 统计入口 + 云端增强）──
+				Section("基础设置", "整合节奏、监控、云端模型增强配置",
+					react.createElement("div", { style: cardBoxStyle },
+						react.createElement(MemorySettingsRow, Object.assign({}, props, { __hideHeader: true, __cloudDefaultOpen: true }))
+					)
+				),
+				// ── 统计与消耗（只读） ──
+				Section("统计与消耗", "检查点写入 / 注入 / 提醒 / 检索 / dream 的 token 与耗时（只读）",
+					react.createElement("div", { style: cardBoxStyle },
+						react.createElement(CostPanel, null)
+					)
+				)
 			);
 		}
 		function MemoryPanelIcon(props) {
@@ -253,6 +354,42 @@ window.__ModuleLoader__.load({
 				react.createElement("ellipse", { cx: "12", cy: "5", rx: "8", ry: "3" }),
 				react.createElement("path", { d: "M4 5v14c0 1.66 3.58 3 8 3s8-1.34 8-3V5" }),
 				react.createElement("path", { d: "M4 12c0 1.66 3.58 3 8 3s8-1.34 8-3" })
+			);
+		}
+
+		// [4.5.47] 设置页 → 记忆：只留一个跳转入口，完整配置搬到左侧「记忆」面板（用户在那边看到的是独立工作台）
+		//   为什么保留：老用户按老习惯从「设置 → 通用设置」找记忆，不能直接消失。
+		function MemorySettingsEntry(props) {
+			const { useStore } = props;
+			const semanticSearch = useStore((s) => s.semanticSearch) || {};
+			const reranker = useStore((s) => s.reranker) || {};
+			const queryExpansion = useStore((s) => s.queryExpansion) || {};
+			const maintenanceLlm = useStore((s) => s.maintenanceLlm) || {};
+			const topicDbOn = useStore((s) => s.memoryTopicDbEnabled);
+			const cloudOn = [semanticSearch, reranker, queryExpansion, maintenanceLlm].filter((x) => x && x.enabled).length;
+			const rowStyle = { borderBottom: "1px solid var(--dsw-alias-border-l2)", alignItems: "center", gap: "8px", padding: "12px 0", display: "flex", width: "100%" };
+			const descStyle = { color: "var(--dsw-alias-label-tertiary)", fontSize: "12px", fontWeight: 400, lineHeight: "18px" };
+			return react.createElement("div", { style: rowStyle },
+				react.createElement("div", { style: { flex: 1, minWidth: 0 } },
+					react.createElement("div", { style: { color: "var(--dsw-alias-label-primary)", fontSize: "13px", lineHeight: "20px" } }, "记忆（dsh-memory）"),
+					react.createElement("div", { style: descStyle },
+						"主题库 " + (topicDbOn ? "已启用" : "未启用") + " · 云端增强 " + cloudOn + "/4 · 完整配置与消耗明细在左侧「记忆」面板")
+				),
+				react.createElement("button", {
+					type: "button",
+					style: { height: "28px", padding: "0 12px", borderRadius: "6px", cursor: "pointer",
+						border: "1px solid var(--dsw-alias-border-l2)",
+						background: "var(--dsw-alias-bg-module-platform)",
+						color: "var(--dsw-alias-label-primary)", fontSize: "12px", whiteSpace: "nowrap" },
+					onClick: () => {
+						try {
+							// ctx.layout 不在 client 半区可用，走宿主提供的 panel 导航（DSH 会解析该 id）
+							if (typeof window !== "undefined" && window.__dshSelectPanel) { window.__dshSelectPanel(PANEL_ID); return; }
+							// 兜底：提示用户手动点左侧
+							alert("请点左侧栏的「记忆」图标打开面板");
+						} catch (e) { /* 静默 */ }
+					}
+				}, "打开记忆面板 →")
 			);
 		}
 
@@ -302,9 +439,11 @@ window.__ModuleLoader__.load({
 					controls
 				);
 
+			// [4.5.47] 面板内嵌时：隐藏自带标题行（面板已有页头）+ 去掉最外层分割线（卡片自带边框）
+			const inPanel = props && props.__hideHeader === true;
 			return react.createElement("div", { style: { display: "flex", flexDirection: "column", width: "100%" } },
 				// 标题行
-				react.createElement("div", { style: rowStyle },
+				inPanel ? null : react.createElement("div", { style: rowStyle },
 					react.createElement("div", { style: { flex: 1, minWidth: 0 } },
 						react.createElement("div", { style: titleStyle },
 							"记忆（dsh-memory）",
@@ -377,7 +516,7 @@ window.__ModuleLoader__.load({
 					}, "📊 打开详细统计面板")
 				),
 				// [4.5.46] 可选云端模型增强配置（Embedding / Reranker / 零命中改写 / 独立维护模型）
-				react.createElement(CloudAiSettingsSection, { useStore: useStore, setConfigField: setConfigField, rowStyle: rowStyle, labelStyle: labelStyle, descStyle: descStyle }),
+				react.createElement(CloudAiSettingsSection, { useStore: useStore, setConfigField: setConfigField, rowStyle: rowStyle, labelStyle: labelStyle, descStyle: descStyle, defaultOpen: !!(props && props.__cloudDefaultOpen) }),
 				// [settings-note-stat 2026-11-07] 会话笔记未提炼（只读一行；失败/未就绪/flag 关/零值 ⇒ 静默隐藏）
 				react.createElement(NoteStatRow, { rowStyle: rowStyle, labelStyle: labelStyle, descStyle: descStyle }),
 				// [P3-3 消耗记账] 「消耗」页签（追加段；只读，上方既有行与逻辑零改动）
@@ -980,7 +1119,7 @@ window.__ModuleLoader__.load({
 				order: 12,
 				store: store,
 				inject: injected
-			}, MemorySettingsRow));
+			}, MemorySettingsEntry));   // [4.5.47] 设置页只留跳转入口，完整配置在左侧记忆面板
 			// [header-memory-indicator 2026-11-07] 会话标题栏动作区（slot scope:session，props 带 sessionId）
 			//   id 必须唯一（契约 registerOptions 要求），order 小、排在 shipped actions 之后，不抢标题。
 			try {
