@@ -1,0 +1,343 @@
+/**
+ * src/dream-capacity-guard.js —— [4.5.55] Dream 容量治理机械硬约束闭环
+ *
+ * 将原本仅写在系统提示词里的软约束转为代码级硬闸，覆盖 4 个闭环环节：
+ *   1) 稳定层写入硬闸（checkStableLayerBudget）：同时校验字符上限与 UTF-8 字节上限（防 4574B→4891B 写穿 4608B）；
+ *   2) 超限主题 append 硬闸（checkTopicAppendQuota）：非 index 档超限主题禁止继续纯 append（先拆/压缩后写）；
+ *   3) 结算兜底自动分片（enforceOverlimitFallbackSplits）：LLM 未拆清时按安全切分点启发式自动 splitTopic（上限 2 个/轮，跳过 index 档与不可拆主题防死循环）；
+ *   4) Dream 写入自动去重取代（findSupersedeCandidate / runDreamAutoSupersede）：本地词面预筛 + ④maintenanceLlm 判定同一事实 → 自动 supersedeSentence 写 supersedes_id 审计链。
+ */
+import * as cloudLlm from "../memtopic/src/cloud-llm-assist.mjs";
+
+export const DEFAULT_CAPACITY_CFG = Object.freeze({
+  mainLimit: 9000,
+  detailLimit: 40000,
+  indexLimit: 200000,
+  stableCharLimits: Object.freeze({ "global.md": 3000, "index.md": 2000 }),
+  stableByteLimits: Object.freeze({ "global.md": 4608, "index.md": 4608 }),
+  maxAutoSplitsPerRound: 2,
+  fallbackRatioTrigger: 1.5,
+  fallbackStuckTrigger: 2,
+  minSentencesForSplit: 4,
+  supersedeTimeoutMs: 3000,
+  supersedeMaxChecksPerPatch: 3,
+});
+
+const INDEX_NAME_RE = /(?:字面量|系统|全局|历史|总)?索引(?:汇总|目录|卷\d*)?$|目录$|清单$|明细\d+$|精确字面量|卷\d+$/i;
+const NOTE_NAME_RE = /^笔记·/;
+const BOUNDARY_LINE_RE = /^(\s*#+\s|\s*[-*]\s*\d{4}-\d{2}-\d{2}|\s*\[\d{4}-\d{2}-\d{2}\])/;
+
+export function classifyTopicTier(topic, level = "") {
+  const name = String((topic && topic.name) || "");
+  if (String(level || "").toLowerCase() === "index" || INDEX_NAME_RE.test(name)) return "index";
+  if (NOTE_NAME_RE.test(name)) return "note";
+  if (level === "detail") return "detail";
+  return "main";
+}
+
+export function tierLimitOf(tier, cfg = DEFAULT_CAPACITY_CFG) {
+  if (tier === "index") return cfg.indexLimit;
+  if (tier === "detail" || tier === "note") return cfg.detailLimit;
+  return cfg.mainLimit;
+}
+
+/**
+ * ① 稳定层（global.md / index.md）写入硬闸：
+ *   - 终文必须同时满足 chars <= CHAR_LIMIT 且 utf8Bytes <= SIZE_WARN（4608B）；
+ *   - 若原文件已超限，本次修改必须实现「净缩减」（bytes < prevBytes 且 chars <= prevChars），否则机械拒写。
+ */
+export function checkStableLayerBudget(rel, prevText, nextText, cfg = DEFAULT_CAPACITY_CFG) {
+  const key = String(rel || "").replace(/^\/+/, "");
+  const charLim = cfg.stableCharLimits[key];
+  const byteLim = cfg.stableByteLimits[key];
+  if (!charLim && !byteLim) return { ok: true };
+  const prev = String(prevText || "");
+  const next = String(nextText || "");
+  const prevChars = prev.length;
+  const nextChars = next.length;
+  const prevBytes = Buffer.byteLength(prev, "utf8");
+  const nextBytes = Buffer.byteLength(next, "utf8");
+
+  const overChars = charLim && nextChars > charLim;
+  const overBytes = byteLim && nextBytes > byteLim;
+  if (!overChars && !overBytes) return { ok: true, prevChars, nextChars, prevBytes, nextBytes };
+
+  const wasOver = (charLim && prevChars > charLim) || (byteLim && prevBytes > byteLim);
+  // 若原文件已超限且本轮在净压缩，允许逐步收敛；严禁变胖或原地踏步
+  if (wasOver && nextBytes < prevBytes && nextChars <= prevChars) {
+    return { ok: true, shrinking: true, prevChars, nextChars, prevBytes, nextBytes };
+  }
+  const reasons = [];
+  if (overChars) reasons.push(`字符 ${nextChars} > 上限 ${charLim}`);
+  if (overBytes) reasons.push(`UTF-8 字节 ${nextBytes}B > 上限 ${byteLim}B`);
+  return {
+    ok: false,
+    code: "STABLE_LAYER_OVERLIMIT",
+    message: `人工稳定层 ${key} 写入超限（${reasons.join("；")}，原 ${prevChars} 字/${prevBytes}B）：禁止 dream 将稳定层写超限，请先压缩或下沉旧节后再写`,
+    prevChars, nextChars, prevBytes, nextBytes,
+  };
+}
+
+/**
+ * ② 超限主题 append 硬闸：
+ *   - index 档（如 20 万字精确字面量索引）豁免（走专用 rollover 滚转）；
+ *   - main / detail 档若当前已超限，禁止继续纯 append（必须先 memory_split_topic 分片或用 edit/delete 压缩）。
+ */
+export function checkTopicAppendQuota({ topicId, name, currentChars, addChars = 0, tier = "main", force = false }, cfg = DEFAULT_CAPACITY_CFG) {
+  if (force === true) return { ok: true };
+  if (tier === "index") return { ok: true, exempt: "index-tier" };
+  const limit = tierLimitOf(tier, cfg);
+  const cur = Number(currentChars) || 0;
+  const add = Number(addChars) || 0;
+  if (cur > limit) {
+    return {
+      ok: false,
+      code: "TOPIC_OVERLIMIT_SPLIT_REQUIRED",
+      message: `主题 ${topicId}「${name}」（${tier} 档）当前 ${cur} 字已超上限 ${limit}（+${cur - limit}），机械禁止继续 append（拟追加 ${add} 字）：请先调 memory_split_topic 拆出子主题，或改用 edit/delete 压缩`,
+      currentChars: cur,
+      limit,
+    };
+  }
+  return { ok: true, currentChars: cur, limit };
+}
+
+/**
+ * 安全切分点启发式（解决「语义分片 vs 机械切」矛盾）：
+ *   优先在 [35%, 65%] 区间内寻找日期/标题边界切分尾部句子；找不到则按 45% 切分。
+ *   单次至少留 2 句在原主题、至少移走 2 句，绝不切空。
+ */
+export function pickSafeSplitCount(sentences) {
+  const n = Array.isArray(sentences) ? sentences.length : 0;
+  if (n < 4) return 0;
+  const lo = Math.max(2, Math.floor(n * 0.35));
+  const hi = Math.min(n - 2, Math.ceil(n * 0.65));
+  const mid = Math.floor(n * 0.55); // 保留前 ~55%，移走尾部 ~45%
+  let bestCutIdx = -1;
+  let bestDist = Infinity;
+  for (let i = lo; i <= hi; i++) {
+    const txt = String((sentences[i] && sentences[i].text) || "");
+    if (BOUNDARY_LINE_RE.test(txt)) {
+      const d = Math.abs(i - mid);
+      if (d < bestDist) { bestDist = d; bestCutIdx = i; }
+    }
+  }
+  const cutIdx = bestCutIdx >= 0 ? bestCutIdx : mid;
+  const tailCount = n - cutIdx;
+  if (tailCount < 2 || cutIdx < 2) return 0;
+  return tailCount;
+}
+
+/**
+ * ③ Dream 结算兜底自动分片：
+ *   - 语义分片仍是首选项（Dream 运行期间由 LLM 调 memory_split_topic）；
+ *   - 仅当结算时仍有严重超限（ratio >= 1.5 或 stuckRounds >= 2）且非 index 档主题未被 LLM 拆清时，
+ *     代码层兜底自动调用 store.splitTopic（每轮上限 maxAutoSplitsPerRound=2），并标记不可拆主题防死循环。
+ */
+/**
+ * 从 MemoryStore 扫描当前所有超限的活跃非索引主题（按超限倍率降序）。
+ */
+export function collectOverlimitTopicsFromStore(store, cfg = DEFAULT_CAPACITY_CFG) {
+  if (!store || !store.be || typeof store.be.listTopics !== "function") return [];
+  const merged = { ...DEFAULT_CAPACITY_CFG, ...(cfg || {}) };
+  const rows = store.be.listTopics() || [];
+  const out = [];
+  for (const t of rows) {
+    if (!t || !t.id) continue;
+    if (String(t.state || "active") !== "active") continue;
+    const tier = classifyTopicTier(t, t.level || "");
+    if (tier === "index") continue;
+    let rt = null;
+    try { rt = store.readTopic(t.id); } catch { continue; }
+    const sents = (rt && Array.isArray(rt.sentences)) ? rt.sentences : [];
+    const chars = typeof (rt && rt.chars) === "number"
+      ? rt.chars
+      : sents.reduce((acc, s) => acc + String((s && s.text) || "").length, 0);
+    const limit = tierLimitOf(tier, merged);
+    if (chars > limit) {
+      out.push({
+        id: t.id,
+        topicId: t.id,
+        name: t.name || t.id,
+        chars,
+        limit,
+        ratio: Number((chars / limit).toFixed(2)),
+        tier,
+        level: t.level || tier,
+      });
+    }
+  }
+  out.sort((a, b) => b.ratio - a.ratio);
+  return out;
+}
+
+export function enforceOverlimitFallbackSplits(store, overTopics, opts = {}) {
+  const cfg = { ...DEFAULT_CAPACITY_CFG, ...(opts.cfg || {}) };
+  const splits = [];
+  const skipped = [];
+  const skippedUnsplittable = [];
+  const remainingOverlimit = [];
+  const list = Array.isArray(overTopics) ? overTopics : [];
+  let budget = Math.max(0, Number(cfg.maxAutoSplitsPerRound) || 2);
+
+  for (const item of list) {
+    const tid = item && (item.topicId || item.id);
+    if (!tid) continue;
+    const tier = item.tier || classifyTopicTier({ name: item.name }, item.level || "");
+    // index 档（如精确字面量索引 200K）按设计就该大，永不机械分片，也不计入 capacity_incomplete
+    if (tier === "index") {
+      skipped.push({ id: tid, topicId: tid, name: item.name, reason: "index_tier_exempt" });
+      continue;
+    }
+    const limit = Number(item.limit) || tierLimitOf(tier, cfg);
+    const ratio = Number(item.ratio) || (limit > 0 ? (Number(item.chars) || 0) / limit : 0);
+    const stuck = Number(item.stuckRounds) || 0;
+    const needsFallback = (ratio >= cfg.fallbackRatioTrigger) || (stuck >= cfg.fallbackStuckTrigger);
+
+    if (!needsFallback || budget <= 0) {
+      remainingOverlimit.push({ ...item, id: tid, topicId: tid });
+      continue;
+    }
+
+    let rt = null;
+    try { rt = store.readTopic(tid); } catch { rt = null; }
+    const sents = (rt && Array.isArray(rt.sentences)) ? rt.sentences : [];
+    const count = pickSafeSplitCount(sents);
+    if (count < 2 || sents.length < cfg.minSentencesForSplit) {
+      const sk = { id: tid, topicId: tid, name: item.name, reason: "unsplittable_few_sentences", sentences: sents.length };
+      skipped.push(sk);
+      skippedUnsplittable.push(sk);
+      remainingOverlimit.push({ ...item, id: tid, topicId: tid });
+      continue;
+    }
+
+    const baseName = String(item.name || tid).replace(/·续\d+$/, "");
+    const splitName = `${baseName}·分段-${new Date().toISOString().slice(0, 10)}`;
+    try {
+      const res = store.splitTopic(tid, { name: splitName, count, actor: "runtime" });
+      budget -= 1;
+      splits.push({
+        fromId: tid,
+        fromName: item.name,
+        toId: (res && res.newTopicId) || (res && res.created && res.created.id) || (res && res.toId) || "",
+        toName: (res && res.newName) || (res && res.created && res.created.name) || splitName,
+        movedCount: count,
+      });
+      // 检查拆分后原主题是否仍超限
+      try {
+        const after = store.readTopic(tid);
+        const afterChars = (after && typeof after.chars === "number")
+          ? after.chars
+          : ((after && Array.isArray(after.sentences)) ? after.sentences.reduce((a, s) => a + String((s && s.text) || "").length, 0) : 0);
+        if (afterChars > limit) remainingOverlimit.push({ ...item, id: tid, topicId: tid, chars: afterChars, ratio: Number((afterChars / limit).toFixed(2)) });
+      } catch { /* ignore */ }
+    } catch (e) {
+      const sk = { id: tid, topicId: tid, name: item.name, reason: String((e && e.message) || e).slice(0, 80) };
+      skipped.push(sk);
+      skippedUnsplittable.push(sk);
+      remainingOverlimit.push({ ...item, id: tid, topicId: tid });
+    }
+  }
+
+  return {
+    splits,
+    skipped,
+    skippedUnsplittable,
+    remainingOverlimit,
+    verdict: remainingOverlimit.length > 0 ? "capacity_incomplete" : "ok",
+  };
+}
+
+// ── ④ Dream 写入自动去重取代（本地词面预筛 + ④maintenanceLlm 判定）──
+function charBigrams(str) {
+  const clean = String(str || "").toLowerCase().replace(/[\s\u3000，。！？、；：,.!?;:()（）\[\]【】"']+/g, "");
+  const set = new Set();
+  for (let i = 0; i < clean.length - 1; i++) set.add(clean.slice(i, i + 2));
+  return set;
+}
+
+function jaccard(a, b) {
+  if (!a.size || !b.size) return 0;
+  let inter = 0;
+  for (const x of a) if (b.has(x)) inter += 1;
+  return inter / (a.size + b.size - inter);
+}
+
+/**
+ * 本地预筛最可能描述「同一事实」的候选旧句（防误杀 + 省 Token）：
+ *   - 跳过短句（<12 字）与纯标题行；
+ *   - 仅返回 bigram Jaccard ∈ [0.25, 0.95) 的最高分候选旧句。
+ */
+export function findSupersedeCandidate(liveSentences, newText, { excludeId = null } = {}) {
+  const txt = String(newText || "").trim();
+  if (txt.length < 12 || /^#+\s/.test(txt)) return null;
+  const bgNew = charBigrams(txt);
+  if (bgNew.size < 4) return null;
+  let best = null;
+  let bestSim = 0;
+  for (const s of Array.isArray(liveSentences) ? liveSentences : []) {
+    if (!s || s.id === excludeId) continue;
+    const oldTxt = String(s.text || "").trim();
+    if (oldTxt.length < 12 || oldTxt === txt) continue;
+    const sim = jaccard(bgNew, charBigrams(oldTxt));
+    if (sim >= 0.25 && sim < 0.95 && sim > bestSim) {
+      bestSim = sim;
+      best = { id: s.id, text: oldTxt, sim: Number(sim.toFixed(3)) };
+    }
+  }
+  return best;
+}
+
+/**
+ * 对 Dream 新写入的句子列表执行可选 ④maintenanceLlm 自动取代判定：
+ *   - 未启用 / 无凭据 / 失败 / 超时 ⇒ 静默跳过（零开销、行为不变，满足 C4）；
+ *   - 模型明确判 `via === "host" && shouldSupersede === true` ⇒ 调用 `be.setSentenceSupersedes(newId, oldId)` 并写 `supersedes.index` 与审计。
+ */
+export async function runDreamAutoSupersede(store, addedEntries, { maintCfg, deps, cfg = DEFAULT_CAPACITY_CFG } = {}) {
+  if (!maintCfg || maintCfg.enabled !== true || !Array.isArray(addedEntries) || !addedEntries.length) {
+    return { checked: 0, superseded: 0, items: [] };
+  }
+  const effCfg = {
+    ...maintCfg,
+    timeoutMs: Math.min(Number(maintCfg.timeoutMs) || cfg.supersedeTimeoutMs, cfg.supersedeTimeoutMs),
+  };
+  let checked = 0;
+  let superseded = 0;
+  const items = [];
+  const limit = Math.max(1, Number(cfg.supersedeMaxChecksPerPatch) || 3);
+
+  for (const entry of addedEntries) {
+    if (checked >= limit) break;
+    if (!entry || !entry.topicId || !entry.sentenceId || !entry.text) continue;
+    let rt = null;
+    try { rt = store.readTopic(entry.topicId); } catch { rt = null; }
+    const live = (rt && Array.isArray(rt.sentences)) ? rt.sentences : [];
+    const cand = findSupersedeCandidate(live, entry.text, { excludeId: entry.sentenceId });
+    if (!cand) continue;
+    checked += 1;
+    let guard = null;
+    try {
+      guard = await cloudLlm.judgeFactSupersedeViaHost(deps, effCfg, { oldText: cand.text, newText: entry.text });
+    } catch { guard = null; }
+    if (guard && guard.via === "host" && guard.shouldSupersede === true) {
+      try {
+        if (store.be && typeof store.be.setSentenceSupersedes === "function") {
+          store.be.setSentenceSupersedes(entry.sentenceId, cand.id);
+        }
+        const rawList = typeof store._jsonMeta === "function" ? store._jsonMeta("supersedes.index", []) : [];
+        const nextList = Array.isArray(rawList) ? rawList.slice() : [];
+        nextList.push({ oldId: cand.id, newId: entry.sentenceId, topicId: entry.topicId, at: store.nowMs(), reason: "dream-auto:" + (guard.reason || "") });
+        if (typeof store._setJsonMeta === "function") store._setJsonMeta("supersedes.index", nextList);
+        if (typeof store._audit === "function") {
+          store._audit("sentence.supersede", {
+            at: store.nowMs(), topicId: entry.topicId, sentenceId: entry.sentenceId,
+            oldText: cand.text, newText: entry.text, actor: "dream",
+            detail: { oldSentenceId: cand.id, reason: guard.reason || "", auto: true, sim: cand.sim },
+          });
+        }
+        superseded += 1;
+        items.push({ topicId: entry.topicId, oldId: cand.id, newId: entry.sentenceId, reason: guard.reason || "" });
+      } catch { /* non-fatal */ }
+    }
+  }
+  return { checked, superseded, items };
+}

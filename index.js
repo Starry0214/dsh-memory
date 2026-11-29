@@ -327,6 +327,7 @@ import * as p3Triggers from "./p3-triggers.js";
 import * as p3Readside from "./p3-readside.js";
 import * as searchHelpers from "./src/search-helpers.js";
 import * as dbMaint from "./src/db-maintenance.js";
+import * as dreamCapGuard from "./src/dream-capacity-guard.js";
 import * as semanticMod from "./memtopic/src/semantic-ollama.mjs";
 import * as cloudRerank from "./memtopic/src/cloud-rerank.mjs";
 import * as cloudLlm from "./memtopic/src/cloud-llm-assist.mjs";
@@ -837,7 +838,7 @@ const PS_BACKUP = BACKUP_ROOT.replace(/\//g, "\\");
 //   为什么是 3.0 而不是 2.9：本批改的是**语义与契约**（错误可见性、水位/候选口径、账本保护、单元写失败可归因），
 //   不是叠加特性；且事后证明最关键的修复（`archivePendingEntry`）**覆盖面比设计时以为的更宽**。
 //   历史：v2.8.4（T1）时版本号曾停在 2.5.6，导致"重启后无法据版本判断加载了哪份字节" ⇒ 三处版本落点必须同步。
-const PLUGIN_VERSION = "4.5.54";
+const PLUGIN_VERSION = "4.5.55";
 // v2.8.4（T1·**构建指纹**）：版本号是人写的常量，**不能**回答用户重启后最关心的那个问题——"这次重启到底加载了哪份字节？"
 //   事故背景（2026-09-18）：同步了新构建、重启后横幅仍打 `就绪 v2.5.6`，用户据此无法确认加载是否成功。
 //   ⇒ 加载时自读本文件，把 **字节数 + sha256 前 8 位** 打进就绪行；与磁盘副本一比即知新旧（只读自身，零副作用）。
@@ -8209,6 +8210,7 @@ function rollbackLessonFeedRound() {
 let DREAM_ROUND_WROTE = null;
 let DREAM_WRITTEN_RELS = null;   // v2.4.20：本轮 memory_dream_patch 成功落盘 rel 集合（settle 清）——「本轮已写」文件级判定 + 提取一致性核对
 let DREAM_WRITTEN_TOPICS = null;  // [task-54] 库模式：本轮写库成功的 topicId 集合（体检按主题算「本轮已写」）
+let DREAM_ROUND_SUPERSEDE_COUNT = 0;  // [4.5.55] 本轮 dream 自动 supersede 句数统计
 // v2.0.1: 按会话 id 分桶——原全局单例 TURN_CUR/SPIRAL_WIN 在多主会话并发时互相腰斩周期/清空滑窗（08-24 阈值标定实证）
 const SPIRAL_BUCKETS = new Map();  // sid -> { cur: 任务周期画像|null, win: 滑窗[], ws: 工作空间尾段, lastUserAt, stepsSinceUser }
 function spiralBucket(sid) {
@@ -16393,7 +16395,7 @@ export default {
         let prev = null;
         try { prev = be.getMeta ? be.getMeta(batchKey) : null; } catch (e0) { prev = null; }
         if (prev) return { ok: true, duplicate: true, applied: [], skipped: [], conflicts: [], unmapped: [], mdFallback: new Set(), sentencesAdded: 0, sentencesReplaced: 0, sentencesDeleted: 0, topicIds: [], exportViewFiles: [], topicUnresolved: [] };
-        const applied = []; const skipped = []; const conflicts = []; const unmapped = [];
+        const applied = []; const skipped = []; const conflicts = []; const unmapped = []; const addedEntries = [];
         const mdFallback = new Set();
         const topicHits = new Set();        // [task-54] 本批成功写入的 topicId
         const exportViews = new Set();      // [task-54] 以导出视图 file 寻址、已映射到主题的路径（返回 topicdbNote 用）
@@ -16465,9 +16467,20 @@ export default {
               const payload = String(v.content || "").trim();
               if (!payload) { skipped.push(v.rel + "(append空)"); continue; }
               if (live.indexOf(payload) >= 0) { skipped.push(v.rel + "(append内容已存在)"); continue; }
+              // [4.5.55 硬约束②] 超限非 index 主题机械禁止继续纯 append（必须先 memory_split_topic 或 edit/delete 压缩）
+              const _curChars = live.reduce((acc, x) => acc + String(x || "").length, 0);
+              const _lvMap = (() => { try { return topicDbLevelMap(store, rows); } catch { return null; } })();
+              const _tier = dreamCapGuard.classifyTopicTier(hit.topic, (_lvMap && _lvMap.get(tid)) || "");
+              const _qchk = dreamCapGuard.checkTopicAppendQuota({
+                topicId: tid, name: hit.topic.name, currentChars: _curChars, addChars: payload.length, tier: _tier,
+              });
+              if (!_qchk.ok) {
+                throw Object.assign(new Error(_qchk.message), { code: _qchk.code });
+              }
               const r = doAppend(tid, payload, v.rel);
               undo.push(() => { try { store.deleteSentence(tid, { sentenceId: r.sentenceId }, { actor: "runtime" }); } catch (e) {} });
               sentencesAdded += 1;
+              addedEntries.push({ topicId: tid, sentenceId: r.sentenceId, text: payload });
               applied.push(v.rel + "(append)");
             } else if (v.action === "edit") {
               const oldS = String(v.old_string == null ? "" : v.old_string);
@@ -16532,7 +16545,7 @@ export default {
         if (!conflicts.length) { try { if (be.setMeta) be.setMeta(batchKey, JSON.stringify({ at: Date.now(), added: sentencesAdded, replaced: sentencesReplaced, deleted: sentencesDeleted, n: valid.length })); } catch (eM) { /* 记账失败：最坏下次重复，不阻断 */ } }
         return { ok: conflicts.length === 0, duplicate: false, applied: applied, skipped: skipped, conflicts: conflicts, unmapped: unmapped, mdFallback: mdFallback, sentencesAdded: sentencesAdded, sentencesReplaced: sentencesReplaced, sentencesDeleted: sentencesDeleted,
           topicIds: Array.from(topicHits), topicId: topicHits.size === 1 ? Array.from(topicHits)[0] : undefined,
-          exportViewFiles: Array.from(exportViews), topicUnresolved: topicUnresolved };
+          exportViewFiles: Array.from(exportViews), topicUnresolved: topicUnresolved, addedEntries: addedEntries };
       } catch (e) {
         return { ok: false, reason: (e && e.message) || String(e) };
       }
@@ -16752,6 +16765,19 @@ export default {
       let DB_RES = null;
       if (TOPICDB.enabled && errors.length === 0) {
         const dbTry = applyDreamPatchesToDb(valid, { rows: _dbRowsCache });
+        // [4.5.55 硬约束③] 若 ④maintenanceLlm 开启，对本批新增句子异步执行本地预筛 + 同一事实自动取代判定（失败静默放行，不阻断落库）
+        if (dbTry && Array.isArray(dbTry.addedEntries) && dbTry.addedEntries.length && PLUGIN_CFG && PLUGIN_CFG.maintenanceLlm && PLUGIN_CFG.maintenanceLlm.enabled === true && TOPICDB.store) {
+          try {
+            void Promise.resolve(dreamCapGuard.runDreamAutoSupersede(TOPICDB.store, dbTry.addedEntries, {
+              maintCfg: PLUGIN_CFG.maintenanceLlm,
+              deps: HOST_AI_DEPS(),
+            })).then((supRes) => {
+              if (supRes && supRes.superseded > 0) {
+                DREAM_ROUND_SUPERSEDE_COUNT += supRes.superseded;
+              }
+            }).catch(() => { /* C4: 失败静默降级 */ });
+          } catch (eSup) { /* C4: 失败静默降级 */ }
+        }
         // ok:true=全成功；duplicate=幂等跳过；conflicts 数组存在=DB 已按条处理（冲突条目已回滚）——
         //   这三种都**不能**当"整体失败"再回落 md（否则冲突会被 md 静默忽略，语义就假了）。
         if (dbTry && (dbTry.ok === true || dbTry.duplicate === true || Array.isArray(dbTry.conflicts))) {
@@ -16837,6 +16863,11 @@ export default {
                 const oversizeHint = "按差数做整节下沉：按任务书 EXTRACTION 提取要求的选择标准挑低价值节（有 ## 归档 族则优先），整节提取到 knowledge/MEMORY-" + (rel === "index.md" ? "index" : "global") + "-<topic>.md，主文件删该节 + 尾部插 '- See knowledge/<文件>（N 项）— 一句话摘要'，一次成型提交；禁止逐条微调压缩字面量；delete 未命中会显示在 skipped 而非 errors；分节字符: " + secTab;
                 errors.push("patches " + rel + " 写入后仍 " + F + " 字符，超预算 " + b.chars + "（当前超 " + (F - b.chars) + "）——" + oversizeHint);
               }
+            }
+            // [4.5.55 硬约束①] 人工稳定层（global.md / index.md）增加 UTF-8 字节硬上限（4608B），封死「字符未超但字节写穿 4608B」漏洞
+            const _sb = dreamCapGuard.checkStableLayerBudget(rel, grp.prevText, sim.text);
+            if (!_sb.ok) {
+              errors.push(_sb.message);
             }
           }
         } catch (eB) { cwarn("[dsh-memory] D1b 预算校验异常（跳过预算闸，落盘继续）: " + (eB && eB.message ? eB.message : String(eB))); }
@@ -25169,11 +25200,34 @@ lessonFeedText + "\n" +
                   } catch (e) {}
                 }, 0);
               };
-              if (health.length) {
-                cwarn("[dsh-memory] 整合验收未过: " + health.join("; ") + "——下次整合优先处理");
-                // v2.6.4：health 串会被截到 200 字符转播，存量悬空清单另存 dangling 字段保完整（不参与验收判定）
-                if (DREAM_PATCH) DREAM_PATCH({ health: (health.join("; ") + (danglingLegacyTxt ? "；另有" + danglingLegacyTxt : "")).slice(0, 200), dangling: danglingLegacyTxt });
-                noticeSettle("整合验收未过：" + (health.join("；") + (danglingLegacyTxt ? "；另有" + danglingLegacyTxt : "")).slice(0, 260));
+              // [4.5.55 硬约束④] 结算兜底自动分片 + 真实 capacity_incomplete 判定 + 本轮 supersede 统计
+              let _capSummary = "";
+              let _capVerdict = "ok";
+              try {
+                if (TOPICDB.enabled && TOPICDB.store) {
+                  const _overNow = dreamCapGuard.collectOverlimitTopicsFromStore(TOPICDB.store);
+                  if (_overNow && _overNow.length) {
+                    const _fb = dreamCapGuard.enforceOverlimitFallbackSplits(TOPICDB.store, _overNow);
+                    _capVerdict = _fb.verdict || "ok";
+                    if (_fb.splits.length) {
+                      const _spTxt = "兜底自动分片 " + _fb.splits.length + " 个（" + _fb.splits.map((x) => x.fromId + "→" + x.toId).join(",") + "）";
+                      clog("[dsh-memory] [capacity-guard] " + _spTxt);
+                      _capSummary += _spTxt;
+                    }
+                    if (_fb.remainingOverlimit.length) {
+                      _capSummary += (_capSummary ? "；" : "") + "仍有 " + _fb.remainingOverlimit.length + " 个非索引超限主题未消清（verdict=capacity_incomplete）";
+                    }
+                  }
+                }
+                if (DREAM_ROUND_SUPERSEDE_COUNT > 0) {
+                  _capSummary += (_capSummary ? "；" : "") + "本轮自动 supersede " + DREAM_ROUND_SUPERSEDE_COUNT + " 句";
+                }
+              } catch (eCap) { cwarn("[dsh-memory] 容量兜底分片异常（跳过）: " + ((eCap && eCap.message) || String(eCap))); }
+              if (health.length || _capVerdict === "capacity_incomplete") {
+                const _hAll = health.concat(_capSummary ? [_capSummary] : []);
+                cwarn("[dsh-memory] 整合验收未过(" + _capVerdict + "): " + _hAll.join("; ") + "——下次整合优先处理");
+                if (DREAM_PATCH) DREAM_PATCH({ verdict: _capVerdict === "capacity_incomplete" ? "capacity_incomplete" : "health_warn", supersededCount: DREAM_ROUND_SUPERSEDE_COUNT, health: (_hAll.join("; ") + (danglingLegacyTxt ? "；另有" + danglingLegacyTxt : "")).slice(0, 200), dangling: danglingLegacyTxt });
+                noticeSettle("整合验收未过：" + (_hAll.join("；") + (danglingLegacyTxt ? "；另有" + danglingLegacyTxt : "")).slice(0, 260));
               } else if (dreamSnap["global.md"]) {
                 clog("[dsh-memory] 整合验收通过: global/index 容量与时间戳行合规" + (danglingLegacyTxt ? "（另有" + danglingLegacyTxt + "）" : ""));
                 // v2.4.35（评审 S3）：验收通过必须清 progress.health 旧值——否则上一轮的过期告警永久挂在
@@ -25199,6 +25253,7 @@ lessonFeedText + "\n" +
 DREAM_ROUND_WROTE = null;   // v2.4.15(lesson-settle-hard): 证据缓冲同步清
             DREAM_WRITTEN_RELS = null;   // v2.4.20: 同步清
             DREAM_WRITTEN_TOPICS = null;   // [task-54] 库模式主题级「本轮已写」同步清
+            DREAM_ROUND_SUPERSEDE_COUNT = 0;
             // v3.1.0（A 次挂点）：dream 结算后顺带刷新检索索引（异步、不 await、异常不外泄）；
             //   此刻 settleListener 仍在作用域 ⇒ 真建了才播报一行（自动/定期轮恒静默）。
             try { void refreshSearchIndex({ reason: "dream-settle", listener: settleListener }); } catch (e) {}
@@ -25212,6 +25267,7 @@ DREAM_ROUND_WROTE = null;   // v2.4.15(lesson-settle-hard): 证据缓冲同步�
 DREAM_ROUND_WROTE = null;   // v2.4.15(lesson-settle-hard): 证据缓冲同步清
             DREAM_WRITTEN_RELS = null;   // v2.4.20: 同步清
             DREAM_WRITTEN_TOPICS = null;   // [task-54] 库模式主题级「本轮已写」同步清
+            DREAM_ROUND_SUPERSEDE_COUNT = 0;
             try { guardClear(String(run.id || "")); } catch (eG) {}   // v2.4.28（D4）：结算异常清看护
           }
         };
@@ -25226,6 +25282,7 @@ DREAM_ROUND_WROTE = null;   // v2.4.15(lesson-settle-hard): 证据缓冲同步�
 DREAM_ROUND_WROTE = null;   // v2.4.15(lesson-settle-hard): 证据缓冲同步清
             DREAM_WRITTEN_RELS = null;   // v2.4.20: 同步清
             DREAM_WRITTEN_TOPICS = null;   // [task-54] 库模式主题级「本轮已写」同步清
+            DREAM_ROUND_SUPERSEDE_COUNT = 0;
             try { guardClear(String(run.id || "")); } catch (eG) {}   // v2.4.28（D4）：失败路径清看护
         }).finally(() => { try { void refreshSearchIndex({ reason: "dream-settle-fallback" }); } catch (e) {} });        // v2.2.4: DREAM_TRACK 占位已上移至 runDreamPipeline 入口（同步段），此处不再重设（避免刷新心跳基准）
         dreamProgressPatch({ status: "running", reason: reason, startedAt: Date.now(), steps: 0, lastTool: "-" });

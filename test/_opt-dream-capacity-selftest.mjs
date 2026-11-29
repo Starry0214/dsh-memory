@@ -1,0 +1,222 @@
+// test/_opt-dream-capacity-selftest.mjs —— [4.5.55] Dream 容量治理机械硬约束闭环自测（T1–T19）
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { SqliteBackend } from '../memtopic/src/backend-sqlite.mjs';
+import { MemoryStore } from '../memtopic/src/memory-store.mjs';
+import * as guard from '../src/dream-capacity-guard.js';
+
+let pass = 0;
+const fails = [];
+const ok = (c, n, d) => {
+  if (c) { pass++; console.log('PASS  ' + n + (d !== undefined ? '  — ' + d : '')); }
+  else { fails.push(n); console.log('FAIL  ' + n + (d !== undefined ? '  — ' + d : '')); process.exitCode = 1; }
+};
+
+function makeSqliteStore() {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-dream-cap-'));
+  const be = new SqliteBackend(path.join(tmp, 'memory.sqlite'));
+  const store = new MemoryStore(be);
+  return {
+    store,
+    be,
+    cleanup: () => { try { be.close(); } catch {} fs.rmSync(tmp, { recursive: true, force: true }); },
+  };
+}
+
+const credsOk = (val = 'sk-maint-test') => ({ resolve: async () => (val == null ? null : { value: val }) });
+function mkFetch({ reply = '{"shouldSupersede":true,"reason":"同一事实更新"}', status = 200, throwErr = null, capture } = {}) {
+  return async (url, init) => {
+    if (capture) capture.push({ url, init });
+    if (throwErr) throw throwErr;
+    return {
+      ok: status >= 200 && status < 300,
+      status,
+      json: async () => ({ choices: [{ message: { content: reply } }] }),
+      text: async () => JSON.stringify({ choices: [{ message: { content: reply } }] }),
+    };
+  };
+}
+
+async function run() {
+  // === 硬约束①：稳定层 global.md / index.md 字节+字符双闸 ===
+  {
+    // 复现真实事故：1525 个中文字符约 4575B (< 4608B)，再加 106 个中文字符变成 1631 字符 (< 3000 字符上限) 但 4893B (> 4608B)
+    const prevGlobal = '中'.repeat(1524); // 4572B
+    const nextGlobal = '中'.repeat(1631); // 4893B (< 3000 chars, > 4608B!)
+    const r1 = guard.checkStableLayerBudget('global.md', prevGlobal, nextGlobal);
+    ok(!r1.ok && r1.code === 'STABLE_LAYER_OVERLIMIT', 'T1 global.md 字符未超但字节写穿4608B被机械拒写', `${r1.prevBytes}B->${r1.nextBytes}B code=${r1.code}`);
+
+    // 已超限（4893B）但本次净缩容（-> 4400B）允许放行
+    const shrunk = '中'.repeat(1460); // 4380B
+    const r2 = guard.checkStableLayerBudget('global.md', nextGlobal, shrunk);
+    ok(r2.ok === true, 'T2 global.md 已超限时允许净缩容写入', `${r2.prevBytes}B->${r2.nextBytes}B`);
+
+    // 已超限（4893B）继续膨胀（-> 5010B）必须拒写
+    const bloated = '中'.repeat(1670); // 5010B
+    const r3 = guard.checkStableLayerBudget('global.md', nextGlobal, bloated);
+    ok(!r3.ok && r3.code === 'STABLE_LAYER_OVERLIMIT', 'T3 global.md 已超限时继续膨胀被拒写', `${r3.prevBytes}B->${r3.nextBytes}B`);
+
+    // 非稳定层文件不受稳定层字节闸限制
+    const r4 = guard.checkStableLayerBudget('topics/project.md', 'a'.repeat(5000), 'a'.repeat(6000));
+    ok(r4.ok === true, 'T4 非稳定层路径不受稳定层字节闸拦截');
+  }
+
+  // === 硬约束②：超限非 index 主题机械禁纯 append ===
+  {
+    const r5 = guard.checkTopicAppendQuota({ topicId: 'T-0271', name: '某主线主题', currentChars: 9500, addChars: 300, tier: 'main' });
+    ok(!r5.ok && r5.code === 'TOPIC_OVERLIMIT_SPLIT_REQUIRED', 'T5 main层超限主题继续append被机械拒写', r5.code);
+
+    const r6 = guard.checkTopicAppendQuota({ topicId: 'T-0653', name: '某细节主题', currentChars: 45000, addChars: 500, tier: 'detail' });
+    ok(!r6.ok && r6.code === 'TOPIC_OVERLIMIT_SPLIT_REQUIRED', 'T6 detail层超限主题继续append被机械拒写', r6.code);
+
+    const tierIdx = guard.classifyTopicTier({ name: '系统历史索引汇总', triggers: ['索引'] }, '');
+    const r7 = guard.checkTopicAppendQuota({ topicId: 'T-0474', name: '系统历史索引汇总', currentChars: 205000, addChars: 800, tier: tierIdx });
+    ok(tierIdx === 'index' && r7.ok === true, 'T7 index层超大主题(T-0474/T-0475类)豁免append拒写', `tier=${tierIdx}`);
+
+    const r8 = guard.checkTopicAppendQuota({ topicId: 'T-0001', name: '正常主题', currentChars: 2000, addChars: 200, tier: 'main' });
+    ok(r8.ok === true, 'T8 正常未超限主题允许append');
+  }
+
+  // === 硬约束③：结算兜底自动分片 + 防死循环 + capacity_incomplete ===
+  {
+    const fx = makeSqliteStore();
+    try {
+      const makeHeavyTopic = (name, sentenceCount, sentenceLen) => {
+        const t = fx.store.createTopic({ name, triggers: [name], actor: 'lead' });
+        for (let i = 0; i < sentenceCount; i++) {
+          const prefix = i === 6 ? '2026-11-28 阶段切换记录：' : `2026-11-20 第${i + 1}条记录：`;
+          fx.store.appendSentence({
+            topic: t.id,
+            text: prefix + '内'.repeat(sentenceLen),
+            actor: 'lead',
+          });
+        }
+        return t;
+      };
+
+      const t1 = makeHeavyTopic('网关路由重构记录', 12, 1300); // ~15600 chars, ratio ~1.73 >= 1.5
+      const t2 = makeHeavyTopic('前端渲染性能压测', 12, 1300);
+      const t3 = makeHeavyTopic('数据库索引迁移方案', 12, 1300);
+      const tIdx = makeHeavyTopic('项目总索引目录', 12, 1300); // index 层应跳过
+      const tUnsplit = makeHeavyTopic('单句超大主题', 2, 8000); // 仅 2 句 (<4) 不可拆
+
+      const beforeT1 = fx.store.readTopic(t1.id).sentences.length;
+      const res = guard.enforceOverlimitFallbackSplits(fx.store, [
+        { id: t1.id, name: t1.name, chars: 16000, limit: 9000, level: 'main', stuckRounds: 1 },
+        { id: t2.id, name: t2.name, chars: 16000, limit: 9000, level: 'main', stuckRounds: 1 },
+        { id: t3.id, name: t3.name, chars: 16000, limit: 9000, level: 'main', stuckRounds: 1 },
+        { id: tIdx.id, name: tIdx.name, chars: 16000, limit: 9000, level: 'index', stuckRounds: 3 },
+        { id: tUnsplit.id, name: tUnsplit.name, chars: 16000, limit: 9000, level: 'main', stuckRounds: 2 },
+      ]);
+
+      const afterT1 = fx.store.readTopic(t1.id).sentences.length;
+      ok(res.splits.length === 2, 'T9/T10 兜底分片生效且严格受 maxAutoSplitsPerRound=2 限制', `splits=${res.splits.length}`);
+      ok(afterT1 < beforeT1 && res.splits[0].toId && fx.store.readTopic(res.splits[0].toId).sentences.length > 0,
+        'T9b 真实SQLite分片后原主题句数减少且新子主题可读', `${beforeT1}->${afterT1}, to=${res.splits[0].toId}`);
+
+      const idxSkipped = res.skipped.some((s) => s.id === tIdx.id && s.reason === 'index_tier_exempt');
+      ok(idxSkipped, 'T11 index层主题豁免兜底分片', JSON.stringify(res.skipped));
+
+      const resUnsplit = guard.enforceOverlimitFallbackSplits(fx.store, [{ id: tUnsplit.id, name: tUnsplit.name, chars: 16000, limit: 9000, level: 'main', stuckRounds: 2 }]);
+      const unsplittableSkipped = resUnsplit.skipped.some((s) => s.id === tUnsplit.id && s.reason === 'unsplittable_few_sentences');
+      ok(unsplittableSkipped && resUnsplit.splits.length === 0, 'T12 少于4句的不可拆主题跳过分片防死循环');
+
+      ok(res.verdict === 'capacity_incomplete' && res.remainingOverlimit.some((x) => x.id === t3.id),
+        'T10b 仍有未消清非索引超限主题时返回 verdict=capacity_incomplete', `verdict=${res.verdict}, rem=${res.remainingOverlimit.length}`);
+
+      // 清空场景应返回 ok
+      const resOk = guard.enforceOverlimitFallbackSplits(fx.store, [
+        { id: tIdx.id, name: tIdx.name, chars: 200000, limit: 9000, level: 'index', stuckRounds: 5 },
+      ]);
+      ok(resOk.verdict === 'ok' && resOk.splits.length === 0, 'T13 仅剩豁免index层或无超限时返回 verdict=ok');
+    } finally {
+      fx.cleanup();
+    }
+  }
+
+  // === 硬约束④：dream 自动 supersede via ④ maintenanceLlm ===
+  {
+    const fx = makeSqliteStore();
+    try {
+      const t = fx.store.createTopic({ name: '插件发布状态', triggers: ['发布', '版本'], actor: 'lead' });
+      const sHeading = fx.store.appendSentence({ topic: t.id, text: '# 发布记录', actor: 'lead' });
+      const sShort = fx.store.appendSentence({ topic: t.id, text: '短句测试', actor: 'lead' });
+      const sOld = fx.store.appendSentence({ topic: t.id, text: '当前生产环境 dsh-memory 插件部署版本为 4.5.54（稳定运行中）', actor: 'lead' });
+      const sNew = fx.store.appendSentence({ topic: t.id, text: '当前生产环境 dsh-memory 插件部署版本已升级为 4.5.55（稳定运行中）', actor: 'lead' });
+
+      const live = fx.store.readTopic(t.id).sentences;
+      const cand = guard.findSupersedeCandidate(live, sNew.text || '当前生产环境 dsh-memory 插件部署版本已升级为 4.5.55（稳定运行中）', { excludeId: sNew.sentenceId });
+      ok(cand && cand.id === sOld.sentenceId && cand.sim >= 0.25 && cand.sim < 0.95,
+        'T14 本地 bigram Jaccard 预筛精准命中旧句并跳过标题/短句', `cand=${cand && cand.id} sim=${cand && cand.sim.toFixed(2)}`);
+
+      // T15: ④ 开启 + LLM 判定 true -> 真实写入 supersedes_id
+      const captured = [];
+      const maintOn = { enabled: true, endpoint: 'https://api.example.com/v1', model: 'gpt-4o-mini', apiKeyRef: 'cred-1' };
+      const r15 = await guard.runDreamAutoSupersede(
+        fx.store,
+        [{ topicId: t.id, sentenceId: sNew.sentenceId, text: '当前生产环境 dsh-memory 插件部署版本已升级为 4.5.55（稳定运行中）' }],
+        { maintCfg: maintOn, deps: { credentials: credsOk(), env: {}, fetchImpl: mkFetch({ reply: '{"shouldSupersede":true,"reason":"版本号升级"}', capture: captured }) } },
+      );
+      const liveAfter = fx.store.readTopic(t.id).sentences;
+      const supIds = fx.be.listSupersededIds();
+      const supIdx = fx.store._jsonMeta('supersedes.index', []);
+      ok(r15.superseded === 1 && captured.length === 1 && !liveAfter.some((x) => x.id === sOld.sentenceId) && supIds.includes(sOld.sentenceId) && supIdx.some((x) => x.oldId === sOld.sentenceId && x.newId === sNew.sentenceId),
+        'T15 ④开启且LLM判true时自动写入supersedes_id+supersedes.index并隐藏旧句', `superseded=${r15.superseded} supIds=${JSON.stringify(supIds)}`);
+
+      // T16: ④ 开启 + LLM 判定 false -> 不 supersede
+      const sOld2 = fx.store.appendSentence({ topic: t.id, text: '本地开发机测试环境配置了独立的备份目录用于回归验证', actor: 'lead' });
+      const sNew2 = fx.store.appendSentence({ topic: t.id, text: '本地开发机测试环境配置了独立的日志目录用于回归验证', actor: 'lead' });
+      const r16 = await guard.runDreamAutoSupersede(
+        fx.store,
+        [{ topicId: t.id, sentenceId: sNew2.sentenceId, text: '本地开发机测试环境配置了独立的日志目录用于回归验证' }],
+        { maintCfg: maintOn, deps: { credentials: credsOk(), env: {}, fetchImpl: mkFetch({ reply: '{"shouldSupersede":false,"reason":"不同配置项"}' }) } },
+      );
+      const live16 = fx.store.readTopic(t.id).sentences;
+      ok(r16.superseded === 0 && live16.some((x) => x.id === sOld2.sentenceId), 'T16 LLM判false时保留旧句不做supersede');
+
+      // T17: C4 降级 —— ④ 关闭时零调用
+      const capOff = [];
+      const r17 = await guard.runDreamAutoSupersede(
+        fx.store,
+        [{ topicId: t.id, sentenceId: sNew2.sentenceId, text: '本地开发机测试环境配置了独立的日志目录用于回归验证' }],
+        { maintCfg: { enabled: false }, deps: { credentials: credsOk(), env: {}, fetchImpl: mkFetch({ capture: capOff }) } },
+      );
+      ok(r17.superseded === 0 && capOff.length === 0, 'T17 C4降级：④关闭时零LLM调用且静默放行');
+
+      // T18: C4 降级 —— 网络报错时静默降级不抛错
+      const r18 = await guard.runDreamAutoSupersede(
+        fx.store,
+        [{ topicId: t.id, sentenceId: sNew2.sentenceId, text: '本地开发机测试环境配置了独立的日志目录用于回归验证' }],
+        { maintCfg: maintOn, deps: { credentials: credsOk(), env: {}, fetchImpl: mkFetch({ throwErr: new Error('ECONNRESET') }) } },
+      );
+      ok(r18.superseded === 0, 'T18 C4降级：④网络异常时静默降级不阻断主链路');
+    } finally {
+      fx.cleanup();
+    }
+  }
+
+  // === T19: index.js 集成挂点与版本号三处一致静态核验 ===
+  {
+    const idxSrc = fs.readFileSync(path.resolve('index.js'), 'utf8');
+    const pkgVer = JSON.parse(fs.readFileSync(path.resolve('package.json'), 'utf8')).version;
+    const txtVer = fs.readFileSync(path.resolve('version.txt'), 'utf8').trim();
+    const hasAll =
+      idxSrc.includes('import * as dreamCapGuard from "./src/dream-capacity-guard.js";') &&
+      idxSrc.includes('dreamCapGuard.checkTopicAppendQuota(') &&
+      idxSrc.includes('dreamCapGuard.checkStableLayerBudget(') &&
+      idxSrc.includes('dreamCapGuard.enforceOverlimitFallbackSplits(') &&
+      idxSrc.includes('dreamCapGuard.runDreamAutoSupersede(') &&
+      idxSrc.includes('const PLUGIN_VERSION = "4.5.55";') &&
+      pkgVer === '4.5.55' &&
+      txtVer === '4.5.55';
+    ok(hasAll, 'T19 index.js 4处机械硬约束挂点完整且版本号三处同步(4.5.55)', `pkg=${pkgVer} txt=${txtVer}`);
+  }
+
+  console.log(`\nSUMMARY: ${pass} passed, ${fails.length} failed`);
+}
+
+run().catch((e) => {
+  console.error(e);
+  process.exitCode = 1;
+});
