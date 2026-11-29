@@ -80,7 +80,7 @@ const lines = src.split(/\r?\n/);
   const regs = [];
   const slots = {
     inject: (name, cb) => { try { cb(); } catch (e) { console.log('    [slots.inject "' + name + '" 抛错] ' + e.message); } },
-    register: (o, comp) => { regs.push({ name: o.name, id: o.id || o.key, hasComp: typeof comp === 'function' }); return true; },
+    register: (o, comp) => { regs.push({ name: o.name, id: o.id || o.key, hasComp: typeof comp === 'function', hasStore: 'store' in o, hasInject: 'inject' in o }); return true; },
     entries: () => [],
   };
   const ctx = {
@@ -135,6 +135,10 @@ const lines = src.split(/\r?\n/);
     // B9：不应出现"挂载失败"这类 warn（说明 try/catch 吞掉了错）
     const mountFail = consoleWarns.filter((w) => /六分区面板挂载失败|store is not defined/.test(w));
     ok(mountFail.length === 0, 'B9 ★ 无"六分区面板挂载失败"告警（错误未被静默吞掉）', mountFail.length ? mountFail[0] : 'clean');
+
+    // B11：[4.5.52 Bug2 防线] main 槽位不得传 store / inject（传 inject:()=>boundActions 会返回 null 导致 DSH bindInjectSources 报 reading 'hooks' 崩溃）
+    const mainReg = regs.find((r) => r.name === 'main');
+    ok(mainReg && !mainReg.hasInject && !mainReg.hasStore, 'B11 ★ main 槽位不传 store/inject（防 bindInjectSources null.hooks 崩溃）', JSON.stringify(mainReg));
 
     // B10：设置页入口也还在
     ok(regs.some((r) => r.name === 'settings.general.item'), 'B10 设置页入口保留');

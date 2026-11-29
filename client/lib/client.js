@@ -2711,6 +2711,57 @@ window.__ModuleLoader__.load({
        * @param {{ t?: Function }} props - localized copy from the registration namespace.
        * @returns {import('react').ReactElement} the page.
        */
+      // [4.5.52] 第 7 个 Tab「设置」的独立状态壳：直接读写 /dsh-memory/config，向 MemorySettingsRow 提供真正的函数型 useStore 与 setConfigField
+      function SettingsTabWrapper() {
+        const [cfg, setCfg] = useState({
+          integrateEnabled: false,
+          integrateDays: 7,
+          monitorEnabled: true,
+          staleSessionDays: 5,
+          monitorSummary: '',
+          status: 'loading',
+          semanticSearch: { enabled: false, protocol: 'openai-compatible', endpoint: '', baseUrl: '', apiKeyEnv: '', model: '', extraBody: null, extraHeaders: null, sentenceLevel: false },
+          reranker: { enabled: false, protocol: 'openai-compatible', endpoint: '', baseUrl: '', apiKeyEnv: '', model: '', extraBody: null, extraHeaders: null, timeoutMs: 1800 },
+          queryExpansion: { enabled: false },
+          maintenanceLlm: { enabled: false },
+        })
+        useEffect(() => {
+          let alive = true
+          fetch('/dsh-memory/config', { cache: 'no-store' })
+            .then((r) => (r && r.ok ? r.json() : null))
+            .then((j) => {
+              if (!alive || !j || j.ok !== true || !j.cfg) return
+              setCfg((prev) => Object.assign({}, prev, j.cfg, { status: 'ready' }))
+            })
+            .catch(() => { if (alive) setCfg((prev) => Object.assign({}, prev, { status: 'ready' })) })
+          return () => { alive = false }
+        }, [])
+        const useLocalStore = (selector) => (typeof selector === 'function' ? selector(cfg) : cfg)
+        const setConfigField = (field, value) => {
+          const patch = {}
+          patch[field] = value
+          return fetch('/dsh-memory/config', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(patch),
+          })
+            .then((r) => r.json().then((j) => Object.assign({ httpOk: r.ok }, j)))
+            .then((j) => {
+              if (!j || j.ok !== true) return { ok: false, error: (j && j.error) || '宿主拒绝写入' }
+              if (j.cfg) {
+                setCfg((prev) => Object.assign({}, prev, j.cfg, { status: 'ready' }))
+                try {
+                  const acts = typeof panelInjected === 'function' ? panelInjected() : null
+                  if (acts && typeof acts.sync === 'function') acts.sync(Object.assign({}, j.cfg, { status: 'ready' }), Date.now())
+                } catch {}
+              }
+              return { ok: true }
+            })
+            .catch((e) => ({ ok: false, error: (e && e.message) ? e.message : String(e) }))
+        }
+        return h(MemorySettingsRow, { useStore: useLocalStore, setConfigField, __hideHeader: true, __hideCost: true, __cloudDefaultOpen: true })
+      }
+
       function MemoryPanelPage(props) {
         const t = makeTranslator(props && props.t)
         const [reload, setReload] = React.useState(0)
@@ -2820,13 +2871,14 @@ window.__ModuleLoader__.load({
             })
           else if (tab === 'cost') tabBody = h(DreamCostTab, { data, t })
           else if (tab === 'tools') tabBody = h(ToolsTab, { data, t, onRefresh: refresh })
-          // [4.5.50] 第 7 个 Tab：基础设置 —— 复用 dsh-memory 原有的 MemorySettingsRow + CostPanel
-          //   （原两节面板的完整配置内容，含整合节奏/监控/4 项云端增强/消耗统计）
+          // [4.5.52] 第 7 个 Tab：基础设置 —— 独立拉取/写回 /dsh-memory/config，不再依赖 main 槽位传 store/inject
+          //   （修复两处真机缺陷：① main 槽位传 inject:()=>boundActions 在未打开设置页时返回 null 致 bindInjectSources 崩；
+          //    ② 原写法把 store descriptor 传给 useStore 且把 boundActions 当 setConfigField 导致设置 Tab 无法读写）
           else if (tab === 'settings') {
             tabBody = h(
               'div',
               { className: 'dshmp-settingsWrap' },
-              h(MemorySettingsRow, { useStore: outerStore, setConfigField: (k, v) => { const a = (typeof panelInjected === 'function' ? panelInjected() : panelInjected); return (a && typeof a.setConfigField === 'function') ? a.setConfigField(k, v) : Promise.resolve({ ok: false, error: '配置服务未就绪' }); }, store: outerStore, __hideHeader: true, __hideCost: true, __cloudDefaultOpen: true }),
+              h(SettingsTabWrapper, null),
               h('div', { style: { marginTop: '18px' } }, h(CostPanel, null)),
             )
           }
@@ -2974,10 +3026,6 @@ window.__ModuleLoader__.load({
                 name: 'main',
                 key: PANEL_ID,
                 locale: NS,
-                // [4.5.50] 第 7 个 Tab「基础设置」要复用 dsh-memory 的 MemorySettingsRow，
-                //   它需要 useStore / setConfigField ⇒ 从外层传入。
-                store: outerStore,
-                inject: panelInjected,
               },
               MemoryPanelPage,
             ),
