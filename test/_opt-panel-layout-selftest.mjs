@@ -56,12 +56,29 @@ const ok = (cond, name, detail) => {
   ok(/left|live/.test(src) && /stats\.json/.test(src), '3d 总览从 stats.json 取实时值');
 }
 
-// ── 4. 云端卡片：双列网格 + 状态徽标 ──
+// ── 4. 云端卡片：双列网格 + 状态徽标 + 引导式说明 ──
 {
   ok(/gridTemplateColumns: "repeat\(auto-fit, minmax\(340px, 1fr\)\)"/.test(src), '4a 双列自适应网格');
-  ok(/const badge = \(v\)/.test(src), '4b 有状态徽标函数');
-  ok(/缺地址\/模型/.test(src), '4c 徽标区分「未启用/已启用/缺配置」');
-  ok(/o\.badge \|\| null/.test(src), '4d 卡片渲染徽标');
+  ok(/function CloudCard\(props\)/.test(src), '4b 有 CloudCard 引导式卡片组件');
+  ok(/const GUIDE = \{/.test(src), '4c 有 GUIDE 逐项人话说明');
+  // 每项必须回答「有什么用」「例子」「代价」「怎么配」
+  for (const k of ['semanticSearch', 'reranker', 'queryExpansion', 'maintenanceLlm']) {
+    const seg = src.match(new RegExp('\\b' + k + ':\\s*\\{[\\s\\S]*?\\n\\t\\t\\t\\t\\},'));
+    const body = seg ? seg[0] : '';
+    const has = (f) => new RegExp('\\b' + f + ':').test(body);
+    ok(has('what') && has('example') && has('cost') && has('steps'),
+      `4d ${k} 含 what/example/cost/steps`, `what=${has('what')} example=${has('example')} cost=${has('cost')} steps=${has('steps')}`);
+  }
+  ok(/不知道怎么配？点这里看 3 步/.test(src), '4e 有「怎么配」展开提示');
+  ok(/填.*向量接口|通常以 \/embeddings 结尾/.test(src), '4f 地址输入框说明填什么');
+  ok(/不是 Key 本身/.test(src), '4g Key 输入框明确「不是 Key 本身」');
+  ok(/borderLeft: on \? "3px solid/.test(src), '4h 已启用卡片加绿色左边条');
+}
+
+// ── 4i. 消耗区块不重复渲染 ──
+{
+  ok(/__hideCost: true/.test(src), '4i 面板内传 __hideCost');
+  ok(/props\.__hideCost === true\) \? null : react\.createElement\(CostPanel/.test(src), '4j __hideCost 生效时不渲染 CostPanel');
 }
 
 // ── 5. 设置页只留跳转入口 ──
@@ -83,7 +100,7 @@ const ok = (cond, name, detail) => {
 // ── 7. 安全：绝不出现明文 Key 输入 ──
 {
   ok(!/placeholder:\s*"[^"]*api[_-]?key[^"]*sk-/i.test(src), '7a 无明文 Key placeholder');
-  ok(/仅填环境变量名/.test(src), '7b 仍标注"仅填环境变量名"');
+  ok(/不是 Key 本身/.test(src) || /仅填环境变量名/.test(src), '7b 明确只填环境变量名（不是 Key）');
 }
 
 console.log('\nopt-panel-layout-selftest: ' + (fails.length ? (pass + ' PASS / ' + fails.length + ' FAIL') : 'ALL PASS (' + pass + ' 项)'));

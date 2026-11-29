@@ -101,6 +101,116 @@ window.__ModuleLoader__.load({
 		}
 
 
+		// [4.5.47] 引导式云端配置卡片：让人看 UI 就知道「有什么用 / 怎么配」
+		//   结构：① 序号+标题+状态徽标 ② 一句话作用 ③ 具体例子 ④ 代价提示
+		//        ⑤ 三步配置（带序号的小提示）⑥ 输入框（标签说清填什么）⑦ 保存+测试
+		function CloudCard(props) {
+			const { guide: g, value: v, onField, onSave, onTest, feedback, descStyle } = props;
+			const [showSteps, setShowSteps] = react.useState(false);
+			const on = !!(v && v.enabled);
+			const configured = !!(v && (v.endpoint || v.baseUrl) && v.model);
+			const badgeText = !on ? "未启用" : (configured ? "已启用" : "还缺配置");
+			const badgeColor = !on ? "var(--dsw-alias-label-tertiary)"
+				: (configured ? "var(--dsw-alias-state-success-primary, #16a34a)" : "var(--dsw-alias-state-warning-primary, #d97706)");
+
+			const inputStyle = {
+				flex: 1, minWidth: "0", height: "30px",
+				border: "1px solid var(--dsw-alias-border-l2)", borderRadius: "6px",
+				background: "var(--dsw-alias-bg-base, transparent)", color: "var(--dsw-alias-label-primary)",
+				padding: "0 8px", fontSize: "12px", fontFamily: "inherit"
+			};
+			const btnStyle = {
+				height: "28px", padding: "0 12px", borderRadius: "6px",
+				border: "1px solid var(--dsw-alias-border-l2)",
+				background: "var(--dsw-alias-bg-module-platform)",
+				color: "var(--dsw-alias-label-primary)", fontSize: "12px", cursor: "pointer"
+			};
+			const labelCell = (text, hint) => react.createElement("div", {
+				style: { width: "96px", flexShrink: 0, fontSize: "12px", lineHeight: "16px" }
+			},
+				react.createElement("div", { style: { color: "var(--dsw-alias-label-primary)" } }, text),
+				hint ? react.createElement("div", { style: { color: "var(--dsw-alias-label-tertiary)", fontSize: "10.5px" } }, hint) : null
+			);
+			const field = (lbl, hint, ctrl) => react.createElement("div", {
+				style: { display: "flex", alignItems: "center", gap: "8px" }
+			}, labelCell(lbl, hint), ctrl);
+
+			return react.createElement("div", {
+				style: {
+					border: "1px solid var(--dsw-alias-border-l2)", borderRadius: "10px",
+					background: "var(--dsw-alias-bg-module-platform)",
+					padding: "14px 16px", display: "flex", flexDirection: "column", gap: "10px",
+					// 已启用时左边加一条绿边，扫一眼就知道哪几项生效了
+					borderLeft: on ? "3px solid var(--dsw-alias-state-success-primary, #16a34a)" : "1px solid var(--dsw-alias-border-l2)"
+				}
+			},
+				// ① 标题行
+				react.createElement("div", { style: { display: "flex", alignItems: "flex-start", gap: "8px" } },
+					react.createElement("span", { style: { fontSize: "12px", color: "var(--dsw-alias-label-tertiary)", flexShrink: 0, lineHeight: "20px" } }, g.no || ""),
+					react.createElement("div", { style: { flex: 1, minWidth: 0 } },
+						react.createElement("div", { style: { display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" } },
+							react.createElement("span", { style: { fontSize: "14px", fontWeight: 600, color: "var(--dsw-alias-label-primary)" } }, g.title),
+							react.createElement("span", {
+								style: { fontSize: "11px", padding: "1px 8px", borderRadius: "9px", border: "1px solid currentColor", color: badgeColor, whiteSpace: "nowrap" }
+							}, badgeText)
+						),
+						// ② 一句话作用
+						react.createElement("div", { style: { fontSize: "12px", color: "var(--dsw-alias-label-secondary, var(--dsw-alias-label-tertiary))", lineHeight: "18px", marginTop: "2px" } }, g.what),
+						// ③ 具体例子
+						g.example ? react.createElement("div", { style: { fontSize: "11.5px", color: "var(--dsw-alias-label-tertiary)", lineHeight: "17px", marginTop: "1px" } }, "例：" + g.example) : null,
+						// ④ 代价提示
+						g.cost ? react.createElement("div", { style: { fontSize: "11px", color: "var(--dsw-alias-label-tertiary)", lineHeight: "16px", marginTop: "3px", opacity: 0.85 } }, "需要：" + g.cost) : null
+					),
+					// 总开关
+					react.createElement("div", { style: { display: "flex", flexDirection: "column", alignItems: "center", gap: "2px", flexShrink: 0 } },
+						react.createElement("input", {
+							type: "checkbox", checked: on, title: on ? "已启用，取消勾选即关闭" : "勾选启用",
+							style: { width: "18px", height: "18px", cursor: "pointer" },
+							onChange: (e) => onField("enabled", e.target.checked)
+						}),
+						react.createElement("span", { style: { fontSize: "10px", color: "var(--dsw-alias-label-tertiary)" } }, on ? "已开" : "关闭")
+					)
+				),
+				// ⑤ 三步配置提示（默认收起，勾选后自动提示）
+				react.createElement("div", null,
+					react.createElement("span", {
+						style: { fontSize: "11.5px", color: "var(--dsw-alias-link, #3b82f6)", cursor: "pointer", userSelect: "none" },
+						onClick: () => setShowSteps(!showSteps)
+					}, showSteps ? "配置步骤 ▲" : "不知道怎么配？点这里看 3 步 →"),
+					showSteps ? react.createElement("ol", {
+						style: { margin: "6px 0 0", paddingLeft: "18px", fontSize: "11.5px", color: "var(--dsw-alias-label-secondary, var(--dsw-alias-label-tertiary))", lineHeight: "19px" }
+					}, (g.steps || []).map((s, i) => react.createElement("li", { key: i, style: { marginBottom: "2px" } }, s))) : null
+				),
+				// ⑥ 输入区
+				react.createElement("div", { style: { display: "flex", flexDirection: "column", gap: "7px", marginTop: "2px" } },
+					field("服务地址", "完整 URL", react.createElement("input", {
+						type: "text", value: String(v.endpoint || v.baseUrl || ""),
+						placeholder: "https://your-provider.example.com" + (g.epHint || "/v1/..."),
+						style: inputStyle,
+						onChange: (e) => onField("endpoint", e.target.value)
+					})),
+					field("Key 变量名", "不是 Key 本身", react.createElement("input", {
+						type: "text", value: String(v.apiKeyEnv || ""),
+						placeholder: "如 MY_API_KEY（先在系统里设该环境变量）",
+						style: inputStyle,
+						onChange: (e) => onField("apiKeyEnv", e.target.value)
+					})),
+					field("模型名", "服务商给的", react.createElement("input", {
+						type: "text", value: String(v.model || ""),
+						placeholder: g.modelHint || "模型名",
+						style: inputStyle,
+						onChange: (e) => onField("model", e.target.value)
+					}))
+				),
+				// ⑦ 操作行
+				react.createElement("div", { style: { display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap", marginTop: "2px" } },
+					react.createElement("button", { type: "button", style: btnStyle, onClick: onSave }, "保存"),
+					react.createElement("button", { type: "button", style: btnStyle, onClick: onTest }, "测试连通性"),
+					feedback ? react.createElement("span", { style: Object.assign({}, descStyle, { fontSize: "11.5px" }) }, feedback) : null
+				)
+			);
+		}
+
 		// [4.5.46] 可选云端模型增强配置区（Embedding / Reranker / 零命中改写 / 独立维护模型）
 		//   安全硬约束：绝不提供明文 API Key 输入框，只配置环境变量名 apiKeyEnv；所有能力默认关闭、超时降级本地。
 		function CloudAiSettingsSection(props) {
@@ -168,56 +278,79 @@ window.__ModuleLoader__.load({
 				}).catch(() => setFeedback((prev) => Object.assign({}, prev, { [key]: "⚠️ 探活请求失败" })));
 			};
 
-			const renderCard = (key, kind, title, subtitle, liveObj, opts) => {
+			// [4.5.47] 每项的「人话说明」：标题/作用/例子/代价/配置三步。
+			//   设计目标（用户 11-29 原话）："让用户看 ui 就能知道用处和怎么配置"
+			//   ⇒ 不写协议术语，写「它能帮你干什么」+「一个具体例子」+「怎么填」。
+			const GUIDE = {
+				semanticSearch: {
+					no: "①",
+					title: "语义检索",
+					what: "让「说法不同但意思相近」的内容也能搜到",
+					example: "搜「钱的问题」也能命中「预算」「成本」类主题",
+					cost: "需要 1 个 embedding（向量）模型",
+					steps: [
+						"填入服务商提供的「向量接口」完整地址（通常以 /embeddings 结尾）",
+						"填入你存放 Key 的**环境变量名**（不是 Key 本身）",
+						"填入模型名 → 点「保存」→ 点「测试连通性」验证",
+					],
+					epHint: "…/v1/embeddings",
+					modelHint: "如 text-embedding-3-small",
+					supportsOllama: true,
+				},
+				reranker: {
+					no: "②",
+					title: "精排",
+					what: "把已经找到的结果「重新排个序」，最相关的排最前",
+					example: "找到 15 条相关主题 → 精排把最贴题的 2 条顶到第一屏",
+					cost: "需要 1 个 rerank（重排）模型 · 每次都多一次请求",
+					steps: [
+						"填入服务商的「重排接口」地址（通常以 /rerank 结尾）",
+						"填入存放 Key 的环境变量名",
+						"填入重排模型名 → 保存 → 测试",
+					],
+					epHint: "…/v1/rerank",
+					modelHint: "如 bge-reranker-v2-m3",
+				},
+				queryExpansion: {
+					no: "③",
+					title: "零命中改写",
+					what: "**搜不到结果时**，让 AI 换个说法再搜一次",
+					example: "搜「上传失败」没结果 → 自动改写成「推送 报错 500」重搜",
+					cost: "用 1 个对话模型 · 只在完全搜不到时才调用（平时零开销）",
+					steps: [
+						"填入对话接口地址（通常以 /chat/completions 结尾）",
+						"填入存放 Key 的环境变量名",
+						"填入对话模型名 → 保存 → 测试",
+					],
+					epHint: "…/v1/chat/completions",
+					modelHint: "如 qwen-plus、deepseek-chat",
+				},
+				maintenanceLlm: {
+					no: "④",
+					title: "后台维护模型",
+					what: "dream 整合时，用这个模型判断「新旧结论是不是同一件事」",
+					example: "「端口从 8080 改到 9090」→ 判定为新旧替代，自动合并",
+					cost: "用 1 个对话模型 · 纯后台，不影响对话速度",
+					steps: [
+						"填入对话接口地址（通常以 /chat/completions 结尾）",
+						"填入存放 Key 的环境变量名",
+						"填入对话模型名 → 保存 → 测试",
+					],
+					epHint: "…/v1/chat/completions",
+					modelHint: "可用便宜的小模型，如 qwen-turbo",
+				},
+			};
+
+			const renderCard = (key, kind, liveObj) => {
+				const g = GUIDE[key] || {};
 				const v = curOf(key, liveObj);
-				const o = opts || {};
-				return react.createElement("div", { style: cardStyle, key: key },
-					react.createElement("div", { style: { display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: "8px" } },
-						react.createElement("div", { style: { flex: 1, minWidth: 0 } },
-							react.createElement("div", { style: { display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" } },
-								react.createElement("span", { style: { fontSize: "13px", fontWeight: 600, color: "var(--dsw-alias-label-primary)" } }, title),
-								o.badge || null
-							),
-							react.createElement("div", { style: descStyle }, subtitle)
-						),
-						react.createElement("input", {
-							type: "checkbox", checked: !!v.enabled, title: "启用",
-							style: { width: "16px", height: "16px", cursor: "pointer", flexShrink: 0, marginTop: "2px" },
-							onChange: (e) => setDraftField(key, "enabled", e.target.checked)
-						})
-					),
-					o.hasProtocol ? fieldRow("协议", react.createElement("select", {
-						value: v.protocol || "openai-compatible", style: textInputStyle,
-						onChange: (e) => setDraftField(key, "protocol", e.target.value)
-					},
-						react.createElement("option", { value: "openai-compatible" }, "openai-compatible（通用 OpenAI v1 接口）"),
-						react.createElement("option", { value: "ollama" }, "ollama（本地）")
-					)) : null,
-					fieldRow("完整地址", react.createElement("input", {
-						type: "text", value: String(v.endpoint || v.baseUrl || ""), placeholder: o.endpointPlaceholder || "https://your-api.example.com/v1/...", style: textInputStyle,
-						onChange: (e) => setDraftField(key, "endpoint", e.target.value)
-					})),
-					fieldRow("Key 环境变量", react.createElement("input", {
-						type: "text", value: String(v.apiKeyEnv || ""), placeholder: "仅填环境变量名（不填明文 Key）", style: textInputStyle,
-						onChange: (e) => setDraftField(key, "apiKeyEnv", e.target.value)
-					})),
-					fieldRow("模型名", react.createElement("input", {
-						type: "text", value: String(v.model || ""), placeholder: "如 embedding / rerank / chat 模型名", style: textInputStyle,
-						onChange: (e) => setDraftField(key, "model", e.target.value)
-					})),
-					o.hasSentenceLevel ? fieldRow("长主题句级", react.createElement("label", { style: { display: "flex", alignItems: "center", gap: "6px", fontSize: "12px", color: "var(--dsw-alias-label-primary)" } },
-						react.createElement("input", {
-							type: "checkbox", checked: !!v.sentenceLevel,
-							onChange: (e) => setDraftField(key, "sentenceLevel", e.target.checked)
-						}),
-						"对 >20 句大主题附带关键句摘要向量"
-					)) : null,
-					react.createElement("div", { style: { display: "flex", alignItems: "center", gap: "8px", marginTop: "2px" } },
-						react.createElement("button", { type: "button", style: btnStyle, onClick: () => saveSection(key, liveObj) }, "保存"),
-						react.createElement("button", { type: "button", style: btnStyle, onClick: () => testSection(key, kind, liveObj) }, "测试连通性"),
-						feedback[key] ? react.createElement("span", { style: descStyle }, feedback[key]) : null
-					)
-				);
+				return react.createElement(CloudCard, {
+					key: key, guide: g, value: v, kind: kind, descStyle: descStyle,
+					onField: (f, val) => setDraftField(key, f, val),
+					onSave: () => saveSection(key, liveObj),
+					onTest: () => testSection(key, kind, liveObj),
+					feedback: feedback[key],
+				});
 			};
 
 			const enabledCnt = [semanticSearch, reranker, queryExpansion, maintenanceLlm].filter((x) => x && x.enabled).length;
@@ -252,15 +385,15 @@ window.__ModuleLoader__.load({
 									color: enabledCnt ? "var(--dsw-alias-state-success-primary, #16a34a)" : "var(--dsw-alias-label-tertiary)" }
 							}, "已开 " + enabledCnt + "/4")
 						),
-						react.createElement("div", { style: descStyle }, "Embedding / Reranker / 零命中改写 / 独立维护模型 · 全部默认关闭 · 仅填环境变量名，超时自动回落本地")
+						react.createElement("div", { style: descStyle }, "这 4 项都是可选增强：配了就多一层能力，不配也完全不影响记忆功能（检索/整合/提醒照常跑）。全部默认关闭，只填环境变量名，不用明文 Key。")
 					),
 					react.createElement("span", { style: { fontSize: "12px", color: "var(--dsw-alias-label-tertiary)", whiteSpace: "nowrap" } }, open ? "收起 ▲" : "展开 ▼")
 				),
 				open ? react.createElement("div", { style: gridStyle },
-					renderCard("semanticSearch", "embedding", "语义检索（Embedding）", "通用开放接口（OpenAI 兼容 / Ollama），与 BM25 做 RRF 融合", semanticSearch, { hasProtocol: true, hasSentenceLevel: true, endpointPlaceholder: "https://your-api.example.com/v1/embeddings", badge: badge(semanticSearch) }),
-					renderCard("reranker", "rerank", "精排模型（Reranker）", "对召回的 top-15 主题做跨编码器精排，无需预建索引", reranker, { endpointPlaceholder: "https://your-api.example.com/v1/rerank", badge: badge(reranker) }),
-					renderCard("queryExpansion", "expansion", "零命中改写", "仅本地首轮 0 命中时扩写 3-5 个检索词二次召回，平时零开销", queryExpansion, { endpointPlaceholder: "https://your-api.example.com/v1/chat/completions", badge: badge(queryExpansion) }),
-					renderCard("maintenanceLlm", "maintenance", "独立后台维护模型", "用独立模型承担后台 Dream/冲突取代判定，与主对话模型解耦", maintenanceLlm, { endpointPlaceholder: "https://your-api.example.com/v1/chat/completions", badge: badge(maintenanceLlm) })
+					renderCard("semanticSearch", "embedding", semanticSearch),
+					renderCard("reranker", "rerank", reranker),
+					renderCard("queryExpansion", "expansion", queryExpansion),
+					renderCard("maintenanceLlm", "maintenance", maintenanceLlm)
 				) : null
 			);
 		}
@@ -331,9 +464,10 @@ window.__ModuleLoader__.load({
 					stat("云端增强", cloudOn > 0, "· " + cloudOn + "/4")
 				),
 				// ── 基础设置（整合节奏 / 监控 / 统计入口 + 云端增强）──
+				//   注意：MemorySettingsRow 末尾自带 CostPanel，面板已有独立「统计与消耗」分区 ⇒ 传 __hideCost 避免重复渲染
 				Section("基础设置", "整合节奏、监控、云端模型增强配置",
 					react.createElement("div", { style: cardBoxStyle },
-						react.createElement(MemorySettingsRow, Object.assign({}, props, { __hideHeader: true, __cloudDefaultOpen: true }))
+						react.createElement(MemorySettingsRow, Object.assign({}, props, { __hideHeader: true, __hideCost: true, __cloudDefaultOpen: true }))
 					)
 				),
 				// ── 统计与消耗（只读） ──
@@ -520,7 +654,8 @@ window.__ModuleLoader__.load({
 				// [settings-note-stat 2026-11-07] 会话笔记未提炼（只读一行；失败/未就绪/flag 关/零值 ⇒ 静默隐藏）
 				react.createElement(NoteStatRow, { rowStyle: rowStyle, labelStyle: labelStyle, descStyle: descStyle }),
 				// [P3-3 消耗记账] 「消耗」页签（追加段；只读，上方既有行与逻辑零改动）
-				react.createElement(CostPanel, null)
+				//   [4.5.47] 面板内嵌时传 __hideCost（面板有独立「统计与消耗」分区，否则同一区块渲染两次）
+				(props && props.__hideCost === true) ? null : react.createElement(CostPanel, null)
 			);
 		}
 		// ═══════════════════════ [P3-3 消耗记账]「消耗」页签（追加段） ═══════════════════════
