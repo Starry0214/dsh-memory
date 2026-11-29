@@ -858,7 +858,7 @@ const PS_BACKUP = BACKUP_ROOT.replace(/\//g, "\\");
 //   为什么是 3.0 而不是 2.9：本批改的是**语义与契约**（错误可见性、水位/候选口径、账本保护、单元写失败可归因），
 //   不是叠加特性；且事后证明最关键的修复（`archivePendingEntry`）**覆盖面比设计时以为的更宽**。
 //   历史：v2.8.4（T1）时版本号曾停在 2.5.6，导致"重启后无法据版本判断加载了哪份字节" ⇒ 三处版本落点必须同步。
-const PLUGIN_VERSION = "4.5.55";
+const PLUGIN_VERSION = "4.5.56";
 // v2.8.4（T1·**构建指纹**）：版本号是人写的常量，**不能**回答用户重启后最关心的那个问题——"这次重启到底加载了哪份字节？"
 //   事故背景（2026-09-18）：同步了新构建、重启后横幅仍打 `就绪 v2.5.6`，用户据此无法确认加载是否成功。
 //   ⇒ 加载时自读本文件，把 **字节数 + sha256 前 8 位** 打进就绪行；与磁盘副本一比即知新旧（只读自身，零副作用）。
@@ -6225,6 +6225,12 @@ function buildDreamPromptLibrary(extras) {
         return dreamCapGuard.renderGlobalFrequencyHint(dreamCapGuard.auditGlobalFrequency(gTxt, store));
       } catch { return ""; }
     })()
+    + (() => {
+      try {
+        const rej = dreamCapGuard.recentCreateRejectNames(store, { days: 7, limit: 5 });
+        return rej.length ? ("- [历史拒建提醒] 以下主题名近期因名字冲突被拒，请勿重复尝试创建：" + rej.map((x) => "「" + x + "」").join("、") + "\n") : "";
+      } catch { return ""; }
+    })()
     + "- 硬约束：只处理上述候选主题、**待审队列主题**与人工稳定层。**主题超限时按语义分片**：先 memory_read 读全文 → 判断哪些句子构成一个独立子主题 → 调 memory_split_topic({ topic, name, sentence_texts, reason })。禁止按字符数机械切；只超 <本档上限 10% 时应优先删/精简。不要手工复制句子。\n";
   // [4.5.13 P0-4] 调用方已算过未提炼统计（空轮预信号）时复用，避免重复 readTopic 扫笔记
   const _noteStats = (p.noteStats && typeof p.noteStats === "object" && Array.isArray(p.noteStats.items)) ? p.noteStats : noteUnrefinedStats(store, _allRows);
@@ -6292,11 +6298,11 @@ function buildDreamPromptLibrary(extras) {
     //   与"往主题写了多少句"无关。报告里没有任何口径说明 ⇒ 只能靠猜。修法：规定标签化输出格式。
     + "## Output — brief summary only（**数字必须带标签，禁止只写裸数字**）\n"
     + "- Written topics: 本次写入的 topicId/名字列表；**每个主题后面附一句「为什么写它」**（语义匹配依据：名字命中 / 内容主题一致 / 唯一承载者）\n"
-    + "- 统计行（逐项写明含义，没有的写 0）：`新建主题 N（本轮恒 0：dream 无建主题权限）· 追加既有主题 M · 写入句子 K · 替换 R · 删除 D`\n"
+    + "- 统计行（逐项写明含义，没有的写 0）：`新建主题 N（仅统计 splitTopic 自动生成的明细子主题；dream 不能主动建业务主题）· 追加既有主题 M · 写入句子 K · 替换 R · 删除 D`\n"
     + "- 漏网候选行：`沉淀 X · 拒绝 Y`（**只统计 lesson 候选的 L1/L2 表态**，与上一行的写入句数是两套账，不得混算）\n"
     + "- 回滚重喂行：`未命中回滚重喂 Z`（工具报未命中后重新喂入的候选条数）\n"
     + "- 若找不到合适承载主题：`建议新建主题：<名字>（依据：…）`\n"
-    + "- 若做了结构分片：输出一行「split <源topicId> → <新topicId>（移走 n 句，原因：…）」\n- 若裁决了待审队列：输出一行「review <topicId> keep（依据：…）」或「review <topicId> merge→<intoId>（并入 n 句，依据：…）」\n";
+    + "- 【必报】只要本轮调用过 memory_split_topic，必须逐条输出「split <源topicId> → <新topicId>（移走 n 句，原因：…）」，并计入上一行的新建主题 N；系统结算时也会以 audit 表权威核对。\n- 若某主题名曾因名字冲突（create.reject / 禁建区）被拒，本轮及后续不得重复尝试创建同名主题。\n- 若裁决了待审队列：输出一行「review <topicId> keep（依据：…）」或「review <topicId> merge→<intoId>（并入 n 句，依据：…）」\n";
   // ═══ [4.5.13 A1/A2] 预筛块 + 检查点证据块（flag `dreamPrescreen`，默认 true；关 ⇒ 不插任何字节）═══
   let _psRes = { blockText: "", notes: 0, related: 0, fallback: 0, dropped: 0, ms: 0, items: [] };
   let _ckRes = { blockText: "", items: 0, chars: 0, ms: 0, ids: [] };
@@ -25253,10 +25259,24 @@ lessonFeedText + "\n" +
                   _capSummary += (_capSummary ? "；" : "") + "本轮自动 supersede " + DREAM_ROUND_SUPERSEDE_COUNT + " 句";
                 }
               } catch (eCap) { cwarn("[dsh-memory] 容量兜底分片异常（跳过）: " + ((eCap && eCap.message) || String(eCap))); }
+              // [4.5.56 / Issue #3-C] 从 audit 表生成本轮权威统计与 split 清单（不依赖模型自报）
+              let _roundAudit = null;
+              let _roundAuditLine = "";
+              try {
+                if (TOPICDB.enabled && TOPICDB.store) {
+                  _roundAudit = dreamCapGuard.summarizeDreamRoundAudit(TOPICDB.store, startedAt);
+                  _roundAuditLine = dreamCapGuard.formatDreamAuditSummary(_roundAudit);
+                  if (_roundAuditLine) clog("[dsh-memory] " + _roundAuditLine);
+                  if (_roundAudit && _roundAudit.splits && _roundAudit.splits.length) {
+                    const _spAudit = _roundAudit.splits.map((x) => "split " + x.sourceId + "→" + x.newTopicId + "(" + x.moved + "句)").join("、");
+                    if (!_capSummary.includes("split ")) _capSummary += (_capSummary ? "；" : "") + _spAudit;
+                  }
+                }
+              } catch (eAud) { /* 统计失败不阻断结算 */ }
               if (health.length || _capVerdict === "capacity_incomplete") {
                 const _hAll = health.concat(_capSummary ? [_capSummary] : []);
                 cwarn("[dsh-memory] 整合验收未过(" + _capVerdict + "): " + _hAll.join("; ") + "——下次整合优先处理");
-                if (DREAM_PATCH) DREAM_PATCH({ verdict: _capVerdict === "capacity_incomplete" ? "capacity_incomplete" : "health_warn", supersededCount: DREAM_ROUND_SUPERSEDE_COUNT, health: (_hAll.join("; ") + (danglingLegacyTxt ? "；另有" + danglingLegacyTxt : "")).slice(0, 200), dangling: danglingLegacyTxt });
+                if (DREAM_PATCH) DREAM_PATCH({ verdict: _capVerdict === "capacity_incomplete" ? "capacity_incomplete" : "health_warn", supersededCount: DREAM_ROUND_SUPERSEDE_COUNT, roundAudit: _roundAudit, health: (_hAll.join("; ") + (danglingLegacyTxt ? "；另有" + danglingLegacyTxt : "")).slice(0, 200), dangling: danglingLegacyTxt });
                 noticeSettle("整合验收未过：" + (_hAll.join("；") + (danglingLegacyTxt ? "；另有" + danglingLegacyTxt : "")).slice(0, 260));
               } else if (dreamSnap["global.md"]) {
                 clog("[dsh-memory] 整合验收通过: global/index 容量与时间戳行合规" + (danglingLegacyTxt ? "（另有" + danglingLegacyTxt + "）" : ""));

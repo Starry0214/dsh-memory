@@ -311,19 +311,38 @@ function jaccard(a, b) {
  *   - 跳过短句（<12 字）与纯标题行；
  *   - 仅返回 bigram Jaccard ∈ [0.25, 0.95) 的最高分候选旧句。
  */
-export function findSupersedeCandidate(liveSentences, newText, { excludeId = null } = {}) {
+// [4.5.56 / Issue #4-A] 模板化索引/清单行识别（如 `- prog_trace.log ← <sid>（2026-11-30）`），
+//   此类行模板占比极高，charBigrams 极易将不同文件/不同日期误判为同一事实，必须直接排除。
+const TEMPLATED_INDEX_LINE_RE = /^[-*•]\s*.+\s*←\s*[\w<>-]{4,}|^[-*•]\s*T-\d{3,5}\b|^[-*•]\s*\S+\.[a-z0-9]{1,5}\s*[←(（]/i;
+
+export function isTemplatedIndexLine(text) {
+  const t = String(text || "").trim();
+  if (!t) return true;
+  if (TEMPLATED_INDEX_LINE_RE.test(t)) return true;
+  // 包含 `←` 指针且带日期括号的格式化索引行
+  if (t.includes("←") && /[（(]\d{4}-\d{2}-\d{2}[)）]/.test(t)) return true;
+  return false;
+}
+
+export function findSupersedeCandidate(liveSentences, newText, { excludeId = null, topicTier = "main" } = {}) {
+  // [4.5.56 / Issue #4-C] 索引类主题天然是并列清单，永不触发自动 supersede
+  if (topicTier === "index") return null;
   const txt = String(newText || "").trim();
   if (txt.length < 12 || /^#+\s/.test(txt)) return null;
+  if (isTemplatedIndexLine(txt)) return null;
   const bgNew = charBigrams(txt);
   if (bgNew.size < 4) return null;
+  // 短文本（<30字）收紧相似度下限（0.25 -> 0.45），降低模板词重合导致的误报
+  const minSim = txt.length < 30 ? 0.45 : 0.25;
   let best = null;
   let bestSim = 0;
   for (const s of Array.isArray(liveSentences) ? liveSentences : []) {
     if (!s || s.id === excludeId) continue;
     const oldTxt = String(s.text || "").trim();
     if (oldTxt.length < 12 || oldTxt === txt) continue;
+    if (isTemplatedIndexLine(oldTxt)) continue;
     const sim = jaccard(bgNew, charBigrams(oldTxt));
-    if (sim >= 0.25 && sim < 0.95 && sim > bestSim) {
+    if (sim >= minSim && sim < 0.95 && sim > bestSim) {
       bestSim = sim;
       best = { id: s.id, text: oldTxt, sim: Number(sim.toFixed(3)) };
     }
@@ -333,19 +352,26 @@ export function findSupersedeCandidate(liveSentences, newText, { excludeId = nul
 
 /**
  * 对 Dream 新写入的句子列表执行可选 ④maintenanceLlm 自动取代判定：
- *   - 未启用 / 无凭据 / 失败 / 超时 ⇒ 静默跳过（零开销、行为不变，满足 C4）；
- *   - 模型明确判 `via === "host" && shouldSupersede === true` ⇒ 调用 `be.setSentenceSupersedes(newId, oldId)` 并写 `supersedes.index` 与审计。
+ *   - 索引类主题（tier === "index"）一律跳过，防误杀精确字面量索引/清单；
+ *   - 模板化索引行直接跳过；
+ *   - 支持 dryRun=true（仅写 sentence.supersede.dryrun 审计，不实际隐藏旧句）；
+ *   - 未启用 / 无凭据 / 失败 / 超时 ⇒ 静默跳过（零开销、行为不变，满足 C4）。
  */
-export async function runDreamAutoSupersede(store, addedEntries, { maintCfg, deps, cfg = DEFAULT_CAPACITY_CFG } = {}) {
+export async function runDreamAutoSupersede(store, addedEntries, { maintCfg, deps, cfg = DEFAULT_CAPACITY_CFG, dryRun = false } = {}) {
   if (!maintCfg || maintCfg.enabled !== true || !Array.isArray(addedEntries) || !addedEntries.length) {
-    return { checked: 0, superseded: 0, items: [] };
+    return { checked: 0, superseded: 0, skippedIndex: 0, dryRunHits: 0, items: [] };
   }
   const effCfg = {
     ...maintCfg,
     timeoutMs: Math.min(Number(maintCfg.timeoutMs) || cfg.supersedeTimeoutMs, cfg.supersedeTimeoutMs),
   };
+  let lvMap = null;
+  try { lvMap = (store && typeof store.levelMap === "function") ? store.levelMap() : null; } catch { lvMap = null; }
+
   let checked = 0;
   let superseded = 0;
+  let skippedIndex = 0;
+  let dryRunHits = 0;
   const items = [];
   const limit = Math.max(1, Number(cfg.supersedeMaxChecksPerPatch) || 3);
 
@@ -354,8 +380,18 @@ export async function runDreamAutoSupersede(store, addedEntries, { maintCfg, dep
     if (!entry || !entry.topicId || !entry.sentenceId || !entry.text) continue;
     let rt = null;
     try { rt = store.readTopic(entry.topicId); } catch { rt = null; }
+    const topicObj = (store && store.be && typeof store.be.getTopicById === "function")
+      ? store.be.getTopicById(entry.topicId)
+      : { id: entry.topicId, name: (rt && rt.name) || "" };
+    const lv = (lvMap && lvMap.get(entry.topicId)) || "";
+    const topicTier = classifyTopicTier(topicObj || { name: (rt && rt.name) || "" }, lv);
+    if (topicTier === "index") {
+      skippedIndex += 1;
+      continue;
+    }
+
     const live = (rt && Array.isArray(rt.sentences)) ? rt.sentences : [];
-    const cand = findSupersedeCandidate(live, entry.text, { excludeId: entry.sentenceId });
+    const cand = findSupersedeCandidate(live, entry.text, { excludeId: entry.sentenceId, topicTier });
     if (!cand) continue;
     checked += 1;
     let guard = null;
@@ -363,6 +399,20 @@ export async function runDreamAutoSupersede(store, addedEntries, { maintCfg, dep
       guard = await cloudLlm.judgeFactSupersedeViaHost(deps, effCfg, { oldText: cand.text, newText: entry.text });
     } catch { guard = null; }
     if (guard && guard.via === "host" && guard.shouldSupersede === true) {
+      if (dryRun) {
+        dryRunHits += 1;
+        if (typeof store._audit === "function") {
+          try {
+            store._audit("sentence.supersede.dryrun", {
+              at: store.nowMs(), topicId: entry.topicId, sentenceId: entry.sentenceId,
+              oldText: cand.text, newText: entry.text, actor: "dream",
+              detail: { oldSentenceId: cand.id, reason: guard.reason || "", sim: cand.sim, dryRun: true },
+            });
+          } catch { /* non-fatal */ }
+        }
+        items.push({ topicId: entry.topicId, oldId: cand.id, newId: entry.sentenceId, reason: guard.reason || "", dryRun: true });
+        continue;
+      }
       try {
         if (store.be && typeof store.be.setSentenceSupersedes === "function") {
           store.be.setSentenceSupersedes(entry.sentenceId, cand.id);
@@ -383,9 +433,98 @@ export async function runDreamAutoSupersede(store, addedEntries, { maintCfg, dep
       } catch { /* non-fatal */ }
     }
   }
-  return { checked, superseded, items };
+  return { checked, superseded, skippedIndex, dryRunHits, items };
 }
 
+// ── ④-b [4.5.56 / Issue #3-C] 代码侧权威审计统计（替代模型自报失真数字 + 强制呈现 split 行）──
+export function summarizeDreamRoundAudit(store, sinceMs) {
+  const db = store && store.be && store.be.db;
+  if (!db || typeof db.prepare !== "function") return null;
+  const since = Math.max(0, Number(sinceMs) || 0);
+  try {
+    const rows = db.prepare("SELECT op, topic_id, detail FROM audit WHERE at >= ? ORDER BY id ASC").all(since);
+    const splits = [];
+    const touchedTopics = new Set();
+    const rejectedNames = new Set();
+    let sentencesAdded = 0;
+    let sentencesReplaced = 0;
+    let sentencesDeleted = 0;
+    let sentencesSuperseded = 0;
+
+    for (const r of rows) {
+      const op = String(r.op || "");
+      let detail = null;
+      if (r.detail) { try { detail = JSON.parse(r.detail); } catch { detail = null; } }
+      if (op === "topic.split") {
+        splits.push({
+          sourceId: (detail && detail.sourceId) || r.topic_id || "",
+          newTopicId: (detail && detail.newTopicId) || "",
+          moved: Number((detail && detail.moved) || 0),
+          name: (detail && detail.name) || "",
+        });
+        if (r.topic_id) touchedTopics.add(r.topic_id);
+      } else if (op === "sentence.append") {
+        sentencesAdded += 1;
+        if (r.topic_id) touchedTopics.add(r.topic_id);
+      } else if (op === "sentence.replace") {
+        sentencesReplaced += 1;
+        if (r.topic_id) touchedTopics.add(r.topic_id);
+      } else if (op === "sentence.delete") {
+        sentencesDeleted += 1;
+        if (r.topic_id) touchedTopics.add(r.topic_id);
+      } else if (op === "sentence.supersede") {
+        sentencesSuperseded += 1;
+        if (r.topic_id) touchedTopics.add(r.topic_id);
+      } else if (op === "create.reject") {
+        const nm = detail && detail.name ? String(detail.name).trim() : "";
+        if (nm) rejectedNames.add(nm);
+      }
+    }
+    return {
+      newTopicsBySplit: splits.length,
+      splits,
+      touchedTopics: touchedTopics.size,
+      sentencesAdded,
+      sentencesReplaced,
+      sentencesDeleted,
+      sentencesSuperseded,
+      rejectedNames: Array.from(rejectedNames),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function formatDreamAuditSummary(summary) {
+  if (!summary || typeof summary !== "object") return "";
+  const base = `审计权威统计：新建子主题 ${summary.newTopicsBySplit}（splitTopic）· 涉及主题 ${summary.touchedTopics} · 写入句子 ${summary.sentencesAdded} · 替换 ${summary.sentencesReplaced} · 删除 ${summary.sentencesDeleted}`
+    + (summary.sentencesSuperseded > 0 ? ` · 自动取代 ${summary.sentencesSuperseded}` : "");
+  if (!Array.isArray(summary.splits) || !summary.splits.length) return base;
+  const splitLines = summary.splits.map((x) => `split ${x.sourceId} → ${x.newTopicId}（移走 ${x.moved} 句）`).join("；");
+  return `${base}；${splitLines}`;
+}
+
+export function recentCreateRejectNames(store, { days = 7, limit = 5, nowMs = Date.now() } = {}) {
+  const db = store && store.be && store.be.db;
+  if (!db || typeof db.prepare !== "function") return [];
+  const since = nowMs - Math.max(1, Number(days) || 7) * 86400 * 1000;
+  try {
+    const rows = db.prepare("SELECT detail FROM audit WHERE op='create.reject' AND at >= ? ORDER BY id DESC LIMIT 40").all(since);
+    const seen = new Set();
+    for (const r of rows) {
+      if (!r || !r.detail) continue;
+      try {
+        const d = JSON.parse(r.detail);
+        const nm = d && d.name ? String(d.name).trim() : "";
+        if (nm) seen.add(nm);
+        if (seen.size >= limit) break;
+      } catch { /* ignore */ }
+    }
+    return Array.from(seen);
+  } catch {
+    return [];
+  }
+}
 
 // ── ⑤ [Issue #2 F] global.md 条目真实频次校准（基于 topics.last_hit_at 与活句提及次数）──
 function extractEntryKeywords(line) {

@@ -1670,6 +1670,39 @@ export class MemoryStore {
     });
   }
 
+  /** [4.5.56 / Issue #4-D] 撤销误判的 supersede，使旧句重新恢复到活句与检索视图 */
+  unsupersedeSentence({ oldSentenceId = null, newSentenceId = null, reason = '', actor = 'runtime' } = {}) {
+    if (oldSentenceId == null && newSentenceId == null) {
+      throw new MemError('INVALID_ARG', 'unsupersedeSentence 需要 oldSentenceId 或 newSentenceId 之一');
+    }
+    const oid = oldSentenceId != null ? Number(oldSentenceId) : null;
+    const nid = newSentenceId != null ? Number(newSentenceId) : null;
+    let clearedDb = 0;
+    if (typeof this.be.clearSentenceSupersedes === 'function') {
+      clearedDb = this.be.clearSentenceSupersedes({ oldId: oid, newId: nid });
+    }
+    const list = this._jsonMeta('supersedes.index', []);
+    const arr = Array.isArray(list) ? list : [];
+    const kept = [];
+    const removed = [];
+    for (const rec of arr) {
+      const hit = (oid != null && Number(rec && rec.oldId) === oid) || (nid != null && Number(rec && rec.newId) === nid);
+      if (hit) removed.push(rec);
+      else kept.push(rec);
+    }
+    if (removed.length > 0) this._setJsonMeta('supersedes.index', kept);
+    if (clearedDb > 0 || removed.length > 0) {
+      this._audit('sentence.unsupersede', {
+        at: this.nowMs(),
+        topicId: (removed[0] && removed[0].topicId) || null,
+        sentenceId: nid || (removed[0] && removed[0].newId) || null,
+        actor,
+        detail: { oldSentenceId: oid, newSentenceId: nid, clearedDb, removedMeta: removed.length, reason: reason || null },
+      });
+    }
+    return { ok: true, clearedDb, removedMeta: removed.length };
+  }
+
   replaceSentence({ topic, oldText, newText, actor = 'runtime', claimedActor, actualActor }) {
     const ident = resolveActor({ claimed: claimedActor == null ? actor : claimedActor, actual: actualActor });
     if (!can(ident.actor, 'write')) {

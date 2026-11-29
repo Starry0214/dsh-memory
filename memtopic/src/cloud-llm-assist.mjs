@@ -166,7 +166,15 @@ export async function judgeFactSupersedeViaHost(deps, cfg, { oldText, newText } 
   const reply = await callHostDeepSeek(deps, cfg, [
     {
       role: 'system',
-      content: '判断「新结论」是否在更新或纠正「旧结论」所描述的同一事实（如端口、路径、版本、方案变更）。只输出 JSON：{"shouldSupersede":true/false,"reason":"简短理由"}',
+      content: [
+        '判断「新结论」是否在明确更新或纠正「旧结论」所描述的同一事实（如同一服务的端口、路径、版本号、方案定案变更）。',
+        '以下情况【不是】同一事实，必须回答 false：',
+        '1) 同一对象在不同时间点的两条独立记录（如索引条目、日志、清单项、不同日期的记录）；',
+        '2) 仅模板/格式相同，但具体对象（文件名、ID、路径、主题名）不同的条目；',
+        '3) 并列的同类项（如 A.log 与 B.log，或两个独立 bug/任务）。',
+        '只有新句明确表达旧值已变更/废弃/纠正且指向同一对象时才判 true；拿不准一律 false。',
+        '只输出 JSON：{"shouldSupersede":true/false,"reason":"简短理由"}',
+      ].join('\n'),
     },
     { role: 'user', content: `旧结论：${o}\n新结论：${n}` },
   ], { maxTokens: 96, temperature: 0 });

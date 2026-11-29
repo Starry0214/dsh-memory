@@ -280,6 +280,20 @@ export class SqliteBackend {
     if (r.changes > 0) this._localWriteEpoch += 1;
     return r.changes > 0;
   }
+  /** [4.5.56 / Issue #4-D] 撤销取代标记（按 oldId 或 newId 恢复旧句可见性） */
+  clearSentenceSupersedes({ oldId = null, newId = null } = {}) {
+    let changes = 0;
+    if (oldId != null) {
+      const r = this.db.prepare('UPDATE sentences SET supersedes_id=NULL WHERE supersedes_id=?').run(Number(oldId));
+      changes += r.changes || 0;
+    }
+    if (newId != null) {
+      const r = this.db.prepare('UPDATE sentences SET supersedes_id=NULL WHERE id=? AND supersedes_id IS NOT NULL').run(Number(newId));
+      changes += r.changes || 0;
+    }
+    if (changes > 0) this._localWriteEpoch += 1;
+    return changes;
+  }
   /** [opt-p2] 返回所有已被新句取代的旧句 id 列表 */
   listSupersededIds() {
     try {

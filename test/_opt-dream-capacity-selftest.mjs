@@ -207,10 +207,10 @@ async function run() {
       idxSrc.includes('dreamCapGuard.checkStableLayerBudget(') &&
       idxSrc.includes('dreamCapGuard.enforceOverlimitFallbackSplits(') &&
       idxSrc.includes('dreamCapGuard.runDreamAutoSupersede(') &&
-      idxSrc.includes('const PLUGIN_VERSION = "4.5.55";') &&
-      pkgVer === '4.5.55' &&
-      txtVer === '4.5.55';
-    ok(hasAll, 'T19 index.js 4处机械硬约束挂点完整且版本号三处同步(4.5.55)', `pkg=${pkgVer} txt=${txtVer}`);
+      idxSrc.includes('const PLUGIN_VERSION = "4.5.56";') &&
+      pkgVer === '4.5.56' &&
+      txtVer === '4.5.56';
+    ok(hasAll, 'T19 index.js 4处机械硬约束挂点完整且版本号三处同步(4.5.56)', `pkg=${pkgVer} txt=${txtVer}`);
   }
 
   // === T20-T22: [Issue #2 F] global.md 条目真实频次校准 ===
@@ -287,6 +287,86 @@ async function run() {
       const afterHuge = fx.store.readTopic(tHuge.id).chars;
       ok(r25.splits.length === 2 && afterHuge <= 40000 && r25.verdict === 'ok',
         'T25 80K真超限主题单轮连拆2次直接压回40K以内且 verdict=ok', `splits=${r25.splits.length} afterChars=${afterHuge} verdict=${r25.verdict}`);
+    } finally {
+      fx.cleanup();
+    }
+  }
+
+  // === T26-T32: [4.5.56 / Issue #3 & #4] supersede 防误杀 + unsupersede 回滚 + audit 权威统计 ===
+  {
+    const fx = makeSqliteStore();
+    try {
+      // T26: 索引类主题默认关闭 auto-supersede（零 LLM 调用）
+      const tIdx = fx.store.createTopic({ name: '精确字面量索引·明细1', triggers: ['字面量'], actor: 'lead' });
+      fx.store.appendSentence({ topic: tIdx.id, text: '历史条目：端口 8080 对应服务网关配置记录', actor: 'lead' });
+      const sIdxNew = fx.store.appendSentence({ topic: tIdx.id, text: '历史条目：端口 9090 对应服务网关配置记录', actor: 'lead' });
+      const capIdx = [];
+      const r26 = await guard.runDreamAutoSupersede(
+        fx.store,
+        [{ topicId: tIdx.id, sentenceId: sIdxNew.sentenceId, text: '历史条目：端口 9090 对应服务网关配置记录' }],
+        { maintCfg: { enabled: true }, deps: { credentials: credsOk(), env: {}, fetchImpl: mkFetch({ capture: capIdx }) } },
+      );
+      ok(r26.skippedIndex === 1 && r26.superseded === 0 && capIdx.length === 0,
+        'T26 Issue #4-C：索引类主题默认跳过 auto-supersede（零 LLM 调用）', JSON.stringify(r26));
+
+      // T27: Issue #4 真实误报案例 A/B（模板化索引行）被本地预筛直接排除
+      const liveTpl = [
+        { id: 101, text: '- T-0006 ← <sid-a>（2026-11-29）' },
+        { id: 102, text: '- 50mp_size.log ← <sid-b>（2026-11-30）' },
+      ];
+      const candA = guard.findSupersedeCandidate(liveTpl, '- T-0006 ← <sid-a>（2026-11-30）', { excludeId: 201, topicTier: 'main' });
+      const candB = guard.findSupersedeCandidate(liveTpl, '- prog_trace.log ← <sid-b>（2026-11-30）', { excludeId: 202, topicTier: 'main' });
+      ok(candA === null && candB === null,
+        'T27 Issue #4-A：模板化索引行（不同日期/不同文件名）预筛直接排除');
+
+      // T28: LLM 判定 prompt 包含显式反例约束
+      const llmSrc = fs.readFileSync(path.resolve('memtopic/src/cloud-llm-assist.mjs'), 'utf8');
+      ok(llmSrc.includes('以下情况【不是】同一事实，必须回答 false') && llmSrc.includes('并列的同类项'),
+        'T28 Issue #4-B：judgeFactSupersedeViaHost prompt 包含显式反例约束');
+
+      // T29: dryRun=true 只记审计不隐藏旧句
+      const tNorm = fx.store.createTopic({ name: '服务部署端口定案', triggers: ['部署端口'], actor: 'lead' });
+      const sOldDry = fx.store.appendSentence({ topic: tNorm.id, text: '当前网关服务在生产环境默认监听端口号为 8080', actor: 'lead' });
+      const sNewDry = fx.store.appendSentence({ topic: tNorm.id, text: '当前网关服务在生产环境默认监听端口号已改为 9090', actor: 'lead' });
+      const r29 = await guard.runDreamAutoSupersede(
+        fx.store,
+        [{ topicId: tNorm.id, sentenceId: sNewDry.sentenceId, text: '当前网关服务在生产环境默认监听端口号已改为 9090' }],
+        { maintCfg: { enabled: true }, deps: { credentials: credsOk(), env: {}, fetchImpl: mkFetch({ reply: '{"shouldSupersede":true,"reason":"端口变更"}' }) }, dryRun: true },
+      );
+      const liveAfterDry = fx.store.readTopic(tNorm.id).sentences;
+      ok(r29.dryRunHits === 1 && r29.superseded === 0 && liveAfterDry.some((x) => x.id === sOldDry.sentenceId),
+        'T29 Issue #4-D：dryRun=true 仅记审计不隐藏旧句', JSON.stringify(r29));
+
+      // T30: 真正 supersede 后可通过 unsupersedeSentence 回滚恢复旧句可见性
+      const r30a = await guard.runDreamAutoSupersede(
+        fx.store,
+        [{ topicId: tNorm.id, sentenceId: sNewDry.sentenceId, text: '当前网关服务在生产环境默认监听端口号已改为 9090' }],
+        { maintCfg: { enabled: true }, deps: { credentials: credsOk(), env: {}, fetchImpl: mkFetch({ reply: '{"shouldSupersede":true,"reason":"端口变更"}' }) } },
+      );
+      const hiddenBefore = !fx.store.readTopic(tNorm.id).sentences.some((x) => x.id === sOldDry.sentenceId);
+      const unRes = fx.store.unsupersedeSentence({ oldSentenceId: sOldDry.sentenceId, reason: '误杀回滚测试' });
+      const visibleAfter = fx.store.readTopic(tNorm.id).sentences.some((x) => x.id === sOldDry.sentenceId);
+      ok(r30a.superseded === 1 && hiddenBefore && unRes.ok && visibleAfter,
+        'T30 Issue #4-D：unsupersedeSentence 成功撤销取代并恢复旧句可见性');
+
+      // T31: Issue #3-C audit 权威统计 + split 行格式化 + recentCreateRejectNames
+      const tSince = Date.now() - 1000;
+      const tSp = fx.store.createTopic({ name: '审计统计分片测试主题', triggers: ['审计统计'], actor: 'lead' });
+      for (let i = 0; i < 6; i++) fx.store.appendSentence({ topic: tSp.id, text: `审计测试句 ${i + 1}：正文内容`, actor: 'lead' });
+      const spRes = fx.store.splitTopic(tSp.id, { name: '审计统计分片测试主题·分段', count: 3, actor: 'runtime' });
+      try { fx.store.createTopic({ name: '审计统计分片测试主题·自动索引', actor: 'lead' }); } catch {}
+      const aud = guard.summarizeDreamRoundAudit(fx.store, tSince);
+      const line = guard.formatDreamAuditSummary(aud);
+      const rejects = guard.recentCreateRejectNames(fx.store, { days: 7 });
+      ok(aud && aud.newTopicsBySplit === 1 && aud.splits[0].newTopicId === spRes.newTopicId && line.includes('split ' + tSp.id + ' → ' + spRes.newTopicId),
+        'T31 Issue #3-C：summarizeDreamRoundAudit 与 formatDreamAuditSummary 精准还原 split 与写操作数', line);
+      ok(rejects.includes('审计统计分片测试主题·自动索引'),
+        'T31b Issue #3 附录：recentCreateRejectNames 准确提取近期拒建主题名', JSON.stringify(rejects));
+
+      // T32: Issue #3-A/B index.js 提示词已修正矛盾口径
+      const idxSrc2 = fs.readFileSync(path.resolve('index.js'), 'utf8');
+      ok(!idxSrc2.includes('本轮恒 0：dream 无建主题权限') && idxSrc2.includes('仅统计 splitTopic 自动生成的明细子主题') && idxSrc2.includes('summarizeDreamRoundAudit('),
+        'T32 Issue #3-A/B/C：index.js 提示词口径修正且 settle 已接入 audit 权威统计');
     } finally {
       fx.cleanup();
     }
