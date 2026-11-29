@@ -50,6 +50,7 @@ jobs:
           node test/_opt-key-input-selftest.mjs
           node test/_opt-maint-supersede-selftest.mjs
           node test/_opt-rerank-protocol-selftest.mjs
+          node test/_opt-panel-mount-selftest.mjs
 
       - name: Check payload & manifest sync
         # --check 已改为逐条目校验（sha/大小），跨 Node 版本的 zlib 压缩流差异不再假红。

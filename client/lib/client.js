@@ -1251,160 +1251,11 @@ window.__ModuleLoader__.load({
 				onDone: () => { opsDone(); }
 			});
 		}
-		function apply(ctx) {
-			const store = createMemoryStore();
-			let revision = 0;
-			let boundActions = null;
+	// [4.5.50] store / boundActions 必须声明在 __panelFactory 之前 ——
+	//   否则 __panelGet() 里引用 store 会撞 TDZ（Cannot access 'store' before initialization）。
+	const store = createMemoryStore();
+	let boundActions = null;
 
-			let scope;
-			try {
-				// [2026-09-23] settingsScope.bind → configForms.get（dsh 升级改名）
-				scope = ctx.configForms.get(NS);
-			} catch (e) {
-				console.warn("[dsh-memory-client] configForms.get 失败:", e && e.message ? e.message : String(e));
-			}
-
-			// [2026-10-06 修复] **快照不是本命名空间的真值来源**（这正是「设置了会自动变成默认值」的真因）：
-			//   本插件自持久化在 ~/.dsh/memory/.config.json（宿主侧优先级最高），而宿主 settings 文档里只有
-			//   loader/schema 层——cordis.patch.yml 里的配置默认值，加上
-			//   schema 默认 `integrateEnabled: false` / `integrateDays: 7`。
-			//   旧写法把快照 value 无条件写进 store（类型守卫只挡 undefined，挡不住这些**真实的默认值**），
-			//   于是每次镜像刷新（设置页打开 / settings/document-updated / connection/reset）都会把用户刚设好
-			//   的值盖回默认值。现在：快照只提供 status；配置字段一律以 fetchConfig() 的真值为准，并在每次
-			//   快照推送后立刻重新断言（节流）。
-			//   注：revision 原先是「有的调用点先自增再传、sync() 却传自增前的值」——同一刻度被两个约定混用，
-			//   导致快照写入时灵时不灵。统一走 bump()：先自增再传，语义唯一。
-			const bump = () => { revision += 1; return revision; };
-
-			// [2026-09-23 选项1] 真值源头：拉 host 自持久化端点（/dsh-memory/config）刷进 store ——
-			//   否则设置页只认宿主快照里那个（可能不存在的）值，用户看到的不是生效值（实测数字框渲染为空）。
-			const fetchConfig = () => {
-				return fetch("/dsh-memory/config", { cache: "no-store" })
-					.then((r) => (r.ok ? r.json() : null))
-					.then((j) => {
-						if (!j || j.ok !== true || !j.cfg || !boundActions) return;
-						try { boundActions.sync(Object.assign({}, j.cfg, { status: "ready" }), bump()); } catch (e) {}
-					})
-					.catch(() => { /* 端点不可用（宿主降级）时静默，保持当前回显 */ });
-			};
-
-			// 真值拉取节流（1.5s）：镜像刷新可能很密集，避免把端点打爆
-			let lastCfgFetchAt = 0;
-			const refreshConfigThrottled = () => {
-				const now = Date.now();
-				if (now - lastCfgFetchAt < 1500) return;
-				lastCfgFetchAt = now;
-				Promise.resolve(fetchConfig()).catch(() => {});
-			};
-
-			// 把 settings 快照同步进 store（store 实例的 boundActions 由 slots 框架经 inject 工厂提供）
-			//   **只同步 status**：配置字段绝不从快照取值（见上，快照里是本命名空间的默认层）。
-			const sync = () => {
-				if (!boundActions) return;
-				const snap = scope ? scope.getSnapshot() : null;
-				boundActions.sync({ status: (snap && snap.status) || "ready" }, bump());
-				refreshConfigThrottled();   // 快照可能刚把回显改掉 → 立刻用真值覆盖回来
-			};
-
-			if (scope) {
-				scope.subscribe(sync);
-			}
-
-			// [2026-09-23 选项1] 用户配置写入：POST 到 host 端点，成功后拉回生效值刷新 store
-			const patchConfig = (patch) => {
-				return fetch("/dsh-memory/config", {
-					method: "POST",
-					headers: { "content-type": "application/json" },
-					body: JSON.stringify(patch)
-				}).then((r) => r.json().then((j) => Object.assign({ httpOk: r.ok }, j)))
-					.then((j) => {
-						if (!j || j.ok !== true) return { ok: false, error: (j && j.error) || "宿主拒绝写入" };
-						if (j.cfg && boundActions) {
-							try { boundActions.sync(Object.assign({}, j.cfg, { status: "ready" }), bump()); } catch (e) {}
-						}
-						return { ok: true };
-					})
-					.catch((e) => ({ ok: false, error: (e && e.message) ? e.message : String(e) }));
-			};
-
-			const injected = (actions) => {
-				boundActions = actions;
-				sync();
-				Promise.resolve(fetchConfig()).catch(() => {});
-				// [2026-09-23 修复] 原实现丢弃 scope.set() 的 Promise —— 它 resolve(false) 表示宿主拒绝，
-				//   无人观察 ⇒ 写入静默失败且界面无提示。现统一返回 Promise<boolean>，由 UI 决定提示/保留草稿。
-				//   注意：scope 为 undefined（configForms 不可用）时 resolve(false)，走同一条失败提示路径。
-				return {
-					// [2026-09-23 选项1] 写入改走 host 自持久化端点（POST /dsh-memory/config）：
-					//   dsh 0.1.7 的 config-editor 写回校验走 composeEntries(55 层)，本地插件条目恒被拒
-					//   （实测 docAfter 已改而 composed 为空 → 抛 overridden）。端点落盘 ~/.dsh/memory/.config.json，
-					//   优先级高于 loader config；返回 ok:true/false 供 UI 反馈。
-					setConfigField: (field, value) => patchConfig(JSON.parse("{\"" + field + "\":" + JSON.stringify(value) + "}"))
-				};
-			};
-
-			ctx.slots.inject("settings.general.item", () => ctx.slots.register({
-				name: "settings.general.item",
-				id: "dsh-memory",
-				order: 12,
-				store: store,
-				inject: injected
-			}, MemorySettingsEntry));   // [4.5.47] 设置页只留跳转入口，完整配置在左侧记忆面板
-			// [header-memory-indicator 2026-11-07] 会话标题栏动作区（slot scope:session，props 带 sessionId）
-			//   id 必须唯一（契约 registerOptions 要求），order 小、排在 shipped actions 之后，不抢标题。
-			try {
-				ctx.slots.inject("conversation.session.header.actions", () => ctx.slots.register({
-					name: "conversation.session.header.actions",
-					id: "dsh-memory-status",
-					order: 20,
-					label: "记忆状态"
-				}, HeaderMemoryIndicator));
-			} catch (eHeader) {
-				console.warn("[dsh-memory-client] 标题栏记忆状态注册失败（忽略，不影响设置页）:", eHeader && eHeader.message ? eHeader.message : String(eHeader));
-			}
-
-			// [memory-ops-toast 2026-11-08] shell.overlay（kind:"list"）：记忆操作 Toast 常驻浮层
-			try {
-				if (primitives && typeof primitives.Toast === "function") ctx.slots.inject("shell.overlay", () => ctx.slots.register({
-					name: "shell.overlay",
-					id: "dsh-memory-ops-toast"
-				}, MemoryOpsToast));
-			} catch (eToast) {
-				console.warn("[dsh-memory-client] 记忆操作 Toast 注册失败（忽略，不影响设置页/标题栏）:", eToast && eToast.message ? eToast.message : String(eToast));
-			}
-			// 轮询 ops.json（2s；隐藏页暂停；apply 卸载时清 timer）
-			try { ctx.effect(() => { startOpsPolling(); return () => { stopOpsPolling(); }; }); } catch (ePoll) { /* 静默 */ }
-
-			// [4.5.50] 旧的两节面板不再注册 main/sidebar 槽位。
-			//   用户口径：「两个插件整合进记忆插件吧」+「保留基础设置作为第 7 个 Tab」
-			//   ⇒ 槽位让给六分区面板（原独立插件已原样搬入下方 IIFE），
-			//     旧面板的配置内容由六分区面板的「设置」第 7 个 Tab 承载。
-			//   保留 MemorySidebarPanel / MemorySettingsRow / CostPanel 组件本身（六分区里复用）。
-			console.log("[dsh-memory-client] 设置行已注册；左侧面板槽位交给六分区面板（原独立插件整合）");
-
-		// [4.5.50] 六分区面板（原独立插件整合）。放最后：失败不影响设置页注册。
-		try { __panelGet().apply(ctx); } catch (eP2) { console.warn("[dsh-memory-client] 六分区面板挂载失败:", eP2 && eP2.message ? eP2.message : String(eP2)); }
-		}
-
-		// [memory-ops-toast] 自测钩子（纯内存队列，生产行为不变；仅供 test/_memory-toast-selftest.mjs）
-		exports.__opsTest = {
-			enqueue: opsEnqueue,
-			queue: opsQueue,
-			active: () => opsActive,
-			done: opsDone,
-			baseText: opsBaseText,
-			itemText: opsItemText,
-			reset: () => { opsQueue.length = 0; opsActive = null; opsLastTs = 0; },
-			mergeMs: OPS_MERGE_MS,
-			queueMax: OPS_QUEUE_MAX,
-			holdMs: OPS_HOLD_MS,
-			pollMs: OPS_POLL_MS
-		};
-
-	// [4.5.50] 六分区记忆面板（原独立插件 @dsh-local/view-f1f34574… v1.1.0 原样搬入）
-	//   用户口径：「两个插件整合进记忆插件吧」「保留基础设置作为第 7 个 Tab」
-	//   用 IIFE 隔离作用域：原代码有自己的 NS/PANEL_ID/React 等标识符，避免与本文件冲突。
-	// [4.5.50] 延迟工厂：六分区代码在 apply() 里才实例化（此时 store/boundActions 已就绪）
 	const __panelFactory = ((outerStore, panelInjected) => {
       // ═══════════════════════════════════════════════════════════════════════════
       // [4.5.50] 六分区记忆面板（原独立插件 @dsh-local/view-f1f34574… v1.1.0 原样搬入）
@@ -3163,6 +3014,159 @@ window.__ModuleLoader__.load({
 		if (!__panelInstance) __panelInstance = __panelFactory(store, () => boundActions);
 		return __panelInstance;
 	}
+
+		function apply(ctx) {
+			let revision = 0;
+
+			let scope;
+			try {
+				// [2026-09-23] settingsScope.bind → configForms.get（dsh 升级改名）
+				scope = ctx.configForms.get(NS);
+			} catch (e) {
+				console.warn("[dsh-memory-client] configForms.get 失败:", e && e.message ? e.message : String(e));
+			}
+
+			// [2026-10-06 修复] **快照不是本命名空间的真值来源**（这正是「设置了会自动变成默认值」的真因）：
+			//   本插件自持久化在 ~/.dsh/memory/.config.json（宿主侧优先级最高），而宿主 settings 文档里只有
+			//   loader/schema 层——cordis.patch.yml 里的配置默认值，加上
+			//   schema 默认 `integrateEnabled: false` / `integrateDays: 7`。
+			//   旧写法把快照 value 无条件写进 store（类型守卫只挡 undefined，挡不住这些**真实的默认值**），
+			//   于是每次镜像刷新（设置页打开 / settings/document-updated / connection/reset）都会把用户刚设好
+			//   的值盖回默认值。现在：快照只提供 status；配置字段一律以 fetchConfig() 的真值为准，并在每次
+			//   快照推送后立刻重新断言（节流）。
+			//   注：revision 原先是「有的调用点先自增再传、sync() 却传自增前的值」——同一刻度被两个约定混用，
+			//   导致快照写入时灵时不灵。统一走 bump()：先自增再传，语义唯一。
+			const bump = () => { revision += 1; return revision; };
+
+			// [2026-09-23 选项1] 真值源头：拉 host 自持久化端点（/dsh-memory/config）刷进 store ——
+			//   否则设置页只认宿主快照里那个（可能不存在的）值，用户看到的不是生效值（实测数字框渲染为空）。
+			const fetchConfig = () => {
+				return fetch("/dsh-memory/config", { cache: "no-store" })
+					.then((r) => (r.ok ? r.json() : null))
+					.then((j) => {
+						if (!j || j.ok !== true || !j.cfg || !boundActions) return;
+						try { boundActions.sync(Object.assign({}, j.cfg, { status: "ready" }), bump()); } catch (e) {}
+					})
+					.catch(() => { /* 端点不可用（宿主降级）时静默，保持当前回显 */ });
+			};
+
+			// 真值拉取节流（1.5s）：镜像刷新可能很密集，避免把端点打爆
+			let lastCfgFetchAt = 0;
+			const refreshConfigThrottled = () => {
+				const now = Date.now();
+				if (now - lastCfgFetchAt < 1500) return;
+				lastCfgFetchAt = now;
+				Promise.resolve(fetchConfig()).catch(() => {});
+			};
+
+			// 把 settings 快照同步进 store（store 实例的 boundActions 由 slots 框架经 inject 工厂提供）
+			//   **只同步 status**：配置字段绝不从快照取值（见上，快照里是本命名空间的默认层）。
+			const sync = () => {
+				if (!boundActions) return;
+				const snap = scope ? scope.getSnapshot() : null;
+				boundActions.sync({ status: (snap && snap.status) || "ready" }, bump());
+				refreshConfigThrottled();   // 快照可能刚把回显改掉 → 立刻用真值覆盖回来
+			};
+
+			if (scope) {
+				scope.subscribe(sync);
+			}
+
+			// [2026-09-23 选项1] 用户配置写入：POST 到 host 端点，成功后拉回生效值刷新 store
+			const patchConfig = (patch) => {
+				return fetch("/dsh-memory/config", {
+					method: "POST",
+					headers: { "content-type": "application/json" },
+					body: JSON.stringify(patch)
+				}).then((r) => r.json().then((j) => Object.assign({ httpOk: r.ok }, j)))
+					.then((j) => {
+						if (!j || j.ok !== true) return { ok: false, error: (j && j.error) || "宿主拒绝写入" };
+						if (j.cfg && boundActions) {
+							try { boundActions.sync(Object.assign({}, j.cfg, { status: "ready" }), bump()); } catch (e) {}
+						}
+						return { ok: true };
+					})
+					.catch((e) => ({ ok: false, error: (e && e.message) ? e.message : String(e) }));
+			};
+
+			const injected = (actions) => {
+				boundActions = actions;
+				sync();
+				Promise.resolve(fetchConfig()).catch(() => {});
+				// [2026-09-23 修复] 原实现丢弃 scope.set() 的 Promise —— 它 resolve(false) 表示宿主拒绝，
+				//   无人观察 ⇒ 写入静默失败且界面无提示。现统一返回 Promise<boolean>，由 UI 决定提示/保留草稿。
+				//   注意：scope 为 undefined（configForms 不可用）时 resolve(false)，走同一条失败提示路径。
+				return {
+					// [2026-09-23 选项1] 写入改走 host 自持久化端点（POST /dsh-memory/config）：
+					//   dsh 0.1.7 的 config-editor 写回校验走 composeEntries(55 层)，本地插件条目恒被拒
+					//   （实测 docAfter 已改而 composed 为空 → 抛 overridden）。端点落盘 ~/.dsh/memory/.config.json，
+					//   优先级高于 loader config；返回 ok:true/false 供 UI 反馈。
+					setConfigField: (field, value) => patchConfig(JSON.parse("{\"" + field + "\":" + JSON.stringify(value) + "}"))
+				};
+			};
+
+			ctx.slots.inject("settings.general.item", () => ctx.slots.register({
+				name: "settings.general.item",
+				id: "dsh-memory",
+				order: 12,
+				store: store,
+				inject: injected
+			}, MemorySettingsEntry));   // [4.5.47] 设置页只留跳转入口，完整配置在左侧记忆面板
+			// [header-memory-indicator 2026-11-07] 会话标题栏动作区（slot scope:session，props 带 sessionId）
+			//   id 必须唯一（契约 registerOptions 要求），order 小、排在 shipped actions 之后，不抢标题。
+			try {
+				ctx.slots.inject("conversation.session.header.actions", () => ctx.slots.register({
+					name: "conversation.session.header.actions",
+					id: "dsh-memory-status",
+					order: 20,
+					label: "记忆状态"
+				}, HeaderMemoryIndicator));
+			} catch (eHeader) {
+				console.warn("[dsh-memory-client] 标题栏记忆状态注册失败（忽略，不影响设置页）:", eHeader && eHeader.message ? eHeader.message : String(eHeader));
+			}
+
+			// [memory-ops-toast 2026-11-08] shell.overlay（kind:"list"）：记忆操作 Toast 常驻浮层
+			try {
+				if (primitives && typeof primitives.Toast === "function") ctx.slots.inject("shell.overlay", () => ctx.slots.register({
+					name: "shell.overlay",
+					id: "dsh-memory-ops-toast"
+				}, MemoryOpsToast));
+			} catch (eToast) {
+				console.warn("[dsh-memory-client] 记忆操作 Toast 注册失败（忽略，不影响设置页/标题栏）:", eToast && eToast.message ? eToast.message : String(eToast));
+			}
+			// 轮询 ops.json（2s；隐藏页暂停；apply 卸载时清 timer）
+			try { ctx.effect(() => { startOpsPolling(); return () => { stopOpsPolling(); }; }); } catch (ePoll) { /* 静默 */ }
+
+			// [4.5.50] 旧的两节面板不再注册 main/sidebar 槽位。
+			//   用户口径：「两个插件整合进记忆插件吧」+「保留基础设置作为第 7 个 Tab」
+			//   ⇒ 槽位让给六分区面板（原独立插件已原样搬入下方 IIFE），
+			//     旧面板的配置内容由六分区面板的「设置」第 7 个 Tab 承载。
+			//   保留 MemorySidebarPanel / MemorySettingsRow / CostPanel 组件本身（六分区里复用）。
+			console.log("[dsh-memory-client] 设置行已注册；左侧面板槽位交给六分区面板（原独立插件整合）");
+
+		// [4.5.50] 六分区面板（原独立插件整合）。放最后：失败不影响设置页注册。
+		try { __panelGet().apply(ctx); } catch (eP2) { console.warn("[dsh-memory-client] 六分区面板挂载失败:", eP2 && eP2.message ? eP2.message : String(eP2)); }
+		}
+
+		// [memory-ops-toast] 自测钩子（纯内存队列，生产行为不变；仅供 test/_memory-toast-selftest.mjs）
+		exports.__opsTest = {
+			enqueue: opsEnqueue,
+			queue: opsQueue,
+			active: () => opsActive,
+			done: opsDone,
+			baseText: opsBaseText,
+			itemText: opsItemText,
+			reset: () => { opsQueue.length = 0; opsActive = null; opsLastTs = 0; },
+			mergeMs: OPS_MERGE_MS,
+			queueMax: OPS_QUEUE_MAX,
+			holdMs: OPS_HOLD_MS,
+			pollMs: OPS_POLL_MS
+		};
+
+	// [4.5.50] 六分区记忆面板（原独立插件 @dsh-local/view-f1f34574… v1.1.0 原样搬入）
+	//   用户口径：「两个插件整合进记忆插件吧」「保留基础设置作为第 7 个 Tab」
+	//   用 IIFE 隔离作用域：原代码有自己的 NS/PANEL_ID/React 等标识符，避免与本文件冲突。
+	// [4.5.50] 延迟工厂：六分区代码在 apply() 里才实例化（此时 store/boundActions 已就绪）
 
 
 	// [4.5.50] 六分区面板需要 slots / locale（原插件自带，合并进来）
