@@ -247,6 +247,51 @@ async function run() {
     }
   }
 
+  // === T23-T25: [Issue #2 生产库核验反馈] levelMap 档位口径 + 物理墓碑假超限防呆 + 同主题单轮连拆收敛 ===
+  {
+    const fx = makeSqliteStore();
+    try {
+      // T23: detail 档位 20,000 字符主题不应被 collectOverlimitTopicsFromStore 误判为 main(9K) 超限
+      const tDetail = fx.store.createTopic({ name: '常规明细记录', triggers: ['常规明细'], actor: 'lead' });
+      fx.store.setLevel(tDetail.id, 'detail', { actor: 'runtime' });
+      for (let i = 0; i < 10; i++) {
+        fx.store.appendSentence({ topic: tDetail.id, text: `第${i + 1}条明细：` + '明'.repeat(1900), actor: 'lead' });
+      }
+      const scanned = guard.collectOverlimitTopicsFromStore(fx.store);
+      ok(!scanned.some((x) => x.id === tDetail.id), 'T23 collectOverlimitTopicsFromStore 走 levelMap()，20K detail 主题不误报超限', `scanned=${scanned.length}`);
+
+      // T24: 物理超限但已 note-compact 墓碑化（活跃仅 57 字）的假超限主题传入 enforceOverlimitFallbackSplits，直接跳过且 verdict=ok
+      const tCompacted = fx.store.createTopic({ name: '笔记·会话流水归档', triggers: ['会话流水'], actor: 'lead' });
+      const idsToDel = [];
+      for (let i = 0; i < 20; i++) {
+        const ap = fx.store.appendSentence({ topic: tCompacted.id, text: `旧流水${i}：` + '流'.repeat(2500), actor: 'lead' });
+        idsToDel.push(ap.sentenceId);
+      }
+      for (const sid of idsToDel) fx.store.deleteSentence(tCompacted.id, { sentenceId: sid }, { actor: 'runtime' });
+      fx.store.appendSentence({ topic: tCompacted.id, text: '> 已收敛 20 句（note-compact 指针）', actor: 'runtime' });
+      const r24 = guard.enforceOverlimitFallbackSplits(fx.store, [
+        { id: tCompacted.id, name: tCompacted.name, chars: 50000, limit: 40000, level: 'detail', stuckRounds: 3 },
+      ]);
+      ok(r24.splits.length === 0 && r24.verdict === 'ok' && r24.skipped.some((s) => s.id === tCompacted.id && s.reason === 'already_within_live_limit'),
+        'T24 墓碑假超限主题(T-0560类)经活跃口径复核跳过且不误亮 capacity_incomplete', JSON.stringify(r24.skipped));
+
+      // T25: 80K 真超限 detail 主题单轮连拆 2 次直接压回 40K 以内（verdict=ok）
+      const tHuge = fx.store.createTopic({ name: '巨型项目技术定案', triggers: ['技术定案'], actor: 'lead' });
+      fx.store.setLevel(tHuge.id, 'detail', { actor: 'runtime' });
+      for (let i = 0; i < 20; i++) {
+        fx.store.appendSentence({ topic: tHuge.id, text: `2026-11-${String((i % 28) + 1).padStart(2, '0')} 结论${i}：` + '案'.repeat(3900), actor: 'lead' });
+      }
+      const r25 = guard.enforceOverlimitFallbackSplits(fx.store, [
+        { id: tHuge.id, name: tHuge.name, chars: 79000, limit: 40000, level: 'detail', stuckRounds: 2 },
+      ]);
+      const afterHuge = fx.store.readTopic(tHuge.id).chars;
+      ok(r25.splits.length === 2 && afterHuge <= 40000 && r25.verdict === 'ok',
+        'T25 80K真超限主题单轮连拆2次直接压回40K以内且 verdict=ok', `splits=${r25.splits.length} afterChars=${afterHuge} verdict=${r25.verdict}`);
+    } finally {
+      fx.cleanup();
+    }
+  }
+
   console.log(`\nSUMMARY: ${pass} passed, ${fails.length} failed`);
 }
 

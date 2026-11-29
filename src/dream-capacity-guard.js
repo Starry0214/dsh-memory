@@ -16,6 +16,7 @@ export const DEFAULT_CAPACITY_CFG = Object.freeze({
   stableCharLimits: Object.freeze({ "global.md": 3000, "index.md": 2000 }),
   stableByteLimits: Object.freeze({ "global.md": 4608, "index.md": 4608 }),
   maxAutoSplitsPerRound: 2,
+  maxSplitsPerTopicPerRound: 2,
   fallbackRatioTrigger: 1.5,
   fallbackStuckTrigger: 2,
   minSentencesForSplit: 4,
@@ -140,11 +141,16 @@ export function collectOverlimitTopicsFromStore(store, cfg = DEFAULT_CAPACITY_CF
   if (!store || !store.be || typeof store.be.listTopics !== "function") return [];
   const merged = { ...DEFAULT_CAPACITY_CFG, ...(cfg || {}) };
   const rows = store.be.listTopics() || [];
+  // [4.5.55 fix / Issue #2 comment] be.listTopics() 不含 level 字段，必须走 store.levelMap() 取真实档位，
+  //   避免 9K–40K 的正常 detail 主题被误判为 main(9K) 超限。
+  let lvMap = null;
+  try { lvMap = typeof store.levelMap === "function" ? store.levelMap() : null; } catch { lvMap = null; }
   const out = [];
   for (const t of rows) {
     if (!t || !t.id) continue;
     if (String(t.state || "active") !== "active") continue;
-    const tier = classifyTopicTier(t, t.level || "");
+    const lv = (lvMap && lvMap.get(t.id)) || t.level || "";
+    const tier = classifyTopicTier(t, lv);
     if (tier === "index") continue;
     let rt = null;
     try { rt = store.readTopic(t.id); } catch { continue; }
@@ -162,12 +168,19 @@ export function collectOverlimitTopicsFromStore(store, cfg = DEFAULT_CAPACITY_CF
         limit,
         ratio: Number((chars / limit).toFixed(2)),
         tier,
-        level: t.level || tier,
+        level: lv || tier,
       });
     }
   }
   out.sort((a, b) => b.ratio - a.ratio);
   return out;
+}
+
+function liveCharsOf(rt) {
+  if (!rt) return 0;
+  if (typeof rt.chars === "number") return rt.chars;
+  if (Array.isArray(rt.sentences)) return rt.sentences.reduce((a, s) => a + String((s && s.text) || "").length, 0);
+  return 0;
 }
 
 export function enforceOverlimitFallbackSplits(store, overTopics, opts = {}) {
@@ -178,63 +191,94 @@ export function enforceOverlimitFallbackSplits(store, overTopics, opts = {}) {
   const remainingOverlimit = [];
   const list = Array.isArray(overTopics) ? overTopics : [];
   let budget = Math.max(0, Number(cfg.maxAutoSplitsPerRound) || 2);
+  const maxPerTopic = Math.max(1, Number(cfg.maxSplitsPerTopicPerRound) || 2);
+  let lvMap = null;
+  try { lvMap = (store && typeof store.levelMap === "function") ? store.levelMap() : null; } catch { lvMap = null; }
 
   for (const item of list) {
     const tid = item && (item.topicId || item.id);
     if (!tid) continue;
-    const tier = item.tier || classifyTopicTier({ name: item.name }, item.level || "");
+    const resolvedLevel = item.level || (lvMap && lvMap.get(tid)) || "";
+    const tier = item.tier || classifyTopicTier({ name: item.name }, resolvedLevel);
     // index 档（如精确字面量索引 200K）按设计就该大，永不机械分片，也不计入 capacity_incomplete
     if (tier === "index") {
       skipped.push({ id: tid, topicId: tid, name: item.name, reason: "index_tier_exempt" });
       continue;
     }
     const limit = Number(item.limit) || tierLimitOf(tier, cfg);
-    const ratio = Number(item.ratio) || (limit > 0 ? (Number(item.chars) || 0) / limit : 0);
+
+    // [4.5.55 fix / Issue #2 comment] 始终以活跃层（readTopic/_liveSentences）二次复核：
+    //   若调用方传入物理口径脏列表（如已 note-compact 的 T-0560：物理 553K / 活跃 57 字），直接跳过且不计入 remainingOverlimit。
+    let rt = null;
+    try { rt = store.readTopic(tid); } catch { rt = null; }
+    let liveChars = liveCharsOf(rt);
+    if (rt && liveChars <= limit) {
+      skipped.push({ id: tid, topicId: tid, name: item.name, reason: "already_within_live_limit", liveChars, limit });
+      continue;
+    }
+
+    const effectiveChars = rt ? liveChars : (Number(item.chars) || 0);
+    const ratio = limit > 0 ? effectiveChars / limit : 0;
     const stuck = Number(item.stuckRounds) || 0;
     const needsFallback = (ratio >= cfg.fallbackRatioTrigger) || (stuck >= cfg.fallbackStuckTrigger);
 
     if (!needsFallback || budget <= 0) {
-      remainingOverlimit.push({ ...item, id: tid, topicId: tid });
+      remainingOverlimit.push({ ...item, id: tid, topicId: tid, chars: effectiveChars, ratio: Number(ratio.toFixed(2)) });
       continue;
     }
 
-    let rt = null;
-    try { rt = store.readTopic(tid); } catch { rt = null; }
-    const sents = (rt && Array.isArray(rt.sentences)) ? rt.sentences : [];
-    const count = pickSafeSplitCount(sents);
-    if (count < 2 || sents.length < cfg.minSentencesForSplit) {
-      const sk = { id: tid, topicId: tid, name: item.name, reason: "unsplittable_few_sentences", sentences: sents.length };
-      skipped.push(sk);
-      skippedUnsplittable.push(sk);
-      remainingOverlimit.push({ ...item, id: tid, topicId: tid });
-      continue;
-    }
-
+    let topicSplits = 0;
+    let failedOrUnsplittable = false;
     const baseName = String(item.name || tid).replace(/·续\d+$/, "");
-    const splitName = `${baseName}·分段-${new Date().toISOString().slice(0, 10)}`;
-    try {
-      const res = store.splitTopic(tid, { name: splitName, count, actor: "runtime" });
-      budget -= 1;
-      splits.push({
-        fromId: tid,
-        fromName: item.name,
-        toId: (res && res.newTopicId) || (res && res.created && res.created.id) || (res && res.toId) || "",
-        toName: (res && res.newName) || (res && res.created && res.created.name) || splitName,
-        movedCount: count,
-      });
-      // 检查拆分后原主题是否仍超限
+    const dateTag = new Date().toISOString().slice(0, 10);
+
+    while (liveChars > limit && topicSplits < maxPerTopic && budget > 0) {
+      const sents = (rt && Array.isArray(rt.sentences)) ? rt.sentences : [];
+      const count = pickSafeSplitCount(sents);
+      if (count < 2 || sents.length < cfg.minSentencesForSplit) {
+        const sk = { id: tid, topicId: tid, name: item.name, reason: "unsplittable_few_sentences", sentences: sents.length };
+        skipped.push(sk);
+        skippedUnsplittable.push(sk);
+        failedOrUnsplittable = true;
+        break;
+      }
+
+      const splitName = topicSplits === 0
+        ? `${baseName}·分段-${dateTag}`
+        : `${baseName}·分段-${dateTag}-${topicSplits + 1}`;
+      const beforeChars = liveChars;
       try {
-        const after = store.readTopic(tid);
-        const afterChars = (after && typeof after.chars === "number")
-          ? after.chars
-          : ((after && Array.isArray(after.sentences)) ? after.sentences.reduce((a, s) => a + String((s && s.text) || "").length, 0) : 0);
-        if (afterChars > limit) remainingOverlimit.push({ ...item, id: tid, topicId: tid, chars: afterChars, ratio: Number((afterChars / limit).toFixed(2)) });
-      } catch { /* ignore */ }
-    } catch (e) {
-      const sk = { id: tid, topicId: tid, name: item.name, reason: String((e && e.message) || e).slice(0, 80) };
-      skipped.push(sk);
-      skippedUnsplittable.push(sk);
-      remainingOverlimit.push({ ...item, id: tid, topicId: tid });
+        const res = store.splitTopic(tid, { name: splitName, count, actor: "runtime" });
+        budget -= 1;
+        topicSplits += 1;
+        splits.push({
+          fromId: tid,
+          fromName: item.name,
+          toId: (res && res.newTopicId) || (res && res.created && res.created.id) || (res && res.toId) || "",
+          toName: (res && res.newName) || (res && res.created && res.created.name) || splitName,
+          movedCount: count,
+        });
+        try {
+          rt = store.readTopic(tid);
+          liveChars = liveCharsOf(rt);
+        } catch {
+          break;
+        }
+        // 严格进度保护：若拆完字符未净降，立刻退出防死循环
+        if (liveChars >= beforeChars) break;
+      } catch (e) {
+        const sk = { id: tid, topicId: tid, name: item.name, reason: String((e && e.message) || e).slice(0, 80) };
+        skipped.push(sk);
+        skippedUnsplittable.push(sk);
+        failedOrUnsplittable = true;
+        break;
+      }
+    }
+
+    if (liveChars > limit || failedOrUnsplittable) {
+      if (liveChars > limit) {
+        remainingOverlimit.push({ ...item, id: tid, topicId: tid, chars: liveChars, ratio: Number((liveChars / limit).toFixed(2)) });
+      }
     }
   }
 
