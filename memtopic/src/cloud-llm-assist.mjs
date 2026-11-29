@@ -413,7 +413,22 @@ export async function testCloudEndpoint(kind, rawCfg = {}) {
       const cfg = normalizeSemanticCfg({ ...(rawCfg || {}), enabled: true });
       const url = resolveEmbeddingEndpoint(cfg);
       if (!url || !cfg.model) return { ok: false, status: 400, latencyMs: Date.now() - t0, hasEnvKey: false, message: '请先填写 endpoint（完整地址）与 model' };
-      const apiKey = resolveEnvKey(cfg.apiKeyEnv);
+      // [4.5.54 修] 原写法 `resolveEnvKey(cfg.apiKeyEnv)` **只读 process.env**，
+      //   而用户在面板里填的 Key 是落进 **DSH 凭据库**（source=credentials），不在环境变量里
+      //   ⇒ 探活必报 hasEnvKey:false + HTTP 401（真机实测，而同一把 Key 走 rerank 正常）。
+      //   与 fetchEmbedding 对齐成三级优先：① cfg.apiKey 明文 ② 宿主凭据服务 ③ process.env。
+      let apiKey = (typeof cfg.apiKey === 'string' && cfg.apiKey.trim()) ? cfg.apiKey.trim() : '';
+      if (!apiKey && cfg.apiKeyEnv) {
+        const ref = String(cfg.apiKeyEnv).trim();
+        try {
+          const svc = rawCfg && rawCfg.__credentials;
+          if (svc && typeof svc.resolve === 'function') {
+            const hit = await svc.resolve(ref);
+            if (hit && typeof hit.value === 'string' && hit.value.trim()) apiKey = hit.value.trim();
+          }
+        } catch { /* 忽略，回退环境变量 */ }
+        if (!apiKey && typeof process !== 'undefined' && process.env) apiKey = String(process.env[ref] || '').trim();
+      }
       const headers = { 'content-type': 'application/json' };
       if (cfg.protocol !== 'ollama' && apiKey) headers.authorization = `Bearer ${apiKey}`;
       if (cfg.extraHeaders) for (const [hk, hv] of Object.entries(cfg.extraHeaders)) if (hv != null) headers[hk.toLowerCase()] = String(hv);
@@ -423,7 +438,7 @@ export async function testCloudEndpoint(kind, rawCfg = {}) {
       const tm = setTimeout(() => ctrl.abort(), Math.min(cfg.timeoutMs, 6000));
       try {
         const res = await fetch(url, { method: 'POST', headers, body: JSON.stringify(body), signal: ctrl.signal });
-        return { ok: res.ok, status: res.status, latencyMs: Date.now() - t0, hasEnvKey: cfg.protocol === 'ollama' ? true : !!apiKey, message: res.ok ? 'Embedding 连通正常' : `HTTP ${res.status}` };
+        return { ok: res.ok, status: res.status, latencyMs: Date.now() - t0, hasEnvKey: cfg.protocol === 'ollama' ? true : !!apiKey, message: res.ok ? 'Embedding 连通正常' : (apiKey ? `HTTP ${res.status}` : `HTTP ${res.status}（未找到 API Key：请在面板填入，或设置凭据 ${cfg.apiKeyEnv || '（未填变量名）'}）`) };
       } finally { clearTimeout(tm); }
     }
     return { ok: false, status: 400, latencyMs: Date.now() - t0, hasEnvKey: false, message: '未知测试类型: ' + k };

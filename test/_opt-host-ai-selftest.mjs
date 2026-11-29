@@ -8,6 +8,7 @@
 //   3) 配置面只有 enabled（不需要 endpoint/key/model 就能启用）
 //   4) 没配 Key / 请求失败 ⇒ 静默 null，绝不抛、绝不阻塞
 //   5) 低消耗：max_tokens 受限（改写 64 / 判定 96）
+import fs from "node:fs";
 import {
   callHostDeepSeek, judgeFactSupersedeViaHost, expandZeroHitQueryViaHost,
   normalizeExpansionCfg, normalizeMaintLlmCfg, parseKeywordList,
@@ -185,6 +186,30 @@ const creds = (value) => ({ resolve: async () => (value == null ? null : { value
 
   globalThis.fetch = origFetch;
   srv.close();
+}
+
+// ══════════ H-EMB. embedding 探活必须读宿主凭据（4.5.54 修）══════════
+//   事故：面板点「测试连通性」报 hasEnvKey:false + HTTP 401，而同一把 Key 走 rerank 正常。
+//   根因：testCloudEndpoint 的 embedding 分支用 resolveEnvKey(apiKeyEnv) —— **只读 process.env**，
+//        但用户在面板填的 Key 落进 DSH 凭据库（source=credentials），不在环境变量里。
+//   修法：对齐 fetchEmbedding 的三级优先（cfg.apiKey → 宿主凭据服务 → process.env）。
+{
+  const src = fs.readFileSync("memtopic/src/cloud-llm-assist.mjs", "utf8");
+  const embBlock = src.match(/if \(k === 'embedding'\) \{[\s\S]*?\n    \}/);
+  ok(!!embBlock, 'H-EMB0 找到 embedding 探活分支');
+  if (embBlock) {
+    const b = embBlock[0];
+    // 只检查**代码行**（剔除注释），否则注释里提到旧写法会误报
+    const codeOnly = b.split(/\r?\n/).filter((l) => !/^\s*\/\//.test(l)).join('\n');
+    ok(!/resolveEnvKey\(cfg\.apiKeyEnv\)/.test(codeOnly), 'H-EMB1 ★ 不再只用 resolveEnvKey（它只读 process.env）');
+    ok(/__credentials/.test(b), 'H-EMB2 读宿主凭据服务 rawCfg.__credentials');
+    ok(/svc\.resolve\(ref\)/.test(b), 'H-EMB3 调 credentials.resolve(apiKeyEnv)');
+    ok(/process\.env\[ref\]/.test(b), 'H-EMB4 回退 process.env');
+    // 顺序：凭据服务必须在 env 之前
+    const iCred = b.indexOf('svc.resolve(ref)');
+    const iEnv = b.indexOf('process.env[ref]');
+    ok(iCred > 0 && iEnv > iCred, 'H-EMB5 凭据服务优先于环境变量');
+  }
 }
 
 console.log('\nopt-host-ai-selftest: ' + (fails.length ? (pass + ' PASS / ' + fails.length + ' FAIL') : 'ALL PASS (' + pass + ' 项)'));
