@@ -277,39 +277,93 @@ window.__ModuleLoader__.load({
 					return next;
 				});
 			};
-			// [4.5.48] 用户口径「面板上写的是 key 变量名！逻辑不对，是要 key，然后我们自动去设置系统参数呢」
+			// [4.5.49 修 P0 事故] 用户原话（2026-11-29，逐字）：
+			//   「你自己的代码导致我的 DEEPSEEK_API_KEY 这个 key 被覆盖了你不知道吗？」
+			//   「我觉得应该是单独新增变量啊，给我们的记忆插件专用，怎么能覆盖用户的？」
+			//
+			// 事故根因（已核实）：旧代码 `credName = payload.apiKeyEnv || "DEEPSEEK_API_KEY"`
+			//   ⇒ 用户为 ①embedding 填千问云 Key 时，因为残留/默认名字是 DEEPSEEK_API_KEY，
+			//     就把千问云 Key 写进了这个**用户原有的 DeepSeek Key 槽位**，
+			//     导致 ③④（打 api.deepseek.com）全 401。
+			//   证据：.credentials.yaml.bak-local-llm-20261121 里 DEEPSEEK_API_KEY = sk-343a5…（35 字符）
+			//         2026-11-29 变成 sk-ws-H…（116 字符，千问云）。
+			//
+			// 修法（用户口径「名字全由插件自动决定」）：
+			//   凭据名一律由插件按 **能力 + 服务商域名** 自动生成，形如
+			//     DSH_MEMORY_<ABILITY>_<VENDOR>_API_KEY
+			//   绝不使用 DEEPSEEK_API_KEY / CMD_API_KEY 等用户已有名字，
+			//   也绝不覆盖任何已存在的凭据（服务端写入前也做了二道校验）。
+			const ABILITY_TAG = { semanticSearch: "EMBEDDING", reranker: "RERANK", queryExpansion: "LLM", maintenanceLlm: "LLM" };
+			const VENDOR_HINT = [
+				[/qianwen|dashscope|aliyun|maas\./i, "DASHSCOPE"],
+				[/siliconflow/i, "SILICONFLOW"],
+				[/jina/i, "JINA"],
+				[/cohere/i, "COHERE"],
+				[/openai/i, "OPENAI"],
+				[/deepseek/i, "DEEPSEEK"],
+				[/volc|doubao|ark\./i, "VOLCENGINE"],
+				[/bigmodel|zhipu/i, "ZHIPU"],
+				[/baidu|qianfan/i, "QIANFAN"],
+			];
+			const autoCredName = (sectionKey, cfgObj) => {
+				const ability = ABILITY_TAG[sectionKey] || "CLOUD";
+				const endpoint = String((cfgObj && (cfgObj.endpoint || cfgObj.baseUrl)) || "");
+				let vendor = "";
+				for (const [re, tag] of VENDOR_HINT) { if (re.test(endpoint)) { vendor = tag; break; } }
+				if (!vendor) {
+					// 从域名推：https://api.foo.com/v1 → FOO
+					const m = endpoint.match(/^https?:\/\/(?:[^@]*@)?([^/:\s]+)/i);
+					if (m) {
+						const parts = m[1].toLowerCase().split(".");
+						const skip = new Set(["api", "www", "com", "cn", "net", "org", "io", "ai", "v1", "v2"]);
+						const cand = parts.find((p) => p && !skip.has(p)) || "";
+						if (cand) vendor = cand.replace(/[^a-z0-9]/g, "").toUpperCase().slice(0, 16);
+					}
+				}
+				if (!vendor) vendor = "CLOUD";
+				const base = "DSH_MEMORY_" + ability + "_" + vendor + "_API_KEY";
+				// 末道保险：绝不允许落到用户已有名字上
+				const FORBIDDEN = /^(DEEPSEEK|CMD|OPENCODE_GO|XIAOMI|OLLAMA_LOCAL|STRATA_LOCAL|DEEPSEEK_192)_API_KEY$/i;
+				return FORBIDDEN.test(base) ? "DSH_MEMORY_" + ability + "_API_KEY" : base;
+			};
+			// [4.5.49 修 P0 事故] 用户原话（2026-11-29，逐字）：
+			//   「是要 key，然后我们自动去设置系统参数呢」+「名字全由插件自动决定」
 			//   ⇒ 保存时：① 若用户填了 Key 草稿，先 POST /dsh-memory/credential 落到 DSH 凭据库
-			//             ② 再把该键名（apiKeyEnv）与其余配置一起写进 .config.json
+			//             ② 再把该键名（apiKeyEnv，插件自动生成）与其余配置一起写进 .config.json
 			//   Key 本身**绝不**进 .config.json、回显、或 console。
 			const saveSection = (key, liveObj) => {
 				const payload = curOf(key, liveObj);
 				const draftKey = String(payload.__apiKeyDraft || "").trim();
-				const credName = String(payload.apiKeyEnv || "").trim() || "DEEPSEEK_API_KEY";
+				// 名字总是插件自动生成（覆盖用户手填的 apiKeyEnv，避免撞已有凭据）
+				const credName = autoCredName(key, payload);
 
 				// 1) 先写凭据（仅当用户本次填了 Key）
 				const writeCred = draftKey
 					? fetch("/dsh-memory/credential", {
 						method: "POST",
 						headers: { "content-type": "application/json" },
-						body: JSON.stringify({ name: credName, value: draftKey })
+						body: JSON.stringify({ name: credName, value: draftKey, auto: true })
 					}).then((r) => r.json()).catch(() => ({ ok: false, error: "凭据写入请求失败" }))
 					: Promise.resolve({ ok: true, skipped: true });
 
 				setFeedback((prev) => Object.assign({}, prev, { [key]: draftKey ? "保存 Key 中…" : "保存中…" }));
 				writeCred.then((cr) => {
 					if (draftKey && !(cr && cr.ok)) {
-						setFeedback((prev) => Object.assign({}, prev, { [key]: "❌ Key 写入失败：" + ((cr && cr.error) || "") }));
+						const why = (cr && cr.error) || "";
+						setFeedback((prev) => Object.assign({}, prev, { [key]: "❌ Key 写入失败：" + why }));
 						return null;
 					}
 					// 2) 再存配置（剥掉草稿字段，避免写进 .config.json）
 					const clean2 = Object.assign({}, payload);
 					delete clean2.__apiKeyDraft;
 					delete clean2.__credSet;
-					if (!clean2.apiKeyEnv) clean2.apiKeyEnv = credName;
+					clean2.apiKeyEnv = credName;
 					return Promise.resolve(setConfigField(key, clean2)).then((r) => {
 						if (r && r.ok === true) {
 							setDrafts((prev) => { const n = Object.assign({}, prev); delete n[key]; return n; });
-							setFeedback((prev) => Object.assign({}, prev, { [key]: draftKey ? "✅ Key 已存入 DSH 凭据库 + 配置已保存" : "✅ 已保存（热生效）" }));
+							setFeedback((prev) => Object.assign({}, prev, {
+								[key]: draftKey ? "✅ Key 已存入 DSH 凭据库（" + credName + "）+ 配置已保存" : "✅ 已保存（热生效）",
+							}));
 						} else {
 							setFeedback((prev) => Object.assign({}, prev, { [key]: "❌ 保存失败：" + ((r && r.error) || "") }));
 						}

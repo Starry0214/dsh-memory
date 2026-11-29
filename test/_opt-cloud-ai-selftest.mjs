@@ -197,9 +197,13 @@ assert.ok(clientSrc.includes('catch (eMain)') && clientSrc.includes('console.war
 assert.ok(clientSrc.includes('settings.general.item'), 'B4: settings.general.item preserved');
 assert.ok(clientSrc.includes('conversation.session.header.actions'), 'B4: header actions preserved');
 assert.ok(clientSrc.includes('shell.overlay'), 'B4: shell.overlay preserved');
-// [4.5.47] client.js 里 ①embedding / ②reranker 的示例仍须厂商中立；
-//   ③④ 因用户拍板"只调 DSH 原生官方 DP 接口"而**有意**出现 DeepSeek 字样（宣传语 + 凭据提示），属正常。
-assert.ok(!/siliconflow|bge-m3|SILICONFLOW/i.test(clientSrc), 'A2: client.js 无其他厂商默认（siliconflow/bge-m3）');
+// [4.5.49] client.js 里的厂商词现在**合法且必要**：autoCredName 要用它们生成
+//   DSH_MEMORY_<ABILITY>_<VENDOR>_API_KEY 形式的专用凭据名（见 P0 事故修复）。
+//   真正要守的是：① 不得有硬编码的默认 endpoint/model（用户没填就不该有值）
+//                ② 不得有明文 Key
+//                ③ 不得引用用户已有凭据名作为写入目标
+assert.ok(!/endpoint:\s*["']https?:\/\//.test(clientSrc), 'A2: client.js 无硬编码默认 endpoint');
+assert.ok(!/model:\s*["'][a-z0-9\-\.]+["']/.test(clientSrc), 'A2: client.js 无硬编码默认 model');
 assert.ok(!/sk-[A-Za-z0-9]{10,}/.test(clientSrc), 'A2: client.js 无明文 Key 字面量');
 // [4.5.48] 口径变更（用户 2026-11-29）：「面板上写的是 key 变量名！逻辑不对，是要 key，
 //   然后我们自动去设置系统参数呢」⇒ 现在**允许**用户直接填 Key（type=password 遮罩），

@@ -157,18 +157,18 @@ module.exports={writeCredentialRef,credentialRefStatus};`;
     const { writeCredentialRef, credentialRefStatus } = await import('file://' + mf.replace(/\\/g, '/'));
 
     // C1 新增
-    const r1 = writeCredentialRef('DASHSCOPE_API_KEY', 'sk-qwen-123');
+    const r1 = writeCredentialRef('DSH_MEMORY_EMBEDDING_DASHSCOPE_API_KEY', 'sk-qwen-123');
     ok(r1.ok === true && r1.wrote === true, 'C1 新增凭据成功', JSON.stringify(r1));
-    ok(credentialRefStatus('DASHSCOPE_API_KEY').set === true, 'C2 新增后状态为已设置');
+    ok(credentialRefStatus('DSH_MEMORY_EMBEDDING_DASHSCOPE_API_KEY').set === true, 'C2 新增后状态为已设置');
 
     // C3 原有键完好 + 注释保留
     const after = fs.readFileSync(f, 'utf8');
     ok(/AAA_KEY: sk-aaa/.test(after) && /BBB_KEY: sk-bbb/.test(after), 'C3 原有键未被破坏');
     ok(/# 这是注释，不能被破坏/.test(after), 'C4 注释行保留');
-    ok(/records:/.test(after) && after.indexOf('DASHSCOPE_API_KEY') < after.indexOf('records:'), 'C5 新键插入在 refs 块内（records 之前）');
+    ok(/records:/.test(after) && after.indexOf('DSH_MEMORY_EMBEDDING_DASHSCOPE_API_KEY') < after.indexOf('records:'), 'C5 新键插入在 refs 块内（records 之前）');
 
     // C6 覆盖
-    const r2 = writeCredentialRef('DASHSCOPE_API_KEY', 'sk-qwen-999');
+    const r2 = writeCredentialRef('DSH_MEMORY_EMBEDDING_DASHSCOPE_API_KEY', 'sk-qwen-999');
     ok(r2.ok === true, 'C6 覆盖已有键成功');
     const txt = fs.readFileSync(f, 'utf8');
     ok((txt.match(/DASHSCOPE_API_KEY/g) || []).length === 1, 'C7 覆盖后该键只出现一次（不重复插入）');
@@ -184,12 +184,12 @@ module.exports={writeCredentialRef,credentialRefStatus};`;
 
     // C13 含特殊字符的 Key 也能安全写入（YAML 单引号转义）
     const weird = "sk-a'b\"c#d";
-    const r3 = writeCredentialRef('WEIRD_KEY', weird);
+    const r3 = writeCredentialRef('DSH_MEMORY_WEIRD_KEY', weird);
     ok(r3.ok === true, 'C13 含引号/井号的 Key 写入成功');
-    ok(credentialRefStatus('WEIRD_KEY').set === true, 'C14 特殊字符 Key 可读回');
+    ok(credentialRefStatus('DSH_MEMORY_WEIRD_KEY').set === true, 'C14 特殊字符 Key 可读回');
 
     // C15 状态查询绝不返回值本身
-    const st = credentialRefStatus('DASHSCOPE_API_KEY');
+    const st = credentialRefStatus('DSH_MEMORY_EMBEDDING_DASHSCOPE_API_KEY');
     ok(!JSON.stringify(st).includes('sk-qwen'), 'C15 状态查询不回传 Key 值', JSON.stringify(st));
 
     fs.rmSync(tmpDir, { recursive: true, force: true });

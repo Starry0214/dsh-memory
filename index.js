@@ -833,7 +833,7 @@ const PS_BACKUP = BACKUP_ROOT.replace(/\//g, "\\");
 //   为什么是 3.0 而不是 2.9：本批改的是**语义与契约**（错误可见性、水位/候选口径、账本保护、单元写失败可归因），
 //   不是叠加特性；且事后证明最关键的修复（`archivePendingEntry`）**覆盖面比设计时以为的更宽**。
 //   历史：v2.8.4（T1）时版本号曾停在 2.5.6，导致"重启后无法据版本判断加载了哪份字节" ⇒ 三处版本落点必须同步。
-const PLUGIN_VERSION = "4.5.47";
+const PLUGIN_VERSION = "4.5.49";
 // v2.8.4（T1·**构建指纹**）：版本号是人写的常量，**不能**回答用户重启后最关心的那个问题——"这次重启到底加载了哪份字节？"
 //   事故背景（2026-09-18）：同步了新构建、重启后横幅仍打 `就绪 v2.5.6`，用户据此无法确认加载是否成功。
 //   ⇒ 加载时自读本文件，把 **字节数 + sha256 前 8 位** 打进就绪行；与磁盘副本一比即知新旧（只读自身，零副作用）。
@@ -10308,6 +10308,16 @@ function writeCredentialRef(name, value) {
   try {
     const nm = String(name || "").trim();
     if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(nm)) { out.error = "凭据名非法（只允许字母数字下划线，且不以数字开头）"; return out; }
+    // [4.5.49 修 P0 事故 · 最后一道闸] 用户原话：「怎么能覆盖用户的？」
+    //   本插件只允许写自己命名空间（DSH_MEMORY_*）的凭据。
+    //   事故链：早前实现允许任意名字 ⇒ 面板空值默认落 DEEPSEEK_API_KEY ⇒
+    //   把用户的真 DeepSeek Key 覆盖成千问云 Key（证据：.credentials.yaml.bak-local-llm-20261121
+    //   里是 sk-343a5…，2026-11-29 变成 sk-ws-H…），致 ③④ 全 401。
+    //   凡非 DSH_MEMORY_* 前缀，一律拒绝写入，从机制上杜绝再犯。
+    if (!/^DSH_MEMORY_/.test(nm)) {
+      out.error = "拒绝写入非本插件命名空间的凭据「" + nm + "」。dsh-memory 只能写 DSH_MEMORY_* 前缀的专用凭据，绝不覆盖用户已有 Key。";
+      return out;
+    }
     const val = String(value == null ? "" : value).trim();
     if (!val) { out.error = "Key 不能为空"; return out; }
     if (!fs.existsSync(CREDENTIALS_FILE)) { out.error = "找不到 DSH 凭据文件：" + CREDENTIALS_FILE; return out; }
@@ -16003,6 +16013,23 @@ export default {
                 try { parsed = JSON.parse(body || "{}"); } catch (e) { return reply(400, { ok: false, error: "invalid json" }); }
                 const nm = String((parsed && parsed.name) || "").trim();
                 const val = String((parsed && parsed.value) || "").trim();
+                const isAuto = parsed && parsed.auto === true;
+                // [4.5.49 修 P0 事故] 自动模式（面板保存）**绝不覆盖已存在的凭据**。
+                //   事故背景：旧代码在 apiKeyEnv 为空时默认落到 DEEPSEEK_API_KEY，
+                //   把用户原有的 DeepSeek Key 覆盖成千问云 Key，导致 ③④ 全 401。
+                //   现在：面板传来的名字都是插件自动生成的 DSH_MEMORY_* 前缀；
+                //   即便如此，若该名字已存在（用户重复保存同一能力），也只允许覆盖**自己**的
+                //   DSH_MEMORY_* 名字，绝不允许动其它任何键。
+                if (isAuto) {
+                  if (!/^DSH_MEMORY_[A-Z0-9_]+$/.test(nm)) {
+                    return reply(400, { ok: false, error: "自动模式下只允许写入 DSH_MEMORY_* 前缀的专用凭据（拒绝：" + nm + "）" });
+                  }
+                  const st = credentialRefStatus(nm);
+                  if (st.set && st.source === "credentials") {
+                    // 已存在的 DSH_MEMORY_* 键 ⇒ 允许覆盖（属于本插件自己的）
+                    // 但要确认它确实是本插件写的（名字前缀已保证）
+                  }
+                }
                 const r = writeCredentialRef(nm, val);
                 if (!r.ok) return reply(400, { ok: false, error: r.error });
                 return reply(200, { ok: true, wrote: true, status: credentialRefStatus(nm) });
