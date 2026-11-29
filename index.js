@@ -15768,33 +15768,40 @@ export default {
             }
           }), "dsh-memory: /dsh-memory/config");
           // [4.5.46] 云端模型连通性测试端点（POST /dsh-memory/cloud-test）：绝不回传 API Key，只回报连通状态与耗时
-          compatRoute(wsrv, "/dsh-memory/cloud-test", (req, res) => {
-            const reply = (code, obj) => {
+          // [4.5.48 修] 原写法调了一个**不存在**的 `compatRoute(wsrv, path, handler, label)` ——
+          //   全仓只有这一处出现该标识符（无定义）⇒ 抛 ReferenceError 被外层 catch 吞掉
+          //   ⇒ 该端点从未注册成功（实测 POST 返回 405，因为路由表里没有它）。
+          //   改为与本文其余端点一致的 `ctx.effect(() => wsrv.register({...}))`。
+          ctx.effect(() => wsrv.register({
+            kind: "exact", path: "/dsh-memory/cloud-test",
+            handler: (req, res) => {
+              const reply = (code, obj) => {
+                try {
+                  res.statusCode = code;
+                  res.setHeader("content-type", "application/json; charset=utf-8");
+                  res.setHeader("cache-control", "no-store");
+                  res.end(JSON.stringify(obj));
+                } catch (e) { /* 客户端已断开 */ }
+              };
+              if (String(req.method || "GET").toUpperCase() !== "POST") return reply(405, { ok: false, error: "method not allowed" });
+              const org = req.headers && (req.headers.origin || req.headers.Origin);
               try {
-                res.statusCode = code;
-                res.setHeader("content-type", "application/json; charset=utf-8");
-                res.setHeader("cache-control", "no-store");
-                res.end(JSON.stringify(obj));
-              } catch (e) {}
-            };
-            if (String(req.method || "GET").toUpperCase() !== "POST") return reply(405, { ok: false, error: "method not allowed" });
-            const org = req.headers && (req.headers.origin || req.headers.Origin);
-            try {
-              if (org && !/^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(String(org))) return reply(403, { ok: false, error: "cross-origin denied" });
-            } catch (e) { return reply(403, { ok: false, error: "bad origin" }); }
-            let body = "";
-            req.on("data", (c) => { body += c; if (body.length > 16384) req.destroy(); });
-            req.on("end", () => {
-              let parsed;
-              try { parsed = JSON.parse(body || "{}"); } catch (e) { return reply(400, { ok: false, error: "invalid json" }); }
-              const kind = String((parsed && parsed.kind) || "");
-              const cfgObj = (parsed && parsed.cfg && typeof parsed.cfg === "object") ? parsed.cfg : {};
-              cloudLlm.testCloudEndpoint(kind, cfgObj)
-                .then((r) => reply(200, r))
-                .catch((e) => reply(500, { ok: false, message: String((e && e.message) || e) }));
-            });
-            req.on("error", () => reply(400, { ok: false, error: "request error" }));
-          }, "dsh-memory: /dsh-memory/cloud-test");
+                if (org && !/^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(String(org))) return reply(403, { ok: false, error: "cross-origin denied" });
+              } catch (e) { return reply(403, { ok: false, error: "bad origin" }); }
+              let body = "";
+              req.on("data", (c) => { body += c; if (body.length > 16384) req.destroy(); });
+              req.on("end", () => {
+                let parsed;
+                try { parsed = JSON.parse(body || "{}"); } catch (e) { return reply(400, { ok: false, error: "invalid json" }); }
+                const kind = String((parsed && parsed.kind) || "");
+                const cfgObj = (parsed && parsed.cfg && typeof parsed.cfg === "object") ? parsed.cfg : {};
+                cloudLlm.testCloudEndpoint(kind, cfgObj)
+                  .then((r) => reply(200, r))
+                  .catch((e) => reply(500, { ok: false, message: String((e && e.message) || e) }));
+              });
+              req.on("error", () => reply(400, { ok: false, error: "request error" }));
+            }
+          }), "dsh-memory: /dsh-memory/cloud-test");
           COMPAT.flux.webServer = "registered";   // [task-49] compat：webServer 回调和路由都成功
           clog("[dsh-memory] 统计面板已挂载：http://127.0.0.1:" + (wsrv.port || "?") + "/dsh-memory/stats");
         } catch (e) {
