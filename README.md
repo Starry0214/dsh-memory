@@ -320,7 +320,7 @@ irm https://raw.githubusercontent.com/Starry0214/dsh-memory/main/fix-cordis-patc
 | 语义检索 | `semanticSearch` | 关键词/BM25 之外叠加向量召回（RRF 融合） | 每次 `memory_search` |
 | 精排 | `reranker` | 用云端 `/rerank` 对已召回结果重排 | 命中 ≥2 个主题时（异步，不影响首屏） |
 | 零命中改写 | `queryExpansion` | 本地首轮 0 命中时，让轻量模型扩写 3–5 个检索词二次召回 | 仅 0 命中时 |
-| 独立维护模型 | `maintenanceLlm` | 与主对话模型解耦的后台判断（如事实取代判定） | 后台维护任务 |
+| 独立维护模型 | `maintenanceLlm` | 在 `memory_correct` 纠错前判定新旧句是否同一事实（不同事实拦截并返回原因，可用 `force:true` 强制覆盖） | `memory_correct` 调用时 |
 
 **四项共用同一套字段**（只有尾部调参不同）：
 

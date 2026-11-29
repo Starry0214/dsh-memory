@@ -833,7 +833,7 @@ const PS_BACKUP = BACKUP_ROOT.replace(/\//g, "\\");
 //   为什么是 3.0 而不是 2.9：本批改的是**语义与契约**（错误可见性、水位/候选口径、账本保护、单元写失败可归因），
 //   不是叠加特性；且事后证明最关键的修复（`archivePendingEntry`）**覆盖面比设计时以为的更宽**。
 //   历史：v2.8.4（T1）时版本号曾停在 2.5.6，导致"重启后无法据版本判断加载了哪份字节" ⇒ 三处版本落点必须同步。
-const PLUGIN_VERSION = "4.5.46";
+const PLUGIN_VERSION = "4.5.47";
 // v2.8.4（T1·**构建指纹**）：版本号是人写的常量，**不能**回答用户重启后最关心的那个问题——"这次重启到底加载了哪份字节？"
 //   事故背景（2026-09-18）：同步了新构建、重启后横幅仍打 `就绪 v2.5.6`，用户据此无法确认加载是否成功。
 //   ⇒ 加载时自读本文件，把 **字节数 + sha256 前 8 位** 打进就绪行；与磁盘副本一比即知新旧（只读自身，零副作用）。
@@ -15211,7 +15211,7 @@ function topicDbRegisterTools(toolSvc, deps = {}) {
     },
   });
 
-  // [opt-4.5.45] memory_correct：显式事实纠错/取代（接入 store.supersedeSentence，旧句检索隐藏、审计保留）
+  // [opt-4.5.45 / 4.5.47] memory_correct：显式事实纠错/取代（接入 ④maintenanceLlm 同一事实判定 + force 逃生门）
   compatTool(toolSvc, {
     name: "memory_correct",
     description: "用新结论取代主题中已过时或错误的旧句（旧句在检索中自动隐藏，但物理行与审计链完整保留）。适合用户明确纠错或配置/方案变更时即时更新。",
@@ -15222,7 +15222,8 @@ function topicDbRegisterTools(toolSvc, deps = {}) {
         oldSentenceId: { type: "number", description: "可选：要取代的旧句 ID（与 oldText 二选一）" },
         oldText: { type: "string", description: "可选：要取代的旧句精确原文（与 oldSentenceId 二选一）" },
         newText: { type: "string", description: "新的正确结论文本" },
-        reason: { type: "string", description: "可选：更正原因" }
+        reason: { type: "string", description: "可选：更正原因" },
+        force: { type: "boolean", description: "可选：跳过 ④后台维护模型的「是否同一事实」判定，强制取代。用于模型误判时。" }
       },
       required: ["topic", "newText"]
     },
@@ -15230,20 +15231,11 @@ function topicDbRegisterTools(toolSvc, deps = {}) {
     async execute(args) {
       const store = await readStore();
       if (!store) return topicDbUnavailable();
-      try {
-        const a = (args && typeof args === "object") ? args : {};
-        const r = store.supersedeSentence({
-          topic: a.topic,
-          oldSentenceId: a.oldSentenceId != null ? Number(a.oldSentenceId) : null,
-          oldText: typeof a.oldText === "string" ? a.oldText : null,
-          newText: a.newText,
-          reason: typeof a.reason === "string" ? a.reason : "user-correct",
-          actor: "runtime",
-        });
-        let exportScheduled = false;
-        try { exportScheduled = topicDbScheduleAutoExport("correct") === true; } catch (eX) { }
-        return JSON.stringify({ ok: true, ...r, exportScheduled });
-      } catch (e) { return JSON.stringify(Object.assign(topicDbMemErr(e), { ok: false })); }
+      return executeMemoryCorrect(store, args, {
+        maintCfg: PLUGIN_CFG && PLUGIN_CFG.maintenanceLlm,
+        deps: HOST_AI_DEPS(),
+        scheduleExport: () => { try { return topicDbScheduleAutoExport("correct") === true; } catch { return false; } },
+      });
     },
   });
 
@@ -15281,6 +15273,74 @@ function topicDbRegisterTools(toolSvc, deps = {}) {
 }
 
 // [topicdb] 暴露给回归脚本（与 __maintenanceInjectReminder 同款做法：行为断言必须能直调）
+// [4.5.47] memory_correct 旧句原文解析（优先用公开 readTopic API；仅在 ④开启且未 force 时调用，关闭时零查询开销）
+function resolveOldSentenceText(store, topic, oldSentenceId, oldText) {
+  try {
+    if (typeof oldText === "string" && oldText.trim()) return oldText;
+    if (oldSentenceId == null) return "";
+    if (store && typeof store.readTopic === "function") {
+      const rt = store.readTopic(topic);
+      const live = (rt && Array.isArray(rt.sentences)) ? rt.sentences : [];
+      const hit = live.find((r) => r && r.id === Number(oldSentenceId));
+      if (hit) return String(hit.text || "");
+    }
+    return "";
+  } catch { return ""; }
+}
+
+// [4.5.47] memory_correct 主执行函数（独立抽离便于真生产代码单测；C1 关闭零开销 / C2 失败放行 / C3 3s超时上限 / C4 force逃生门）
+const MAINT_SUPERSEDE_TIMEOUT_MS = 3000;
+async function executeMemoryCorrect(store, args, opts = {}) {
+  try {
+    const a = (args && typeof args === "object") ? args : {};
+    const maintCfg = opts.maintCfg;
+    let guard = { shouldSupersede: true, reason: "", via: "disabled" };
+    let oldTextResolved = "";
+    if (maintCfg && maintCfg.enabled === true && a.force !== true) {
+      oldTextResolved = resolveOldSentenceText(store, a.topic, a.oldSentenceId, a.oldText);
+      const newText = String(a.newText || "");
+      if (oldTextResolved && newText) {
+        const effCfg = {
+          ...maintCfg,
+          timeoutMs: Math.min(Number(maintCfg.timeoutMs) || MAINT_SUPERSEDE_TIMEOUT_MS, MAINT_SUPERSEDE_TIMEOUT_MS),
+        };
+        try {
+          guard = await cloudLlm.judgeFactSupersedeViaHost(opts.deps || HOST_AI_DEPS(), effCfg, {
+            oldText: oldTextResolved,
+            newText,
+          });
+        } catch {
+          guard = { shouldSupersede: true, reason: "", via: "error" };
+        }
+      }
+    }
+    if (guard && guard.via === "host" && guard.shouldSupersede === false) {
+      return JSON.stringify({
+        ok: false,
+        code: "NOT_SAME_FACT",
+        reason: guard.reason || "",
+        hint: "④后台维护模型判定这不是同一事实的更新。若确认要覆盖，请带 force:true 重试。",
+        oldText: oldTextResolved,
+        newText: String(a.newText || ""),
+      });
+    }
+    const r = store.supersedeSentence({
+      topic: a.topic,
+      oldSentenceId: a.oldSentenceId != null ? Number(a.oldSentenceId) : null,
+      oldText: typeof a.oldText === "string" ? a.oldText : null,
+      newText: a.newText,
+      reason: typeof a.reason === "string" ? a.reason : "user-correct",
+      actor: "runtime",
+    });
+    let exportScheduled = false;
+    try { exportScheduled = typeof opts.scheduleExport === "function" ? opts.scheduleExport() === true : false; } catch { }
+    return JSON.stringify({ ok: true, ...r, exportScheduled });
+  } catch (e) {
+    return JSON.stringify(Object.assign(topicDbMemErr(e), { ok: false }));
+  }
+}
+
+export { executeMemoryCorrect as __executeMemoryCorrect, resolveOldSentenceText as __resolveOldSentenceText };
 export { TOPICDB as __topicdb, topicDbSync as __topicdbSync, topicDbEnsure as __topicdbEnsure,
   topicDbInjectionParts as __topicdbInjectionParts, topicDbRegisterTools as __topicdbRegisterTools,
   topicDbRenderSearch as __topicdbRenderSearch, topicDbSearchTopics as __topicdbSearchTopics, topicDbTokens as __topicdbTokens, topicDbRegistrySlice as __topicdbRegistrySlice, registerSemanticScorer as __registerSemanticScorer, dreamDedupeNoteLines as __dreamDedupeNoteLines };   // [perf 自测] 快/慢路径等价断言用
