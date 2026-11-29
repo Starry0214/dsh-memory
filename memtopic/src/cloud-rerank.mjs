@@ -30,9 +30,17 @@ function sanitizePlainObj(v) {
   return Object.keys(out).length ? out : null;
 }
 
+/**
+ * [4.5.48] 与 embedding 同口径：填基地址自动补 `/rerank`，填完整端点则原样用。
+ *   （用户实测：不填全路径就 404 —— 不该让用户去理解 endpoint 与 baseUrl 的差别）
+ */
 export function resolveRerankEndpoint(cfg = {}) {
   const ep = typeof cfg.endpoint === 'string' ? cfg.endpoint.trim() : '';
-  if (ep) return ep;
+  if (ep) {
+    const noSlash = ep.replace(/\/+$/, '');
+    if (/\/rerank$/i.test(noSlash)) return noSlash;
+    return noSlash + '/rerank';
+  }
   const base = typeof cfg.baseUrl === 'string' ? cfg.baseUrl.trim().replace(/\/+$/, '') : '';
   if (!base) return '';
   return `${base}/rerank`;

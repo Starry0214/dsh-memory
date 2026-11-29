@@ -1,6 +1,6 @@
 {
   "version": "4.5.46",
-  "generatedAt": "2026-11-29T06:32:51.415Z",
+  "generatedAt": "2026-11-29T07:10:21.765Z",
   "files": [
     {
       "path": "AGENTS.template.md",
@@ -9,8 +9,8 @@
     },
     {
       "path": "client/lib/client.js",
-      "bytes": 80748,
-      "sha256": "f6a1b05a40196983a0777ff0700e338e010031b2e33f3b88401fb8839f558e1e"
+      "bytes": 82794,
+      "sha256": "139ec615e3f6966598edb319f5e4de8afe3fed7ab90903a4ffec06479d6f1244"
     },
     {
       "path": "client/lib/index.js",
@@ -24,8 +24,8 @@
     },
     {
       "path": "index.js",
-      "bytes": 1872410,
-      "sha256": "edbd7985845f0ec474b520e83cfa814c063ec1e7c3fc38a24a9be81474431627"
+      "bytes": 1880128,
+      "sha256": "ebbcb7fccff1752e4e9c863483bbd55fe8487dba89fb1b85a2953ef40c97a7a9"
     },
     {
       "path": "memtopic/src/backend-ledger.mjs",
@@ -39,13 +39,13 @@
     },
     {
       "path": "memtopic/src/cloud-llm-assist.mjs",
-      "bytes": 22310,
-      "sha256": "cacce3ab088fccb444c182d97d9fa4b000b4228439e26b0ce34a395682dfc197"
+      "bytes": 22582,
+      "sha256": "3210989eb01bdf6266420b0771663d4ccb0349daf015dc9291922c71c493d57d"
     },
     {
       "path": "memtopic/src/cloud-rerank.mjs",
-      "bytes": 5407,
-      "sha256": "fc471fd24879977e6813ecff4e1f986f36ae8f49f4caf6e7471be82383b771dd"
+      "bytes": 5753,
+      "sha256": "42872c92b4d1324b855fb679e9fe3837b35912f970b9f4d029b49616124d12f9"
     },
     {
       "path": "memtopic/src/curation-apply.mjs",
@@ -89,8 +89,8 @@
     },
     {
       "path": "memtopic/src/semantic-ollama.mjs",
-      "bytes": 12696,
-      "sha256": "6d2616120f25615dcbdc13c39122490644bd6cf41d4c6c4944412fc8745eee50"
+      "bytes": 14193,
+      "sha256": "b9a9942af87ee4974e01cadd10d4d8e86d624238f2130688282915473374f576"
     },
     {
       "path": "memtopic/src/split-oversized.mjs",
@@ -171,7 +171,7 @@
   ],
   "zip": {
     "name": "dsh-memory-4.5.46.zip",
-    "bytes": 1726147,
-    "sha256": "f7761b79f114718622934f007c69f650b88445014c039686eeb35d52b7d64de3"
+    "bytes": 1730397,
+    "sha256": "c4dfab24e936422f94052d2b7174eb1407cd75dbe0aa7584137c3f187b864286"
   }
 }

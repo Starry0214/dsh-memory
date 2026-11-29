@@ -63,10 +63,17 @@ for (const k of ['semanticSearch', 'reranker']) {
   const m = normalizeMaintLlmCfg({ enabled: true });
   assert.equal(m.enabled, true, 'A3: ④ 只写 enabled 即可启用');
 }
-// A3: endpoint wins over baseUrl（①embedding / ②reranker 仍按自填接口语义）
-assert.equal(resolveEmbeddingEndpoint({ endpoint: 'https://a.test/custom-emb', baseUrl: 'https://b.test/v1' }), 'https://a.test/custom-emb');
-assert.equal(resolveRerankEndpoint({ endpoint: 'https://a.test/custom-rr', baseUrl: 'https://b.test/v1' }), 'https://a.test/custom-rr');
-assert.equal(resolveChatEndpoint({ endpoint: 'https://a.test/custom-chat', baseUrl: 'https://b.test/v1' }), 'https://a.test/custom-chat');
+// A3: endpoint wins over baseUrl。
+// [4.5.48] 语义变更：endpoint 是**基地址**时自动补端点路径（修用户实测的 404）；
+//   已含端点点缀则原样用。所以断言要区分这两种形态。
+//   —— 这两个断言同时证明 "endpoint 优先于 baseUrl" 仍成立。
+assert.equal(resolveEmbeddingEndpoint({ endpoint: 'https://a.test/custom-emb/embeddings', baseUrl: 'https://b.test/v1' }), 'https://a.test/custom-emb/embeddings');
+assert.equal(resolveRerankEndpoint({ endpoint: 'https://a.test/custom-rr/rerank', baseUrl: 'https://b.test/v1' }), 'https://a.test/custom-rr/rerank');
+assert.equal(resolveChatEndpoint({ endpoint: 'https://a.test/custom-chat/chat/completions', baseUrl: 'https://b.test/v1' }), 'https://a.test/custom-chat/chat/completions');
+// 基地址（无端点点缀）⇒ 自动补后缀
+assert.equal(resolveEmbeddingEndpoint({ endpoint: 'https://a.test/v1', baseUrl: 'https://b.test/v1' }), 'https://a.test/v1/embeddings');
+assert.equal(resolveRerankEndpoint({ endpoint: 'https://a.test/v1', baseUrl: 'https://b.test/v1' }), 'https://a.test/v1/rerank');
+assert.equal(resolveChatEndpoint({ endpoint: 'https://a.test/v1', baseUrl: 'https://b.test/v1' }), 'https://a.test/v1/chat/completions');
 
 // A5: 强制门分两类
 //   ①embedding / ②reranker（自填接口）：缺 endpoint/model ⇒ 强制 false
@@ -194,7 +201,13 @@ assert.ok(clientSrc.includes('shell.overlay'), 'B4: shell.overlay preserved');
 //   ③④ 因用户拍板"只调 DSH 原生官方 DP 接口"而**有意**出现 DeepSeek 字样（宣传语 + 凭据提示），属正常。
 assert.ok(!/siliconflow|bge-m3|SILICONFLOW/i.test(clientSrc), 'A2: client.js 无其他厂商默认（siliconflow/bge-m3）');
 assert.ok(!/sk-[A-Za-z0-9]{10,}/.test(clientSrc), 'A2: client.js 无明文 Key 字面量');
-assert.ok(!clientSrc.includes('type: "password"'), 'no plaintext API key input in client.js');
+// [4.5.48] 口径变更（用户 2026-11-29）：「面板上写的是 key 变量名！逻辑不对，是要 key，
+//   然后我们自动去设置系统参数呢」⇒ 现在**允许**用户直接填 Key（type=password 遮罩），
+//   由插件写入 DSH 凭据库。旧断言「禁止 password 输入」已失效。
+//   保留其真实安全意图：Key 不得落进 .config.json、不得被回显/落日志。
+assert.ok(clientSrc.includes('type: "password"'), 'A2: Key 输入框用 password 遮罩（不明文显示）');
+assert.ok(!/localStorage[\s\S]{0,80}apiKey/i.test(clientSrc), 'A2: Key 不写 localStorage');
+assert.ok(!/console\.log\([^)]*draftKey/i.test(clientSrc), 'A2: Key 不进 console');
 
 console.log('opt-cloud-ai-selftest (A1-A6 + B1-B5): ALL PASS');
 

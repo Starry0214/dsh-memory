@@ -208,12 +208,17 @@ window.__ModuleLoader__.load({
 							style: inputStyle,
 							onChange: (e) => onField("endpoint", e.target.value)
 						})),
-						field("Key 变量名", "不是 Key 本身", react.createElement("input", {
-							type: "text", value: String(v.apiKeyEnv || ""),
-							placeholder: "如 MY_API_KEY（先在系统里设该环境变量）",
+						field("API Key", "直接填，自动存", react.createElement("input", {
+							type: "password", value: String(v.__apiKeyDraft || ""),
+							placeholder: "直接粘贴 Key（自动存入 DSH 凭据库，不会写进 .config.json）",
+							autoComplete: "off", spellCheck: false,
 							style: inputStyle,
-							onChange: (e) => onField("apiKeyEnv", e.target.value)
+							onChange: (e) => onField("__apiKeyDraft", e.target.value)
 						})),
+						// 凭据状态（只报"有没有"，绝不回显 Key）
+						v.apiKeyEnv ? react.createElement("div", {
+							style: { fontSize: "11px", color: "var(--dsw-alias-label-tertiary)", paddingLeft: "104px" }
+						}, "已保存在 DSH 凭据库：", v.apiKeyEnv, " ——", (v.__credSet ? " ✅ 已设置" : " ⚠️ 未设置")) : null,
 						field("模型名", "服务商给的", react.createElement("input", {
 							type: "text", value: String(v.model || ""),
 							placeholder: g.modelHint || "模型名",
@@ -272,16 +277,43 @@ window.__ModuleLoader__.load({
 					return next;
 				});
 			};
+			// [4.5.48] 用户口径「面板上写的是 key 变量名！逻辑不对，是要 key，然后我们自动去设置系统参数呢」
+			//   ⇒ 保存时：① 若用户填了 Key 草稿，先 POST /dsh-memory/credential 落到 DSH 凭据库
+			//             ② 再把该键名（apiKeyEnv）与其余配置一起写进 .config.json
+			//   Key 本身**绝不**进 .config.json、回显、或 console。
 			const saveSection = (key, liveObj) => {
 				const payload = curOf(key, liveObj);
-				setFeedback((prev) => Object.assign({}, prev, { [key]: "保存中…" }));
-				Promise.resolve(setConfigField(key, payload)).then((r) => {
-					if (r && r.ok === true) {
-						setDrafts((prev) => { const n = Object.assign({}, prev); delete n[key]; return n; });
-						setFeedback((prev) => Object.assign({}, prev, { [key]: "✅ 已保存（热生效）" }));
-					} else {
-						setFeedback((prev) => Object.assign({}, prev, { [key]: "❌ 保存失败：" + ((r && r.error) || "") }));
+				const draftKey = String(payload.__apiKeyDraft || "").trim();
+				const credName = String(payload.apiKeyEnv || "").trim() || "DEEPSEEK_API_KEY";
+
+				// 1) 先写凭据（仅当用户本次填了 Key）
+				const writeCred = draftKey
+					? fetch("/dsh-memory/credential", {
+						method: "POST",
+						headers: { "content-type": "application/json" },
+						body: JSON.stringify({ name: credName, value: draftKey })
+					}).then((r) => r.json()).catch(() => ({ ok: false, error: "凭据写入请求失败" }))
+					: Promise.resolve({ ok: true, skipped: true });
+
+				setFeedback((prev) => Object.assign({}, prev, { [key]: draftKey ? "保存 Key 中…" : "保存中…" }));
+				writeCred.then((cr) => {
+					if (draftKey && !(cr && cr.ok)) {
+						setFeedback((prev) => Object.assign({}, prev, { [key]: "❌ Key 写入失败：" + ((cr && cr.error) || "") }));
+						return null;
 					}
+					// 2) 再存配置（剥掉草稿字段，避免写进 .config.json）
+					const clean2 = Object.assign({}, payload);
+					delete clean2.__apiKeyDraft;
+					delete clean2.__credSet;
+					if (!clean2.apiKeyEnv) clean2.apiKeyEnv = credName;
+					return Promise.resolve(setConfigField(key, clean2)).then((r) => {
+						if (r && r.ok === true) {
+							setDrafts((prev) => { const n = Object.assign({}, prev); delete n[key]; return n; });
+							setFeedback((prev) => Object.assign({}, prev, { [key]: draftKey ? "✅ Key 已存入 DSH 凭据库 + 配置已保存" : "✅ 已保存（热生效）" }));
+						} else {
+							setFeedback((prev) => Object.assign({}, prev, { [key]: "❌ 保存失败：" + ((r && r.error) || "") }));
+						}
+					});
 				}).catch(() => setFeedback((prev) => Object.assign({}, prev, { [key]: "❌ 保存异常" })));
 			};
 			const testSection = (key, kind, liveObj) => {
@@ -308,11 +340,11 @@ window.__ModuleLoader__.load({
 					example: "搜「钱的问题」也能命中「预算」「成本」类主题",
 					cost: "需要 1 个 embedding（向量）模型",
 					steps: [
-						"填入服务商提供的「向量接口」完整地址（通常以 /embeddings 结尾）",
-						"填入你存放 Key 的**环境变量名**（不是 Key 本身）",
+						"填入服务商的「向量接口」地址（填到 /v1 这类基地址会自动补 /embeddings，填完整端点也认）",
+						"直接把 API Key 粘进来（保存时自动写入 DSH 凭据库，不会存进明文配置）",
 						"填入模型名 → 点「保存」→ 点「测试连通性」验证",
 					],
-					epHint: "…/v1/embeddings",
+					epHint: "/v1 或完整路径",
 					modelHint: "如 text-embedding-3-small",
 					supportsOllama: true,
 				},

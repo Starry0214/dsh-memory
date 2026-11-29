@@ -33,14 +33,28 @@ function sanitizePlainObj(v) {
   return Object.keys(out).length ? out : null;
 }
 
+/**
+ * [4.5.48] 解析最终请求地址。用户实测撞坑（2026-11-29）：
+ *   在面板里填 `https://maas.qianwenaiapi.com/compatible-mode/v1`（基地址）⇒ 代码原样 POST ⇒ **404**
+ *   因为该 URL 不是端点，正确端点是 `.../compatible-mode/v1/embeddings`。
+ *   正确做法是：填基地址时自动补端点路径；已经填了完整端点则原样用。
+ *   ⇒ 两类写法都能work，不再需要用户理解"什么是 endpoint"。
+ */
 export function resolveEmbeddingEndpoint(cfg = {}) {
   const o = { ...DEFAULT_SEMANTIC_CFG, ...cfg };
   const proto = String(o.protocol || '').toLowerCase() === 'ollama' ? 'ollama' : 'openai-compatible';
+  const tail = proto === 'ollama' ? '/api/embeddings' : '/embeddings';
+
   const ep = typeof o.endpoint === 'string' ? o.endpoint.trim() : '';
-  if (ep) return ep;
+  if (ep) {
+    const noSlash = ep.replace(/\/+$/, '');
+    // 已含端点点缀 ⇒ 原样用；否则视为基地址，补端点
+    if (/\/(embeddings|embed)$/i.test(noSlash) || (proto === 'ollama' && /\/api\/embeddings$/i.test(noSlash))) return noSlash;
+    return noSlash + tail;
+  }
   const base = typeof o.baseUrl === 'string' ? o.baseUrl.trim().replace(/\/+$/, '') : '';
   if (!base) return '';
-  return proto === 'ollama' ? `${base}/api/embeddings` : `${base}/embeddings`;
+  return base + tail;
 }
 
 export function isEmbeddingConfigured(cfg = {}) {
@@ -122,16 +136,31 @@ export function sha16Text(text) {
  *     适配：硅基流动(SiliconFlow)、阿里百炼、智谱、Jina、OpenAI 本体、以及 Ollama 的 /v1 兼容层。
  * 返回 Float32Array 或 null（失败一律 null，调用方按"本主题暂无向量"处理，绝不阻塞检索）。
  */
-export async function fetchEmbedding(text, cfg = {}) {
+export async function fetchEmbedding(text, cfg = {}, deps = {}) {
   const o = { ...DEFAULT_SEMANTIC_CFG, ...cfg };
   const proto = String(o.protocol || '').toLowerCase() === 'ollama' ? 'ollama' : 'openai-compatible';
   const url = resolveEmbeddingEndpoint(o);
   const input = String(text || '');
   if (!url || !o.model || !input) return null;
   const headers = { 'content-type': 'application/json' };
-  const apiKey = (typeof o.apiKey === 'string' && o.apiKey.trim())
-    ? o.apiKey.trim()
-    : (o.apiKeyEnv && typeof process !== 'undefined' && process.env ? String(process.env[o.apiKeyEnv] || '').trim() : '');
+  // [4.5.48] Key 解析优先级（对应用户口径"用户直接填 Key，插件自动处理"）：
+  //   ① cfg.apiKey  —— 明文直配（不推荐，但支持）
+  //   ② 宿主凭据服务 deps.credentials.resolve(apiKeyEnv)  —— DSH 原生凭据库（推荐）
+  //   ③ 进程环境变量 process.env[apiKeyEnv]
+  let apiKey = (typeof o.apiKey === 'string' && o.apiKey.trim()) ? o.apiKey.trim() : '';
+  if (!apiKey && o.apiKeyEnv) {
+    const ref = String(o.apiKeyEnv).trim();
+    try {
+      const svc = deps && deps.credentials;
+      if (svc && typeof svc.resolve === 'function') {
+        const hit = await svc.resolve(ref);
+        if (hit && typeof hit.value === 'string' && hit.value.trim()) apiKey = hit.value.trim();
+      }
+    } catch { /* 忽略，回退环境变量 */ }
+    if (!apiKey && typeof process !== 'undefined' && process.env) {
+      apiKey = String(process.env[ref] || '').trim();
+    }
+  }
   if (proto !== 'ollama' && apiKey) headers.authorization = `Bearer ${apiKey}`;
   if (o.extraHeaders && typeof o.extraHeaders === 'object') {
     for (const [k, v] of Object.entries(o.extraHeaders)) {

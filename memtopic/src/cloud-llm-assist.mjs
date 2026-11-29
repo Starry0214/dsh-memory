@@ -70,9 +70,16 @@ function sanitizePlainObj(v) {
   return Object.keys(out).length ? out : null;
 }
 
+/**
+ * [4.5.48] 与 embedding 同口径：填基地址自动补 `/chat/completions`，填完整端点则原样用。
+ */
 export function resolveChatEndpoint(cfg = {}) {
   const ep = typeof cfg.endpoint === 'string' ? cfg.endpoint.trim() : '';
-  if (ep) return ep;
+  if (ep) {
+    const noSlash = ep.replace(/\/+$/, '');
+    if (/\/chat\/completions$/i.test(noSlash)) return noSlash;
+    return noSlash + '/chat/completions';
+  }
   const base = typeof cfg.baseUrl === 'string' ? cfg.baseUrl.trim().replace(/\/+$/, '') : '';
   if (!base) return '';
   return `${base}/chat/completions`;

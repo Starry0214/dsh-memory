@@ -81,7 +81,9 @@ const ok = (cond, name, detail) => {
   ok(/hostAi\s*\?/.test(src), '4e hostAi 型卡片走"只给开关"分支');
   ok(/无需单独配置：直接复用你在 DSH 里已配好的 DeepSeek 凭据/.test(src), '4f 明示无需单独配置');
   ok(/填.*向量接口|通常以 \/embeddings 结尾/.test(src), '4f 地址输入框说明填什么');
-  ok(/不是 Key 本身/.test(src), '4g Key 输入框明确「不是 Key 本身」');
+  // [4.5.48] 用户口径变更：「面板上写的是 key 变量名！逻辑不对，是要 key」
+  //   ⇒ 现在是"直接粘贴 Key，自动存入 DSH 凭据库"，不再要求填变量名
+  ok(/直接粘贴 Key/.test(src), '4g Key 输入框说明可直接粘贴 Key（自动落凭据库）');
   ok(/borderLeft: on \? "3px solid/.test(src), '4h 已启用卡片加绿色左边条');
 }
 
@@ -110,7 +112,8 @@ const ok = (cond, name, detail) => {
 // ── 7. 安全：绝不出现明文 Key 输入 ──
 {
   ok(!/placeholder:\s*"[^"]*api[_-]?key[^"]*sk-/i.test(src), '7a 无明文 Key placeholder');
-  ok(/不是 Key 本身/.test(src) || /仅填环境变量名/.test(src), '7b 明确只填环境变量名（不是 Key）');
+  // [4.5.48] 口径变更：不再要求用户管环境变量；Key 由插件写入 DSH 凭据库
+  ok(/不会写进 \.config\.json/.test(src) || /自动存入 DSH 凭据库/.test(src), '7b 明确 Key 自动入库、不存明文配置');
 }
 
 console.log('\nopt-panel-layout-selftest: ' + (fails.length ? (pass + ' PASS / ' + fails.length + ' FAIL') : 'ALL PASS (' + pass + ' 项)'));

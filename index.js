@@ -10282,6 +10282,109 @@ function HOST_AI_DEPS() {
 }
 
 /**
+ * [4.5.48] 用户直接填 Key ⇒ 插件自动落到 DSH 凭据库（用户口径 2026-11-29）：
+ *   「面板上写的是 key 变量名！逻辑不对，是要 key，然后我们自动去设置系统参数呢」
+ *
+ * DSH 的凭据库是 ~/.dsh/.credentials.yaml，结构（实测）：
+ *   version: 1
+ *   refs:
+ *     OLLAMA_LOCAL_API_KEY: sk-xxx
+ *     DEEPSEEK_API_KEY: sk-yyy
+ *   records:
+ *     ...
+ *
+ * 本函数只改 refs 下的一行：存在则替换、不存在则插入到 refs 块末尾。
+ * 安全措施：① 只接受 /^[A-Za-z_][A-Za-z0-9_]*$/ 的名字；② 值做 YAML 单引号转义；
+ *   ③ 先写 .tmp 再原子 rename；④ 写前备份一次；⑤ 回读校验；⑥ Key 绝不进日志/返回值。
+ */
+const CREDENTIALS_FILE = portable(path.join(DSH_HOME, ".credentials.yaml"));
+const CREDENTIALS_FILE_BAK = CREDENTIALS_FILE + ".bak-dsh-memory";
+function yamlQuote(v) {
+  // 保守：单引号包裹，内部单引号翻倍（YAML 单引号转义规则）
+  return "'" + String(v == null ? "" : v).replace(/'/g, "''") + "'";
+}
+function writeCredentialRef(name, value) {
+  const out = { ok: false, wrote: false, error: "" };
+  try {
+    const nm = String(name || "").trim();
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(nm)) { out.error = "凭据名非法（只允许字母数字下划线，且不以数字开头）"; return out; }
+    const val = String(value == null ? "" : value).trim();
+    if (!val) { out.error = "Key 不能为空"; return out; }
+    if (!fs.existsSync(CREDENTIALS_FILE)) { out.error = "找不到 DSH 凭据文件：" + CREDENTIALS_FILE; return out; }
+
+    const raw = fs.readFileSync(CREDENTIALS_FILE, "utf8");
+    const lines = raw.split(/\r?\n/);
+
+    // 定位 refs 块：[refs 行号, 块结束行号)
+    let refsAt = -1;
+    for (let i = 0; i < lines.length; i++) if (/^refs:\s*$/.test(lines[i])) { refsAt = i; break; }
+    if (refsAt < 0) {
+      // 没有 refs 块 ⇒ 追加一个
+      lines.push("refs:", "  " + nm + ": " + yamlQuote(val));
+    } else {
+      let endAt = lines.length;
+      for (let i = refsAt + 1; i < lines.length; i++) {
+        if (/^\S/.test(lines[i])) { endAt = i; break; }   // 第一个非缩进行 = 块结束
+      }
+      // 已有同名键？
+      let hit = -1;
+      for (let i = refsAt + 1; i < endAt; i++) {
+        const m = lines[i].match(/^(\s+)([A-Za-z_][A-Za-z0-9_]*):/);
+        if (m && m[2] === nm) { hit = i; break; }
+      }
+      if (hit >= 0) lines[hit] = "  " + nm + ": " + yamlQuote(val);
+      else lines.splice(endAt, 0, "  " + nm + ": " + yamlQuote(val));
+    }
+
+    // 备份 → 原子写 → 回读校验
+    try { fs.copyFileSync(CREDENTIALS_FILE, CREDENTIALS_FILE_BAK); } catch (eB) { /* 备份失败不阻塞 */ }
+    const next = lines.join("\n");
+    const tmp = CREDENTIALS_FILE + ".tmp";
+    fs.writeFileSync(tmp, next, "utf8");
+    fs.renameSync(tmp, CREDENTIALS_FILE);
+    const back = fs.readFileSync(CREDENTIALS_FILE, "utf8");
+    // 回读：确认该键的**值**已存在（不全等比对，因为 DSH 可能并发写过别处）
+    const re = new RegExp("^\\s*" + nm + ":\\s*'?" + val.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/'/g, "''") + "'?\\s*$", "m");
+    out.wrote = re.test(back);
+    if (!out.wrote) { out.error = "回读校验失败（DSH 可能正在并发写该文件，请重试）"; return out; }
+
+    // 同步进进程环境（当次会话立即可用，无需重启）
+    try { process.env[nm] = val; } catch (eEnv) { /* 只读环境忽略 */ }
+    // 通知宿主凭据服务重载（不同版本接口不同，全试一遍，失败无声）
+    try {
+      const svc = HOST_CREDENTIALS;
+      if (svc) {
+        for (const m of ["reload", "refresh", "invalidate", "clearCache"]) {
+          if (typeof svc[m] === "function") { try { svc[m](); } catch (e1) { /* 继续 */ } }
+        }
+      }
+    } catch (eSvc) { /* 忽略 */ }
+
+    out.ok = true;
+    return out;
+  } catch (e) {
+    out.error = String((e && e.message) || e);
+    return out;
+  }
+}
+/** 只报告"某凭据是否已配置"，绝不返回值本身 */
+function credentialRefStatus(name) {
+  try {
+    const nm = String(name || "").trim();
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(nm)) return { name: nm, set: false, source: "invalid" };
+    const env = (typeof process !== "undefined" ? process.env : {}) || {};
+    if (typeof env[nm] === "string" && env[nm].trim()) return { name: nm, set: true, source: "env" };
+    if (fs.existsSync(CREDENTIALS_FILE)) {
+      const raw = fs.readFileSync(CREDENTIALS_FILE, "utf8");
+      const re = new RegExp("^\\s*" + nm + ":\\s*(.+)$", "m");
+      const m = raw.match(re);
+      if (m && m[1].trim() && m[1].trim() !== "''") return { name: nm, set: true, source: "credentials" };
+    }
+    return { name: nm, set: false, source: "none" };
+  } catch { return { name: String(name || ""), set: false, source: "error" }; }
+}
+
+/**
  * [4.5.46] 异步增强版检索渲染（仅由 async memory_search 调用；默认零额外开销）：
  *   1) 本地首轮 0 命中且开启 queryExpansion ⇒ 调宿主 DeepSeek 扩写 3-5 个检索词二次召回；
  *   2) 命中 >=2 个主题且开启 reranker ⇒ 调云端 /rerank 精排（超时自动降级原序）。
@@ -15804,6 +15907,49 @@ export default {
               req.on("error", () => reply(400, { ok: false, error: "request error" }));
             }
           }), "dsh-memory: /dsh-memory/cloud-test");
+          // [4.5.48] 凭据写入端点（POST /dsh-memory/credential）：
+          //   用户口径「面板上写的是 key 变量名！逻辑不对，是要 key，然后我们自动去设置系统参数呢」
+          //   ⇒ 面板直接收 Key，服务端落到 DSH 凭据库 ~/.dsh/.credentials.yaml 的 refs.<name>，
+          //     并同步进 process.env，**当次会话立即可用**（无需重启 DSH）。
+          //   安全：绝不回传 Key；只回传 {ok, name, set, source}。
+          ctx.effect(() => wsrv.register({
+            kind: "exact", path: "/dsh-memory/credential",
+            handler: (req, res) => {
+              const reply = (code, obj) => {
+                try {
+                  res.statusCode = code;
+                  res.setHeader("content-type", "application/json; charset=utf-8");
+                  res.setHeader("cache-control", "no-store");
+                  res.end(JSON.stringify(obj));
+                } catch (e) { /* 客户端已断开 */ }
+              };
+              const method = String(req.method || "GET").toUpperCase();
+              if (method === "GET") {
+                // 查询：?name=XXX ⇒ { set, source }（不含值）
+                let nm = "";
+                try { nm = String((req.url || "").split("name=")[1] || "").split("&")[0]; } catch (e0) { }
+                try { nm = decodeURIComponent(nm); } catch (e1) { }
+                return reply(200, { ok: true, status: credentialRefStatus(nm) });
+              }
+              if (method !== "POST") return reply(405, { ok: false, error: "method not allowed" });
+              const org = req.headers && (req.headers.origin || req.headers.Origin);
+              try {
+                if (org && !/^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(String(org))) return reply(403, { ok: false, error: "cross-origin denied" });
+              } catch (e) { return reply(403, { ok: false, error: "bad origin" }); }
+              let body = "";
+              req.on("data", (c) => { body += c; if (body.length > 8192) req.destroy(); });
+              req.on("end", () => {
+                let parsed;
+                try { parsed = JSON.parse(body || "{}"); } catch (e) { return reply(400, { ok: false, error: "invalid json" }); }
+                const nm = String((parsed && parsed.name) || "").trim();
+                const val = String((parsed && parsed.value) || "").trim();
+                const r = writeCredentialRef(nm, val);
+                if (!r.ok) return reply(400, { ok: false, error: r.error });
+                return reply(200, { ok: true, wrote: true, status: credentialRefStatus(nm) });
+              });
+              req.on("error", () => reply(400, { ok: false, error: "request error" }));
+            }
+          }), "dsh-memory: /dsh-memory/credential");
           COMPAT.flux.webServer = "registered";   // [task-49] compat：webServer 回调和路由都成功
           clog("[dsh-memory] 统计面板已挂载：http://127.0.0.1:" + (wsrv.port || "?") + "/dsh-memory/stats");
         } catch (e) {
