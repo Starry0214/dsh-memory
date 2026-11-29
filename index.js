@@ -351,11 +351,31 @@ const ZSTD_OK = typeof zlib.zstdDecompressSync === "function";
 //   package.json type=module，若宿主用 require(esm) 装载，顶层 await 会让整个插件加载失败——比丢 schema 更严重）：
 //   解析失败 ⇒ Config 退化为可链式调用的透传 stub（不抛错），compat 自检里如实记 `schemastery:"stub"`。
 //   测试钩子：env DSH_MEMORY_SCHEMASTERY_FORCE_STUB=1 可强制走 stub 分支（C02 用）。
+// [4.5.55 / Issue #1] DSH 0.2.2-rc.5 Loader 按 Standard Schema 校验 `entry.Config["~standard"].validate(entryConfig)`。
+//   透传 stub 与老版本 schemastery（缺少 ~standard）均需兜底提供最小 Standard Schema，避免整支插件 failed。
+const STUB_STANDARD_SCHEMA = Object.freeze({
+  version: 1,
+  vendor: "dsh-memory-compat-stub",
+  validate(v) { return { value: v }; },
+});
+function ensureStandardSchema(schema) {
+  if (!schema || (typeof schema !== "object" && typeof schema !== "function")) return schema;
+  if (schema["~standard"] && typeof schema["~standard"].validate === "function") return schema;
+  try {
+    Object.defineProperty(schema, "~standard", {
+      value: STUB_STANDARD_SCHEMA,
+      configurable: true,
+      enumerable: false,
+    });
+  } catch (eStd) { /* 只读/Proxy 对象保持原样 */ }
+  return schema;
+}
 function compatSchemaStub() {
   let stub = null;
   const handler = {
     get(_t, k) {
       if (k === "then" || k === Symbol.toStringTag || k === Symbol.toPrimitive || k === "prototype") return undefined;
+      if (k === "~standard") return STUB_STANDARD_SCHEMA;
       return function compatSchemaStubProp() { return stub; };
     },
     apply() { return stub; },
@@ -6199,6 +6219,12 @@ function buildDreamPromptLibrary(extras) {
     + "- 读：memory_read <主题ID|名字>；找：memory_search <关键词>。禁止 read/glob/grep 任何导出视图 md。\n"
     + (candTopics.length ? "- 候选主题（库内非归档 · 按最近变更排序 · 已排除自动索引类主题，最多 20 个）：" + candTopics.map((t) => t.id + "「" + t.name + "」").join("、") + "\n" : "- 候选主题：（库内暂无）\n")
     + "- 人工稳定层：global.md / index.md（唯一例外；可 read，写入走 memory_dream_patch 的 file=global.md/index.md）。\n"
+    + (() => {
+      try {
+        const gTxt = fs.readFileSync(portable(MEMORY_ROOT + "/global.md"), "utf8");
+        return dreamCapGuard.renderGlobalFrequencyHint(dreamCapGuard.auditGlobalFrequency(gTxt, store));
+      } catch { return ""; }
+    })()
     + "- 硬约束：只处理上述候选主题、**待审队列主题**与人工稳定层。**主题超限时按语义分片**：先 memory_read 读全文 → 判断哪些句子构成一个独立子主题 → 调 memory_split_topic({ topic, name, sentence_texts, reason })。禁止按字符数机械切；只超 <本档上限 10% 时应优先删/精简。不要手工复制句子。\n";
   // [4.5.13 P0-4] 调用方已算过未提炼统计（空轮预信号）时复用，避免重复 readTopic 扫笔记
   const _noteStats = (p.noteStats && typeof p.noteStats === "object" && Array.isArray(p.noteStats.items)) ? p.noteStats : noteUnrefinedStats(store, _allRows);
@@ -7815,6 +7841,9 @@ function compatFinalize(ctx, toolSvc) {
   COMPAT.report = report;
   compatSave(report);
   try { clog("[dsh-memory] compat: " + JSON.stringify(report)); } catch (e) { /* 日志失败不影响 */ }
+  if (report.schemastery === "stub") {
+    try { cwarn("[dsh-memory] 启动自检提示：@deepseek-ai/schemastery 未加载，当前运行在 stub 透传模式（Standard Schema 兜底已启用）"); } catch (e) {}
+  }
   return report;
 }
 
@@ -15505,10 +15534,11 @@ export { topicDbAutoExport as __topicdbAutoExport, topicDbMarkMd as __topicdbMar
 // [task-49] 能力自检 compat 测试钩子：C01–C05 直调线上同一份实现（compat 写入闸/服务探测不可复制进测试）
 export { COMPAT as __compat, compatSelfCheck as __compatSelfCheck, compatFinalize as __compatFinalize,
   compatSkillsList as __compatSkillsList, compatDshPkg as __compatDshPkg,
-  SCHEMASTERY_MODE as __schemasteryMode, compatSchemaStub as __compatSchemaStub };
+  SCHEMASTERY_MODE as __schemasteryMode, compatSchemaStub as __compatSchemaStub,
+  ensureStandardSchema as __ensureStandardSchema };
 
 export default {
-  Config: SETTINGS_SCHEMA,
+  Config: ensureStandardSchema(SETTINGS_SCHEMA),
   // [Lead 2026-10-30 回滚 task-49 的 inject 收窄] 3.5.0 实测回归：把 commands/skills 移出顶层 inject 后，
   //   真实宿主里 `ctx.inject(["commands"], cb)` 的回调没有落到注册时机，**斜杠命令全部消失**
   //   （/memory-init /memory-update /memory-search /dream /memory-migrate …）。用户可见故障 > 前瞻兼容，

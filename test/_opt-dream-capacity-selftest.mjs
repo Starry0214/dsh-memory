@@ -213,6 +213,40 @@ async function run() {
     ok(hasAll, 'T19 index.js 4处机械硬约束挂点完整且版本号三处同步(4.5.55)', `pkg=${pkgVer} txt=${txtVer}`);
   }
 
+  // === T20-T22: [Issue #2 F] global.md 条目真实频次校准 ===
+  {
+    const fx = makeSqliteStore();
+    try {
+      const tHigh = fx.store.createTopic({ name: '桌面目录规范', triggers: ['Desktop'], actor: 'lead' });
+      for (let i = 0; i < 6; i++) {
+        fx.store.appendSentence({ topic: tHigh.id, text: `第${i + 1}次踩坑：注意两个 Desktop 不同目录的区别`, actor: 'lead' });
+      }
+      const tRare = fx.store.createTopic({ name: '隐私安全记录', triggers: ['隐私'], actor: 'lead' });
+      fx.store.appendSentence({ topic: tRare.id, text: '遵守隐私纪律，不泄露敏感信息', actor: 'lead' });
+
+      const sampleGlobal = [
+        '## 硬纪律（高频 · 常驻）',
+        '- ★ **两个 Desktop 不同目录**：发布前核对路径',
+        '- ★ **隐私纪律**：严禁外泄密钥与本地路径',
+        '## 普通备忘',
+        '- **宿主真重启**：改插件后需重启宿主',
+      ].join('\n');
+
+      const audit = guard.auditGlobalFrequency(sampleGlobal, fx.store);
+      const highRow = audit.entries.find((e) => e.keywords.includes('两个 Desktop 不同目录'));
+      const rareRow = audit.entries.find((e) => e.keywords.includes('隐私纪律'));
+      ok(highRow && highRow.mentionCount >= 6 && rareRow && rareRow.mentionCount === 1,
+        'T20 auditGlobalFrequency 准确统计库内真实提及句数', `high=${highRow && highRow.mentionCount} rare=${rareRow && rareRow.mentionCount}`);
+      ok(audit.mislabeledHighFreq.length === 1 && audit.mislabeledHighFreq[0].keywords.includes('隐私纪律'),
+        'T21 精准标出「高频」节下实际低频条目（不误标普通节与真高频条目）');
+      const hint = guard.renderGlobalFrequencyHint(audit);
+      ok(hint.includes('隐私纪律') && hint.includes('必守 · 违反代价高'),
+        'T22 renderGlobalFrequencyHint 输出诚实标签建议（不自动删用户规则）');
+    } finally {
+      fx.cleanup();
+    }
+  }
+
   console.log(`\nSUMMARY: ${pass} passed, ${fails.length} failed`);
 }
 

@@ -341,3 +341,111 @@ export async function runDreamAutoSupersede(store, addedEntries, { maintCfg, dep
   }
   return { checked, superseded, items };
 }
+
+
+// ── ⑤ [Issue #2 F] global.md 条目真实频次校准（基于 topics.last_hit_at 与活句提及次数）──
+function extractEntryKeywords(line) {
+  const txt = String(line || "").replace(/^\s*[-*•★]+\s*/, "").trim();
+  const kws = new Set();
+  for (const m of txt.matchAll(/「([^」]{2,20})」/g)) kws.add(m[1].trim());
+  for (const m of txt.matchAll(/`([^`]{2,28})`/g)) kws.add(m[1].trim());
+  for (const m of txt.matchAll(/\*\*([^*]{2,20})\*\*/g)) kws.add(m[1].trim());
+  if (kws.size === 0) {
+    const head = txt.split(/[：:（(，,。—-]/)[0].trim();
+    if (head.length >= 2) kws.add(head.slice(0, 16));
+  }
+  return Array.from(kws).filter((k) => k.length >= 2).slice(0, 4);
+}
+
+/**
+ * 审计 global.md 各条目的库内真实提及频次与近 7/30 天命中情况（只读，绝不自动删用户规则）：
+ *   - 标出「位于含『高频』标题下，但库内提及 < lowMentionThreshold 且近期零命中」的条目；
+ *   - 建议改诚实标签（如「必守 · 违反代价高」）或按需降级到 knowledge/。
+ */
+export function auditGlobalFrequency(globalText, store, opts = {}) {
+  const lowMentionThreshold = Math.max(1, Number(opts.lowMentionThreshold) || 5);
+  const nowMs = Number(opts.nowMs) || Date.now();
+  const cut7d = nowMs - 7 * 86400 * 1000;
+  const cut30d = nowMs - 30 * 86400 * 1000;
+
+  const lines = String(globalText || "").split(/\r?\n/);
+  let curHeading = "";
+  const entries = [];
+  for (const raw of lines) {
+    const hm = /^##+\s+(.+)$/.exec(raw.trim());
+    if (hm) { curHeading = hm[1].trim(); continue; }
+    if (!/^\s*(?:[-*•]|★)\s+\S/.test(raw)) continue;
+    const text = raw.trim();
+    if (text.length < 6) continue;
+    entries.push({
+      heading: curHeading,
+      underHighFreqHeading: /高频/.test(curHeading),
+      text,
+      keywords: extractEntryKeywords(text),
+      mentionCount: 0,
+      hitTopics7d: 0,
+      hitTopics30d: 0,
+    });
+  }
+
+  const topics = (store && store.be && typeof store.be.listTopics === "function") ? (store.be.listTopics() || []) : [];
+  const topicBuckets = { hit7d: 0, hit30d: 0, older: 0, never: 0 };
+  const corpus = [];
+  for (const t of topics) {
+    if (!t || !t.id) continue;
+    const lh = Number(t.lastHitAt || t.last_hit_at || 0);
+    if (!lh) topicBuckets.never += 1;
+    else if (lh >= cut7d) topicBuckets.hit7d += 1;
+    else if (lh >= cut30d) topicBuckets.hit30d += 1;
+    else topicBuckets.older += 1;
+
+    let sents = [];
+    try {
+      const rt = store.readTopic(t.id);
+      sents = (rt && Array.isArray(rt.sentences)) ? rt.sentences : [];
+    } catch { sents = []; }
+    corpus.push({ topic: t, lastHitAt: lh, sents });
+  }
+
+  for (const e of entries) {
+    if (!e.keywords.length) continue;
+    const kwsLower = e.keywords.map((k) => k.toLowerCase());
+    for (const item of corpus) {
+      let topicMatched = false;
+      const tNameLower = String(item.topic.name || "").toLowerCase();
+      if (kwsLower.some((k) => tNameLower.includes(k))) topicMatched = true;
+      for (const s of item.sents) {
+        const stLower = String((s && s.text) || "").toLowerCase();
+        if (kwsLower.some((k) => stLower.includes(k))) {
+          e.mentionCount += 1;
+          topicMatched = true;
+        }
+      }
+      if (topicMatched) {
+        if (item.lastHitAt >= cut7d) e.hitTopics7d += 1;
+        else if (item.lastHitAt >= cut30d) e.hitTopics30d += 1;
+      }
+    }
+  }
+
+  const mislabeledHighFreq = entries.filter(
+    (e) => e.underHighFreqHeading && e.mentionCount < lowMentionThreshold && e.hitTopics7d === 0
+  );
+
+  return {
+    totalEntries: entries.length,
+    topicBuckets,
+    entries,
+    mislabeledHighFreq,
+    suggestedHeading: "必守 · 违反代价高",
+  };
+}
+
+export function renderGlobalFrequencyHint(audit) {
+  if (!audit || !Array.isArray(audit.mislabeledHighFreq) || !audit.mislabeledHighFreq.length) return "";
+  const sample = audit.mislabeledHighFreq.slice(0, 4).map((e) => {
+    const label = (e.keywords && e.keywords[0]) || e.text.slice(0, 18);
+    return `「${label}」(库内提及 ${e.mentionCount} 句/7天命中 ${e.hitTopics7d})`;
+  }).join("、");
+  return `- [global.md 频次校准] 标为「高频」但库内实测低频的条目有 ${audit.mislabeledHighFreq.length} 条：${sample}。若属违反代价极高的硬规则，请改节标题为「${audit.suggestedHeading}」；若属已过时细节，可下沉至对应主题并留指针（严禁无故删规则）。\n`;
+}
