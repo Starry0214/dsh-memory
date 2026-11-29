@@ -372,6 +372,70 @@ async function run() {
     }
   }
 
+  // === T33-T36: [4.5.56] 5000字分层上下文组装 + 800字本体 + 5000ms超时 ===
+  {
+    // T33: 小主题（<=3500字）走快路径给完整全文并标注 [目标旧句]
+    const smallSents = [
+      { id: 1, text: '# 部署配置' },
+      { id: 2, text: '主服务端口当前为 8080' },
+      { id: 3, text: '备份目录位于 /data/backup' },
+    ];
+    const smallCtx = guard.buildSupersedeContext(
+      { name: '服务配置定案', tier: 'main', triggers: ['端口', '部署'] },
+      smallSents,
+      { oldSentenceId: 2, newText: '主服务端口改为 9090' },
+    );
+    ok(smallCtx.includes('[主题全文]') && smallCtx.includes('[目标旧句] 主服务端口当前为 8080') && smallCtx.length <= 5000,
+      'T33 小主题走快路径输出完整正文并标注[目标旧句]', `len=${smallCtx.length}`);
+
+    // T34: 大主题（>10000字）走分层配额拼装，包含标题+邻域+相似+尾部且严格 <=5000 字
+    const bigSents = [{ id: 1, text: '## 阶段二接口变更' }];
+    for (let i = 2; i <= 40; i++) {
+      bigSents.push({
+        id: i,
+        text: i === 20
+          ? '核心网关服务的线上监听端口目前配置为 8080（生产集群 A）'
+          : (i === 30 ? '核心网关服务的灰度监听端口目前配置为 8081（灰度集群 B）' : `第${i}条历史流水：` + '长'.repeat(320)),
+      });
+    }
+    const bigCtx = guard.buildSupersedeContext(
+      { name: '网关架构演进', tier: 'detail', triggers: ['网关', '端口'] },
+      bigSents,
+      { oldSentenceId: 20, newText: '核心网关服务的线上监听端口已调整为 9090（生产集群 A）' },
+    );
+    ok(bigCtx.includes('主题：网关架构演进') && bigCtx.includes('[旧句相邻上下文]') && bigCtx.includes('## 阶段二接口变更')
+        && bigCtx.includes('[目标旧句]') && bigCtx.includes('[同主题相似条目参考]') && bigCtx.includes('[主题近期末尾记录]')
+        && bigCtx.length <= 5000,
+      'T34 大主题按4层配额拼装且严格封顶<=5000字', `len=${bigCtx.length}`);
+
+    // T35: 端到端 runDreamAutoSupersede 真实把分层上下文 + >300字完整本体送入 LLM 请求体
+    const fx = makeSqliteStore();
+    try {
+      const tCtx = fx.store.createTopic({ name: '长结论上下文透传验证', triggers: ['透传'], actor: 'lead' });
+      const longTail = '【末尾关键限定条件：仅适用于华东区生产集群】';
+      const oldLong = '核心网关服务在多活架构下的路由策略与监听端口配置为 8080，' + '详'.repeat(320) + longTail;
+      const newLong = '核心网关服务在多活架构下的路由策略与监听端口配置已改为 9090，' + '详'.repeat(320) + longTail;
+      fx.store.appendSentence({ topic: tCtx.id, text: oldLong, actor: 'lead' });
+      const sNewLong = fx.store.appendSentence({ topic: tCtx.id, text: newLong, actor: 'lead' });
+      const cap = [];
+      await guard.runDreamAutoSupersede(
+        fx.store,
+        [{ topicId: tCtx.id, sentenceId: sNewLong.sentenceId, text: newLong }],
+        { maintCfg: { enabled: true }, deps: { credentials: credsOk(), env: {}, fetchImpl: mkFetch({ reply: '{"shouldSupersede":true,"reason":"端口更新"}', capture: cap }) } },
+      );
+      const sentBody = cap.length ? JSON.parse(cap[0].init.body) : null;
+      const userMsg = sentBody && sentBody.messages && sentBody.messages[1] ? sentBody.messages[1].content : '';
+      ok(userMsg.includes('【参考上下文（只读') && userMsg.includes('【仅对以下两句做取代判定】') && userMsg.includes(longTail),
+        'T35 端到端LLM请求携带分层参考上下文且>300字末尾限定词完整保留', `userMsgLen=${userMsg.length}`);
+    } finally {
+      fx.cleanup();
+    }
+
+    // T36: 默认配置确认
+    ok(guard.DEFAULT_CAPACITY_CFG.supersedeTimeoutMs === 5000 && guard.DEFAULT_CAPACITY_CFG.supersedeContextMaxChars === 5000,
+      'T36 默认超时5000ms与上下文上限5000字配置生效');
+  }
+
   console.log(`\nSUMMARY: ${pass} passed, ${fails.length} failed`);
 }
 

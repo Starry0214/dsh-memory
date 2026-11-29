@@ -159,10 +159,14 @@ export async function callHostDeepSeek(deps, cfg = {}, messages, opts = {}) {
  *   返回 { shouldSupersede:boolean, reason:string, via:'host'|'disabled'|'error' }
  *   未启用 / 无凭据 / 失败 ⇒ shouldSupersede=false（调用方沿用原启发式，行为不变）。
  */
-export async function judgeFactSupersedeViaHost(deps, cfg, { oldText, newText } = {}) {
-  const o = String(oldText || '').trim().slice(0, 300);
-  const n = String(newText || '').trim().slice(0, 300);
+export async function judgeFactSupersedeViaHost(deps, cfg, { oldText, newText, context = '' } = {}) {
+  const o = String(oldText || '').trim().slice(0, 800);
+  const n = String(newText || '').trim().slice(0, 800);
+  const ctx = String(context || '').trim().slice(0, 5000);
   if (!cfg || cfg.enabled !== true || !o || !n) return { shouldSupersede: false, reason: 'disabled' };
+  const userContent = ctx
+    ? `【参考上下文（只读，用于判断主题类型与是否存在并列同类项）】\n${ctx}\n\n【仅对以下两句做取代判定】\n旧结论：${o}\n新结论：${n}`
+    : `旧结论：${o}\n新结论：${n}`;
   const reply = await callHostDeepSeek(deps, cfg, [
     {
       role: 'system',
@@ -176,7 +180,7 @@ export async function judgeFactSupersedeViaHost(deps, cfg, { oldText, newText } 
         '只输出 JSON：{"shouldSupersede":true/false,"reason":"简短理由"}',
       ].join('\n'),
     },
-    { role: 'user', content: `旧结论：${o}\n新结论：${n}` },
+    { role: 'user', content: userContent },
   ], { maxTokens: 96, temperature: 0 });
   if (!reply) return { shouldSupersede: false, reason: 'error' };
   try {

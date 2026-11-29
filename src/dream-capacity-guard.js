@@ -20,8 +20,10 @@ export const DEFAULT_CAPACITY_CFG = Object.freeze({
   fallbackRatioTrigger: 1.5,
   fallbackStuckTrigger: 2,
   minSentencesForSplit: 4,
-  supersedeTimeoutMs: 3000,
+  supersedeTimeoutMs: 5000,
   supersedeMaxChecksPerPatch: 3,
+  supersedeContextMaxChars: 5000,
+  supersedeFullTopicThreshold: 3500,
 });
 
 const INDEX_NAME_RE = /(?:字面量|系统|全局|历史|总)?索引(?:汇总|目录|卷\d*)?$|目录$|清单$|明细\d+$|精确字面量|卷\d+$/i;
@@ -357,6 +359,125 @@ export function findSupersedeCandidate(liveSentences, newText, { excludeId = nul
  *   - 支持 dryRun=true（仅写 sentence.supersede.dryrun 审计，不实际隐藏旧句）；
  *   - 未启用 / 无凭据 / 失败 / 超时 ⇒ 静默跳过（零开销、行为不变，满足 C4）。
  */
+/**
+ * [4.5.56] 为 judgeFactSupersedeViaHost 组装分层参考上下文（硬上限 5000 字）：
+ *   - 小主题（全活句 <= 3500 字）：直接给完整主题正文并标注 [目标旧句]；
+ *   - 大主题：按优先级分层拼装 ①主题身份卡(<=200) → ②旧句邻域(最近标题+前后2句, <=1600)
+ *     → ③同主题次相似句(<=1000) → ④近期尾部句(剩余预算)，总长严格 <= maxChars。
+ */
+export function buildSupersedeContext(topicMeta, liveSentences, {
+  oldSentenceId = null,
+  excludeId = null,
+  newText = "",
+  maxChars = DEFAULT_CAPACITY_CFG.supersedeContextMaxChars,
+  fullTopicThreshold = DEFAULT_CAPACITY_CFG.supersedeFullTopicThreshold,
+} = {}) {
+  const cap = Math.max(500, Number(maxChars) || 5000);
+  const fullLim = Math.max(500, Number(fullTopicThreshold) || 3500);
+  const live = Array.isArray(liveSentences) ? liveSentences : [];
+  const name = String((topicMeta && topicMeta.name) || "").trim() || "(未命名)";
+  const tier = String((topicMeta && topicMeta.tier) || "main");
+  const triggers = Array.isArray(topicMeta && topicMeta.triggers) && topicMeta.triggers.length
+    ? topicMeta.triggers.slice(0, 6).join("、")
+    : "";
+  const header = `主题：${name}（档位：${tier}，活句数：${live.length}${triggers ? "，触发词：" + triggers : ""}）`.slice(0, 200);
+
+  const fmtLine = (s) => {
+    const tag = s && s.id === oldSentenceId ? "[目标旧句] " : "";
+    return `${tag}${String((s && s.text) || "").trim()}`;
+  };
+
+  // 快路径：小主题直接给全文（零拼接失真）
+  const filtered = live.filter((s) => s && s.id !== excludeId);
+  const fullBody = filtered.map(fmtLine).join("\n");
+  if (fullBody.length <= fullLim && (header.length + fullBody.length + 24) <= cap) {
+    return `${header}\n[主题全文]\n${fullBody}`.slice(0, cap);
+  }
+
+  // 大主题：分层配额拼装
+  const parts = [header];
+  let used = header.length;
+  const seenIds = new Set();
+  if (excludeId != null) seenIds.add(excludeId);
+
+  const appendSection = (title, lines, sectionBudget) => {
+    const clean = lines.filter(Boolean);
+    if (!clean.length) return;
+    const avail = Math.min(sectionBudget, cap - used - title.length - 4);
+    if (avail < 40) return;
+    let body = "";
+    for (const ln of clean) {
+      const piece = (body ? "\n" : "") + ln;
+      if (body.length + piece.length > avail) {
+        if (!body) body = ln.slice(0, avail);
+        break;
+      }
+      body += piece;
+    }
+    if (!body) return;
+    const block = `\n${title}\n${body}`;
+    parts.push(block);
+    used += block.length;
+  };
+
+  // Layer 3: 旧句局部邻域（最近上方标题 + 前2句 + 目标旧句 + 后2句，<= 1600 字）
+  const targetIdx = filtered.findIndex((s) => s.id === oldSentenceId);
+  if (targetIdx >= 0) {
+    const nbrLines = [];
+    for (let i = targetIdx - 1; i >= 0; i--) {
+      const tx = String(filtered[i].text || "").trim();
+      if (/^#+\s/.test(tx)) {
+        nbrLines.push(tx.slice(0, 160));
+        seenIds.add(filtered[i].id);
+        break;
+      }
+    }
+    const lo = Math.max(0, targetIdx - 2);
+    const hi = Math.min(filtered.length - 1, targetIdx + 2);
+    for (let i = lo; i <= hi; i++) {
+      const s = filtered[i];
+      if (!seenIds.has(s.id)) {
+        nbrLines.push(fmtLine(s).slice(0, 360));
+        seenIds.add(s.id);
+      }
+    }
+    appendSection("[旧句相邻上下文]", nbrLines, 1600);
+  }
+
+  // Layer 4a: 同主题次相似活句（帮模型识别是否存在并列同类项，<= 1000 字）
+  const bgNew = charBigrams(String(newText || "").trim());
+  if (bgNew.size >= 4) {
+    const scored = [];
+    for (const s of filtered) {
+      if (seenIds.has(s.id)) continue;
+      const tx = String(s.text || "").trim();
+      if (tx.length < 10) continue;
+      const sim = jaccard(bgNew, charBigrams(tx));
+      if (sim >= 0.15) scored.push({ s, sim });
+    }
+    scored.sort((a, b) => b.sim - a.sim);
+    const simLines = [];
+    for (const item of scored.slice(0, 3)) {
+      simLines.push(String(item.s.text || "").trim().slice(0, 320));
+      seenIds.add(item.s.id);
+    }
+    appendSection("[同主题相似条目参考]", simLines, 1000);
+  }
+
+  // Layer 4b: 近期尾部活句（剩余预算补齐）
+  const tailLines = [];
+  for (let i = Math.max(0, filtered.length - 3); i < filtered.length; i++) {
+    const s = filtered[i];
+    if (!seenIds.has(s.id)) {
+      tailLines.push(String(s.text || "").trim().slice(0, 360));
+      seenIds.add(s.id);
+    }
+  }
+  appendSection("[主题近期末尾记录]", tailLines, Math.max(0, cap - used));
+
+  return parts.join("").slice(0, cap);
+}
+
 export async function runDreamAutoSupersede(store, addedEntries, { maintCfg, deps, cfg = DEFAULT_CAPACITY_CFG, dryRun = false } = {}) {
   if (!maintCfg || maintCfg.enabled !== true || !Array.isArray(addedEntries) || !addedEntries.length) {
     return { checked: 0, superseded: 0, skippedIndex: 0, dryRunHits: 0, items: [] };
@@ -396,7 +517,12 @@ export async function runDreamAutoSupersede(store, addedEntries, { maintCfg, dep
     checked += 1;
     let guard = null;
     try {
-      guard = await cloudLlm.judgeFactSupersedeViaHost(deps, effCfg, { oldText: cand.text, newText: entry.text });
+      const supContext = buildSupersedeContext(
+        { name: (topicObj && topicObj.name) || (rt && rt.name) || "", tier: topicTier, triggers: (topicObj && topicObj.triggers) || (rt && rt.triggers) || [] },
+        live,
+        { oldSentenceId: cand.id, excludeId: entry.sentenceId, newText: entry.text, maxChars: cfg.supersedeContextMaxChars, fullTopicThreshold: cfg.supersedeFullTopicThreshold },
+      );
+      guard = await cloudLlm.judgeFactSupersedeViaHost(deps, effCfg, { oldText: cand.text, newText: entry.text, context: supContext });
     } catch { guard = null; }
     if (guard && guard.via === "host" && guard.shouldSupersede === true) {
       if (dryRun) {
