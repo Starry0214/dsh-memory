@@ -152,6 +152,26 @@ const lines = src.split(/\r?\n/);
   globalThis.clearTimeout = savedTimers.clearTimeout;
 }
 
+// ══════════ B11b. 第 7 Tab 的设置壳：禁止裸 useState/useEffect ══════════
+{
+  // 事故（2026-11-29 agy 分支 f421612 引入）：SettingsTabWrapper 用了裸 useState/useEffect，
+  //   但该作用域只有 React 对象（35 处都用 React.useState，无裸声明）
+  //   ⇒ 切到第 7 个 Tab 时抛 ReferenceError: useState is not defined
+  //   node --check 查不出（语法合法），32 项测试也没覆盖（只测到 main 注册）
+  const m = src.match(/function SettingsTabWrapper\(\)[\s\S]*?\n      \}(?=\n)/);
+  ok(!!m, 'B12a 找到 SettingsTabWrapper');
+  if (m) {
+    const body = m[0];
+    const bareUse = /(^|[^.\w])(useState|useEffect)\s*\(/.test(body.replace(/React\.(useState|useEffect)\s*\(/g, 'REPLACED'));
+    ok(!bareUse, 'B12b ★ SettingsTabWrapper 不用裸 useState/useEffect（该作用域无此声明）');
+    ok(/React\.useState\(/.test(body), 'B12c 用 React.useState');
+    ok(/React\.useEffect\(/.test(body), 'B12d 用 React.useEffect');
+  }
+  // 全文件层面：确认作用域里确实没有裸声明（否则上面断言无意义）
+  const hasBareDecl = /(?:const|let|var|function)\s+(useState|useEffect)\s*[=(]/.test(src);
+  ok(!hasBareDecl, 'B12e 全文件无裸 useState/useEffect 声明（佐证 B12b 的必要性）');
+}
+
 // ══════════ C. 七分区结构 ══════════
 {
   const tabs = src.match(/const TABS = \[[\s\S]*?\n      \]/);

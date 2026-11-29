@@ -2713,7 +2713,7 @@ window.__ModuleLoader__.load({
        */
       // [4.5.52] 第 7 个 Tab「设置」的独立状态壳：直接读写 /dsh-memory/config，向 MemorySettingsRow 提供真正的函数型 useStore 与 setConfigField
       function SettingsTabWrapper() {
-        const [cfg, setCfg] = useState({
+        const [cfg, setCfg] = React.useState({
           integrateEnabled: false,
           integrateDays: 7,
           monitorEnabled: true,
@@ -2725,7 +2725,7 @@ window.__ModuleLoader__.load({
           queryExpansion: { enabled: false },
           maintenanceLlm: { enabled: false },
         })
-        useEffect(() => {
+        React.useEffect(() => {
           let alive = true
           fetch('/dsh-memory/config', { cache: 'no-store' })
             .then((r) => (r && r.ok ? r.json() : null))
