@@ -49,6 +49,135 @@ export function isFormatOnlyFragment(text) {
   return meaningful.length < 2;
 }
 
+/**
+ * [4.5.58] 深度归一化 —— 用于「信息量保护」判据。
+ *   比 normalizeStem 更进一步：去列表符号、折叠全部空白、统一全半角标点与引号。
+ *   目的：把「仅排版差异」（空格/标点/列表符/引号风格）视为等价，避免误拦。
+ */
+export function normalizeDeep(text) {
+  return String(text == null ? '' : text)
+    .replace(LINE_PREFIX_RE, '')
+    .replace(/^[-*•]\s*/, '')
+    .replace(/[\s\u3000]+/g, '')
+    .replace(/[。．\.]/g, '')
+    .replace(/[""'']/g, '"')
+    .replace(/[：:]/g, ':')
+    .replace(/[，,]/g, ',')
+    .replace(/[；;]/g, ';')
+    .replace(/[（(]/g, '(')
+    .replace(/[）)]/g, ')')
+    .replace(/[【\[]/g, '[')
+    .replace(/[】\]]/g, ']')
+    .replace(/[—–－-]/g, '-')
+    .toLowerCase()
+    .trim();
+}
+
+/** Levenshtein 编辑距离（带早停：超过 max 直接返回 max+1） */
+function editDistance(a, b, max) {
+  const s = String(a || '');
+  const t = String(b || '');
+  if (s === t) return 0;
+  const m = s.length;
+  const n = t.length;
+  if (!m) return n;
+  if (!n) return m;
+  if (Math.abs(m - n) > max) return max + 1;
+  let prev = new Array(n + 1);
+  let cur = new Array(n + 1);
+  for (let j = 0; j <= n; j++) prev[j] = j;
+  for (let i = 1; i <= m; i++) {
+    cur[0] = i;
+    let rowMin = cur[0];
+    for (let j = 1; j <= n; j++) {
+      const cost = s[i - 1] === t[j - 1] ? 0 : 1;
+      cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost);
+      if (cur[j] < rowMin) rowMin = cur[j];
+    }
+    if (rowMin > max) return max + 1;
+    const tmp = prev; prev = cur; cur = tmp;
+  }
+  return prev[n];
+}
+
+/**
+ * [4.5.58 / Issue #5 信息量保护] 判断「删除方」相对「保留方」是否**无独有信息**。
+ *
+ * 背景：真机实测 181 条候选里只有 64 条（35%）真的可以安全删除；其余 117 条是
+ *   「语义相近但内容有差异」——如索引条目不同日期、保留方多出技术参数、
+ *   各有一半表述。默认参数下直接删会丢失信息，与「压缩重复、不损失精度」目标冲突。
+ *
+ * 三种安全判据（满足任一即可删）：
+ *   ① 逐字相同（去掉 `- LNNN：` 行号前缀后完全一致）
+ *   ② 深度归一化后相同（仅空白/标点/引号/列表符差异）
+ *   ③ 保留方是删除方的严格超集（删除方内容被完整包含）
+ *   ④ 归一化后编辑距离 ≤ tolerance（默认 3）且保留方不短于删除方
+ *      —— 覆盖「多/少一两个字符」这类无信息量差异；若删除方更长则保守拒绝。
+ *
+ * @returns {{ safe: boolean, reason: string, distance?: number }}
+ */
+export function isSafeToDrop(dropText, keepText, opts = {}) {
+  const tolerance = Number.isFinite(Number(opts.tolerance)) ? Math.max(0, Number(opts.tolerance)) : 3;
+  const rawDrop = String(dropText == null ? '' : dropText).trim();
+  const rawKeep = String(keepText == null ? '' : keepText).trim();
+  // ① 逐字相同
+  if (stripLinePrefix(rawDrop) === stripLinePrefix(rawKeep)) {
+    return { safe: true, reason: 'exact' };
+  }
+  const nd = normalizeDeep(rawDrop);
+  const nk = normalizeDeep(rawKeep);
+  // ② 归一化后相同
+  if (nd === nk) return { safe: true, reason: 'normalized' };
+  if (!nd || !nk) return { safe: false, reason: 'empty-after-normalize' };
+  // ③ 保留方超集
+  if (nk.indexOf(nd) >= 0) return { safe: true, reason: 'keep-superset' };
+  // 删除方拥有保留方没有的内容 ⇒ 不安全
+  if (nd.indexOf(nk) >= 0 && nd.length > nk.length) {
+    return { safe: false, reason: 'drop-has-extra' };
+  }
+  // ④ 极小编辑距离，且删除方不比保留方长（否则删除方可能含独有信息）
+  const dist = editDistance(nd, nk, tolerance);
+  if (dist <= tolerance) {
+    if (nd.length > nk.length) {
+      return { safe: false, reason: 'near-but-drop-longer', distance: dist };
+    }
+    // ⑤ 关键补充：差异片段必须是「排版噪音」才放行。
+    //   真机踩坑：「今天修了登录bug」vs「今天修了支付bug」编辑距离仅 2，但语义完全不同；
+    //   「（2026-11-29）」vs「（2026-11-30）」距离 1，却是两条不同日期的索引记录。
+    //   判据：差异区间里但凡出现**实义字符**（非空白、非标点、非纯装饰符）⇒ 判为实质差异，拒绝删除。
+    //   这样「空格/标点/引号/全半角/反引号」这类排版差异仍放行，语义差异一律拦下。
+    const diffSeg = extractDiffSegments(nd, nk);
+    if (hasMeaningfulChar(diffSeg)) {
+      return { safe: false, reason: 'near-but-diff-meaningful', distance: dist, diff: diffSeg.slice(0, 40) };
+    }
+    return { safe: true, reason: 'near-identical', distance: dist };
+  }
+  return { safe: false, reason: 'content-differs', distance: dist };
+}
+
+/** 差异片段是否含「实义字符」——排除空白与常见排版/装饰标点后仍有内容即为实义 */
+function hasMeaningfulChar(seg) {
+  const rest = String(seg || '').replace(/[\s\u3000。．\.，,；;：:！!？?、"'`''""（）()\[\]【】{}—–－_~*#>|/\\-]/g, '');
+  return rest.length > 0;
+}
+
+/**
+ * 取两串在「最长公共前缀 + 最长公共后缀」之外的差异片段（拼接两边）。
+ * 用于判断极小编辑距离的差异是否出现在**实义内容**（数字/标识符）上。
+ */
+function extractDiffSegments(a, b) {
+  const s = String(a || '');
+  const t = String(b || '');
+  const n = Math.min(s.length, t.length);
+  let p = 0;
+  while (p < n && s[p] === t[p]) p++;
+  let q = 0;
+  while (q < n - p && s[s.length - 1 - q] === t[t.length - 1 - q]) q++;
+  const segA = s.slice(p, s.length - q);
+  const segB = t.slice(p, t.length - q);
+  return segA + segB;
+}
+
 function charBigrams(str) {
   const clean = String(str || '').toLowerCase().replace(/[\s\u3000，。！？、；：,.!?;:()（）\[\]【】"'`]+/g, '');
   const set = new Set();
@@ -149,6 +278,10 @@ export async function detectDuplicates(store, opts = {}) {
   const minStemLen = Math.max(8, Number(opts.minStemLen) || 12);
   const scope = String(opts.scope || 'all');
   const embedFn = typeof opts.embedFn === 'function' ? opts.embedFn : null;
+  // [4.5.58 / 信息量保护] 默认开启（safetyGuard !== false）；tolerance 默认 3
+  const safetyGuard = opts.safetyGuard !== false;
+  const safetyTolerance = Number.isFinite(Number(opts.safetyTolerance)) ? Math.max(0, Number(opts.safetyTolerance)) : 3;
+  const unsafeSkips = [];
 
   const snap = loadActiveSearchableSentences(store);
   const { records, topicById } = snap;
@@ -185,6 +318,28 @@ export async function detectDuplicates(store, opts = {}) {
     st.savedChars += drop.text.length;
 
     if (!dropMap.has(drop.sentenceId)) {
+      // [4.5.58 / 信息量保护] 落地前逐对校验：只有「删除方无独有信息」才允许进 deletedCandidates。
+      //   其余仍计入 topicPairStats（P2 合并建议照常输出，交人工判断），但**不进自动删除清单**。
+      //   实测生产库：181 条候选里仅 64 条（35%）真的安全，其余 117 条删了会丢信息。
+      if (safetyGuard) {
+        const verdict = isSafeToDrop(drop.text, keep.text, { tolerance: safetyTolerance });
+        if (!verdict.safe) {
+          unsafeSkips.push({
+            kind,
+            sim: Number(sim.toFixed(3)),
+            reason: verdict.reason,
+            distance: verdict.distance,
+            dropTopicId: drop.topicId,
+            dropSentenceId: drop.sentenceId,
+            dropChars: drop.text.length,
+            keepTopicId: keep.topicId,
+            keepSentenceId: keep.sentenceId,
+            dropPreview: drop.text.slice(0, 80),
+            keepPreview: keep.text.slice(0, 80),
+          });
+          return;
+        }
+      }
       const entry = {
         kind,
         sim: Number(sim.toFixed(3)),
@@ -328,9 +483,15 @@ export async function detectDuplicates(store, opts = {}) {
       savedRatioPct: snap.searchableChars > 0 ? Number(((totalSavedChars / snap.searchableChars) * 100).toFixed(2)) : 0,
       nearPairCount: nearPairs.length,
       mergeSuggestionCount: mergeSuggestions.length,
+      // [4.5.58] 信息量保护：被判为「删除方有独有信息」而拦下的条数
+      unsafeSkippedCount: unsafeSkips.length,
+      unsafeSkippedChars: unsafeSkips.reduce((a, d) => a + d.dropChars, 0),
+      safetyGuardEnabled: safetyGuard,
+      safetyTolerance,
     },
     drops,
     mergeSuggestions,
+    unsafeSkips,
   };
 }
 
@@ -439,6 +600,9 @@ export function formatReportMarkdown(report) {
     `- 结论时效表 \`- LNNN：\` 拷贝副本：${s.legacyConflictCopies} 句（可省 ${s.legacyConflictChars.toLocaleString()} 字）`,
     `- 合计可去重：${s.totalDropCount} 句 / ${s.totalSavedChars.toLocaleString()} 字（占可搜索 ${s.savedRatioPct}%）`,
     `- P2 建议人工复核合并的主题对：${s.mergeSuggestionCount} 对`,
+    ...(s.safetyGuardEnabled
+      ? [`- **信息量保护已开启**（编辑距离容差 ${s.safetyTolerance}）：另有 ${s.unsafeSkippedCount} 句 / ${s.unsafeSkippedChars.toLocaleString()} 字因「删除方有独有信息」被拦下，不进自动去重清单`]
+      : ['- ⚠️ 信息量保护已**关闭**（`--no-safety`）：可能删除内容有差异的句子']),
     '',
   ];
   if (report.mergeSuggestions.length) {
@@ -478,6 +642,9 @@ async function main() {
   const minCos = Number(flagVal('--min-cos', '0.92'));
   const format = flagVal('--format', 'md');
   const outPath = flagVal('--out', null);
+  // [4.5.58 / 信息量保护] 默认开启；`--no-safety` 关闭（不推荐，会退回旧行为）
+  const safetyGuard = !args.includes('--no-safety');
+  const safetyTolerance = Number(flagVal('--safety-tolerance', '3'));
 
   const readOnly = !isApply && !rollbackId;
   if (isApply && !args.includes('--no-backup')) {
@@ -495,7 +662,7 @@ async function main() {
       if (!res.ok) process.exitCode = 1;
       return;
     }
-    const report = await detectDuplicates(store, { scope, minJaccard, minCos });
+    const report = await detectDuplicates(store, { scope, minJaccard, minCos, safetyGuard, safetyTolerance });
     const text = format === 'json' ? JSON.stringify(report, null, 2) : formatReportMarkdown(report);
     if (outPath) {
       fs.writeFileSync(path.resolve(outPath), text, 'utf8');

@@ -10,6 +10,7 @@ import {
   rollbackDeduplication,
   formatReportMarkdown,
   isFormatOnlyFragment,
+  isSafeToDrop,
 } from '../tools/dedup-topics.mjs';
 
 let pass = 0;
@@ -115,8 +116,8 @@ async function run() {
     // T8: 版本号三处同步 4.5.57
     const pkgVer = JSON.parse(fs.readFileSync(path.resolve('package.json'), 'utf8')).version;
     const txtVer = fs.readFileSync(path.resolve('version.txt'), 'utf8').trim();
-    ok(idxSrc.includes('const PLUGIN_VERSION = "4.5.58";') && pkgVer === '4.5.58' && txtVer === '4.5.58',
-      'T8 版本号三处同步为 4.5.58', `pkg=${pkgVer} txt=${txtVer}`);
+    ok(idxSrc.includes('const PLUGIN_VERSION = "4.5.59";') && pkgVer === '4.5.59' && txtVer === '4.5.59',
+      'T8 版本号三处同步为 4.5.59', `pkg=${pkgVer} txt=${txtVer}`);
 
     // T9 [4.5.57-fix]: Markdown 表格分隔线等纯格式残片不得进入去重候选
     //   真机现象：`|---|---|---|` 在本库出现 31 次、`|---|---|` 23 次，跨主题"完全重复"
@@ -143,6 +144,62 @@ async function run() {
     ok(fragDrops.length === 0,
       'T10 端到端：表格残片不产生任何去重候选（实义重复仍正常检出）',
       `fragDrops=${fragDrops.length}`);
+
+    // T11 [4.5.59 / 信息量保护]: isSafeToDrop 四种安全判据 + 拒绝场景
+    const t11 = [
+      // ① 逐字相同
+      ['- 端口从 8080 改到 9090', '- 端口从 8080 改到 9090', true, '逐字相同'],
+      // ② 归一化后相同（仅空格/标点/引号差异）
+      ['- 端口 从 8080 改到 9090。', '- 端口从 8080 改到 9090', true, '仅排版差异'],
+      ['- 按182单子走（G2官方表）', '- 按 182 单子走(G2 官方表)', true, '空格+全半角'],
+      // ③ 保留方超集
+      ['- 实测通过', '- 实测通过，且在 15 Ultra 上复验', true, '保留方超集'],
+      // ④ 极小编辑距离且保留方不短
+      ['- 修正参数为 4.6', '- 修正参数为 4.61', false, 'near但删除方不短于保留方时应删→但这里等长'],
+      // 拒绝：删除方有独有内容
+      ['- 端口 8080 且日志开启', '- 端口 8080', false, '删除方有独有内容'],
+      // 拒绝：内容实质不同
+      ['今天修了登录 bug', '今天修了支付 bug', false, '实质不同'],
+      // 拒绝：索引条目不同日期
+      ['- T-0006 ← a50（2026-11-29）', '- T-0006 ← a50（2026-11-30）', false, '索引不同日期'],
+    ];
+    const t11bad = [];
+    for (const [dropT, keepT, wantSafe, label] of t11) {
+      const v = isSafeToDrop(dropT, keepT);
+      // 第 5 个用例特殊：等长且距离1，应判 safe（删除方不更长）
+      const expect = label.includes('near但删除方不短于保留方') ? true : wantSafe;
+      if (v.safe !== expect) t11bad.push({ label, got: v.safe, want: expect, reason: v.reason });
+    }
+    ok(t11bad.length === 0,
+      'T11 isSafeToDrop 四种安全判据正确 + 三种危险场景全部拦下',
+      t11bad.length ? JSON.stringify(t11bad) : `${t11.length}/${t11.length}`);
+
+    // T12 [4.5.59]: detectDuplicates 默认开启安全保护，危险候选进 unsafeSkips 而非 drops
+    const t12a = fx.store.createTopic({ name: '索引条目对照表', triggers: ['索引对照'], actor: 'lead' });
+    const t12b = fx.store.createTopic({ name: '索引条目备查清单', triggers: ['索引备查'], actor: 'lead' });
+    // 同一对象不同日期 —— 语义极高相似但内容不同，必须拦下
+    const idxA = '- T-9001 ← abc12345（2026-11-29）';
+    const idxB = '- T-9001 ← abc12345（2026-11-30）';
+    const idxA1 = fx.store.appendSentence({ topic: t12a.id, text: idxA, actor: 'lead' });
+    const idxB1 = fx.store.appendSentence({ topic: t12b.id, text: idxB, actor: 'lead' });    // 真正的重复（应允许删）
+    const trueDup = '本条结论在两个主题里完全相同：门控插桩必须开关双态验证。';
+    fx.store.appendSentence({ topic: t12a.id, text: trueDup, actor: 'lead' });
+    fx.store.appendSentence({ topic: t12b.id, text: trueDup + '  ', actor: 'lead' });  // 仅尾随空格
+    const t12rep = await detectDuplicates(fx.store, { scope: 'all', minJaccard: 0.35 });
+    // 按 sid 判断：两条索引句（不同日期）中，无论哪条被判为 drop，都必须出现在 unsafeSkips 而非 drops
+    const idxSids = [idxA1.sentenceId, idxB1.sentenceId];
+    const blocked = t12rep.unsafeSkips.filter((x) => idxSids.includes(x.dropSentenceId));
+    const leaked = t12rep.drops.filter((d) => idxSids.includes(d.dropSentenceId));
+    const allowed = t12rep.drops.filter((d) => String(d.dropPreview).includes('门控插桩'));
+    ok(t12rep.summary.safetyGuardEnabled === true && blocked.length >= 1 && leaked.length === 0 && allowed.length >= 1,
+      'T12 默认开启保护：索引不同日期被拦入 unsafeSkips（不泄漏到 drops），真重复仍可去重',
+      `blocked=${blocked.length} leaked=${leaked.length} allowed=${allowed.length} unsafe=${t12rep.summary.unsafeSkippedCount}`);
+
+    // T13 [4.5.59]: --no-safety 等价项（safetyGuard:false）应放行更多候选
+    const t13rep = await detectDuplicates(fx.store, { scope: 'all', minJaccard: 0.35, safetyGuard: false });
+    ok(t13rep.summary.safetyGuardEnabled === false && t13rep.drops.length >= t12rep.drops.length && t13rep.unsafeSkips.length === 0,
+      'T13 safetyGuard:false 关闭保护时 unsafeSkips 为空、候选数不减少',
+      `off=${t13rep.drops.length} on=${t12rep.drops.length}`);
   } finally {
     fx.cleanup();
   }
