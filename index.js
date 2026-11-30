@@ -858,7 +858,7 @@ const PS_BACKUP = BACKUP_ROOT.replace(/\//g, "\\");
 //   为什么是 3.0 而不是 2.9：本批改的是**语义与契约**（错误可见性、水位/候选口径、账本保护、单元写失败可归因），
 //   不是叠加特性；且事后证明最关键的修复（`archivePendingEntry`）**覆盖面比设计时以为的更宽**。
 //   历史：v2.8.4（T1）时版本号曾停在 2.5.6，导致"重启后无法据版本判断加载了哪份字节" ⇒ 三处版本落点必须同步。
-const PLUGIN_VERSION = "4.5.56";
+const PLUGIN_VERSION = "4.5.57";
 // v2.8.4（T1·**构建指纹**）：版本号是人写的常量，**不能**回答用户重启后最关心的那个问题——"这次重启到底加载了哪份字节？"
 //   事故背景（2026-09-18）：同步了新构建、重启后横幅仍打 `就绪 v2.5.6`，用户据此无法确认加载是否成功。
 //   ⇒ 加载时自读本文件，把 **字节数 + sha256 前 8 位** 打进就绪行；与磁盘副本一比即知新旧（只读自身，零副作用）。
@@ -5136,8 +5136,9 @@ function renderReviewQueueForPrompt(qr) {
 //   标记词表与原 md 脚本 `_mem-sink/audit-conflict-2.mjs` 的 MARKER 对齐（少一个词就会漏一整类更正，
 //   自测实证：漏 `先前判断有误` 会让「先前判断有误，实测为 302」这类句完全不被统计）。
 const CONFLICT_MARK_RE = /作废|已失效|不再成立|被推翻|推翻|证伪|改判|更正|订正|旧结论|已过时|废弃|不再适用|老结论|先前判断有误|原判断|误判已纠正|已被取代/i;
-const CONFLICT_SELF_RE = /结论时效表|主题时效链|时效索引/;   // 自身产出不入统计（否则每轮自我复读、越滚越大）
-const CONFLICT_INDEX_TOPIC = "结论时效表·自动索引";
+const CONFLICT_SELF_RE = /结论时效表|主题时效链|时效索引|时效冲突指针索引/;   // 自身产出不入统计（否则每轮自我复读、越滚越大）
+// [4.5.57 / Issue #5 P0 + Issue #3] 原名「结论时效表·自动索引」与既有 T-0224「结论时效表」触发 contains 禁建区，导致每轮 create.reject 静默失败；改为独立无冲突名。
+const CONFLICT_INDEX_TOPIC = "时效冲突指针索引";
 function buildConflictIndexText(store, opts) {
   const o = opts || {};
   const maxTopics = Math.max(1, Number(o.maxTopics) || 20);
