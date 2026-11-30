@@ -858,7 +858,7 @@ const PS_BACKUP = BACKUP_ROOT.replace(/\//g, "\\");
 //   为什么是 3.0 而不是 2.9：本批改的是**语义与契约**（错误可见性、水位/候选口径、账本保护、单元写失败可归因），
 //   不是叠加特性；且事后证明最关键的修复（`archivePendingEntry`）**覆盖面比设计时以为的更宽**。
 //   历史：v2.8.4（T1）时版本号曾停在 2.5.6，导致"重启后无法据版本判断加载了哪份字节" ⇒ 三处版本落点必须同步。
-const PLUGIN_VERSION = "4.5.59";
+const PLUGIN_VERSION = "4.5.60";
 // v2.8.4（T1·**构建指纹**）：版本号是人写的常量，**不能**回答用户重启后最关心的那个问题——"这次重启到底加载了哪份字节？"
 //   事故背景（2026-09-18）：同步了新构建、重启后横幅仍打 `就绪 v2.5.6`，用户据此无法确认加载是否成功。
 //   ⇒ 加载时自读本文件，把 **字节数 + sha256 前 8 位** 打进就绪行；与磁盘副本一比即知新旧（只读自身，零副作用）。
@@ -9967,7 +9967,7 @@ function topicDbEnsure() {
     const be = pick.kind === "sqlite" ? new bs.SqliteBackend(dbFile) : new bl.LedgerBackend(dbFile);
     const store = new mod.MemoryStore(be);
     dbMaint.runTopicDbMaintenance(be);
-    dbMaint.attachOptionalSemantic(be, store, PLUGIN_CFG && PLUGIN_CFG.semanticSearch, registerSemanticScorer);
+    dbMaint.attachOptionalSemantic(be, store, PLUGIN_CFG && PLUGIN_CFG.semanticSearch, registerSemanticScorer, { ...HOST_AI_DEPS(), onWarn: (msg) => { try { cwarn(msg); } catch {} } });
     TOPICDB.api = mod; TOPICDB.store = store; TOPICDB.ready = true; TOPICDB.err = null;
     TOPICDB.close = () => { try { be.close(); } catch (e) { /* noop */ } };
     TOPICDB.dbFile = dbFile;
@@ -10443,10 +10443,21 @@ function credentialRefStatus(name) {
  */
 async function topicDbRenderSearchAsync(store, q, { budget = TOPICDB_SEARCH_BUDGET, brief = false } = {}) {
   const rerankCfg = PLUGIN_CFG && PLUGIN_CFG.reranker;
-  const expCfg = PLUGIN_CFG && PLUGIN_CFG.queryExpansion;  const wantRerank = !!(rerankCfg && rerankCfg.enabled === true);
+  const expCfg = PLUGIN_CFG && PLUGIN_CFG.queryExpansion;
+  const semCfg = PLUGIN_CFG && PLUGIN_CFG.semanticSearch;
+  const wantRerank = !!(rerankCfg && rerankCfg.enabled === true);
   const wantExpand = !!(expCfg && expCfg.enabled === true);
-  if (!wantRerank && !wantExpand) {
+  const wantSemWarm = !!(semCfg && semCfg.enabled === true && _SEMANTIC_SCORER && typeof _SEMANTIC_SCORER.warmQuery === "function");
+  if (!wantRerank && !wantExpand && !wantSemWarm) {
     return topicDbRenderSearch(store, q, { budget, brief });
+  }
+  if (wantSemWarm) {
+    try {
+      await Promise.race([
+        _SEMANTIC_SCORER.warmQuery(q),
+        new Promise((resolve) => setTimeout(resolve, 1200)),
+      ]);
+    } catch { /* 预热失败静默回落 BM25 */ }
   }
   let effectiveQ = q;
   let res = topicDbSearchTopics(store, effectiveQ, { maxTopics: wantRerank ? 15 : 10 });
@@ -15738,6 +15749,14 @@ export default {
                   // [P3-3][2026-11-02] 消耗账本（只读）：面板「消耗」页签与设置页 CostPanel 共用。
                   //   缺段/组装失败 ⇒ 不下发 cost 键（前端按无数据降级），绝不影响既有字段。
                   try { base.cost = p3Cost.summarize(p3CostLedger(), { todayKey: dayStrLocal(new Date()) }); } catch (eCost) { /* 降级：无 cost 段 */ }
+                  try {
+                    if (_SEMANTIC_SCORER && typeof _SEMANTIC_SCORER.getStats === "function") {
+                      const totalLive = (base.topicdb && base.topicdb.total) ? Math.max(0, Number(base.topicdb.total) - Number(base.topicdb.archived || 0)) : null;
+                      base.retrieval = { semantic: _SEMANTIC_SCORER.getStats(totalLive) };
+                    } else if (PLUGIN_CFG && PLUGIN_CFG.semanticSearch && PLUGIN_CFG.semanticSearch.enabled) {
+                      base.retrieval = { semantic: { enabled: true, vectors: 0, totalTopics: 0, coveragePct: 0, effective: false, lastError: "not_attached" } };
+                    }
+                  } catch { /* 降级：无 retrieval 段 */ }
                   res.end(JSON.stringify(base));
                 } catch (e) {
                   res.end(raw);   // 附加字段失败则原样返回（不阻塞面板主功能）
@@ -15970,7 +15989,7 @@ export default {
                   }
                 } catch (e) { /* 开关联动失败不影响配置持久化 */ }
                 try { if (clean.semanticSearch && TOPICDB && TOPICDB.store && TOPICDB.store.be) {
-                  if (PLUGIN_CFG.semanticSearch && PLUGIN_CFG.semanticSearch.enabled) dbMaint.attachOptionalSemantic(TOPICDB.store.be, TOPICDB.store, PLUGIN_CFG.semanticSearch, registerSemanticScorer);
+                  if (PLUGIN_CFG.semanticSearch && PLUGIN_CFG.semanticSearch.enabled) dbMaint.attachOptionalSemantic(TOPICDB.store.be, TOPICDB.store, PLUGIN_CFG.semanticSearch, registerSemanticScorer, { ...HOST_AI_DEPS(), onWarn: (msg) => { try { cwarn(msg); } catch {} } });
                   else registerSemanticScorer(null);
                 } } catch (eSemHot) { /* 热重载失败不阻断保存 */ }
                 clog("[dsh-memory] 用户配置已更新（来源 " + USER_CFG_FILE + "）：" + JSON.stringify(persist));
@@ -26126,6 +26145,13 @@ DREAM_ROUND_WROTE = null;   // v2.4.15(lesson-settle-hard): 证据缓冲同步�
     try { maybeDetectUpgradeAtBoot(); } catch (eUG) { try { cwarn("[dsh-memory] [upgrade] 启动检测异常（忽略）：", (eUG && eUG.message) || String(eUG)); } catch (e2) { /* noop */ } }
     try {
       ctx.interval(() => { checkForUpdate("定时"); }, 3600000);
+      ctx.interval(() => {
+        try {
+          if (PLUGIN_CFG && PLUGIN_CFG.semanticSearch && PLUGIN_CFG.semanticSearch.enabled && TOPICDB && TOPICDB.ready && TOPICDB.store && _SEMANTIC_SCORER && _SEMANTIC_SCORER.index && typeof _SEMANTIC_SCORER.index.syncTopics === "function") {
+            _SEMANTIC_SCORER.index.syncTopics(TOPICDB.store.topics(), { maxBatch: 100 }).catch(() => {});
+          }
+        } catch { /* 忽略周期同步异常 */ }
+      }, 1800000);
     } catch (e) {
       cwarn("[dsh-memory] 升级检查定时器启动失败:", e && e.message ? e.message : String(e));
     }

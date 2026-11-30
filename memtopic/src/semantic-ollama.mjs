@@ -136,17 +136,16 @@ export function sha16Text(text) {
  *     适配：硅基流动(SiliconFlow)、阿里百炼、智谱、Jina、OpenAI 本体、以及 Ollama 的 /v1 兼容层。
  * 返回 Float32Array 或 null（失败一律 null，调用方按"本主题暂无向量"处理，绝不阻塞检索）。
  */
-export async function fetchEmbedding(text, cfg = {}, deps = {}) {
-  const o = { ...DEFAULT_SEMANTIC_CFG, ...cfg };
-  const proto = String(o.protocol || '').toLowerCase() === 'ollama' ? 'ollama' : 'openai-compatible';
-  const url = resolveEmbeddingEndpoint(o);
-  const input = String(text || '');
-  if (!url || !o.model || !input) return null;
-  const headers = { 'content-type': 'application/json' };
-  // [4.5.48] Key 解析优先级（对应用户口径"用户直接填 Key，插件自动处理"）：
-  //   ① cfg.apiKey  —— 明文直配（不推荐，但支持）
-  //   ② 宿主凭据服务 deps.credentials.resolve(apiKeyEnv)  —— DSH 原生凭据库（推荐）
-  //   ③ 进程环境变量 process.env[apiKeyEnv]
+function normalizeVec(emb) {
+  if (!Array.isArray(emb) || !emb.length) return null;
+  const f32 = new Float32Array(emb.length);
+  let norm = 0;
+  for (let i = 0; i < emb.length; i++) { const v = Number(emb[i]) || 0; f32[i] = v; norm += v * v; }
+  if (norm > 0) { const inv = 1 / Math.sqrt(norm); for (let i = 0; i < f32.length; i++) f32[i] *= inv; }
+  return f32;
+}
+
+async function resolveEmbeddingKey(o, deps) {
   let apiKey = (typeof o.apiKey === 'string' && o.apiKey.trim()) ? o.apiKey.trim() : '';
   if (!apiKey && o.apiKeyEnv) {
     const ref = String(o.apiKeyEnv).trim();
@@ -161,38 +160,95 @@ export async function fetchEmbedding(text, cfg = {}, deps = {}) {
       apiKey = String(process.env[ref] || '').trim();
     }
   }
+  return apiKey;
+}
+
+/**
+ * [4.5.60 / Issue #6] 批量获取向量（OpenAI 兼容端点支持 input 数组，单次最多 20 条；Ollama 自动逐条兜底），
+ *   返回 { vecs: Array<Float32Array|null>, error: string|null }，不再静默吞掉 HTTP/鉴权错误。
+ */
+export async function fetchEmbeddingsBatch(texts, cfg = {}, deps = {}) {
+  const arr = Array.isArray(texts) ? texts.map((x) => String(x || '')) : [];
+  if (!arr.length) return { vecs: [], error: null };
+  const o = { ...DEFAULT_SEMANTIC_CFG, ...cfg };
+  const proto = String(o.protocol || '').toLowerCase() === 'ollama' ? 'ollama' : 'openai-compatible';
+  const url = resolveEmbeddingEndpoint(o);
+  if (!url || !o.model) return { vecs: arr.map(() => null), error: 'missing_endpoint_or_model' };
+
+  const fetchFn = (deps && deps.fetchImpl) || globalThis.fetch;
+  if (typeof fetchFn !== 'function') return { vecs: arr.map(() => null), error: 'no_fetch_impl' };
+
+  const apiKey = await resolveEmbeddingKey(o, deps);
+  if (proto !== 'ollama' && o.apiKeyEnv && !apiKey) {
+    return { vecs: arr.map(() => null), error: `missing_api_key:${o.apiKeyEnv}` };
+  }
+
+  const headers = { 'content-type': 'application/json' };
   if (proto !== 'ollama' && apiKey) headers.authorization = `Bearer ${apiKey}`;
   if (o.extraHeaders && typeof o.extraHeaders === 'object') {
     for (const [k, v] of Object.entries(o.extraHeaders)) {
       if (typeof k === 'string' && k.trim() && v != null) headers[k.trim().toLowerCase()] = String(v);
     }
   }
-  let body = proto === 'ollama' ? { model: o.model, prompt: input } : { model: o.model, input };
+
+  if (proto === 'ollama' || arr.length === 1) {
+    const out = [];
+    let lastErr = null;
+    for (const input of arr) {
+      let body = proto === 'ollama' ? { model: o.model, prompt: input } : { model: o.model, input };
+      if (o.extraBody && typeof o.extraBody === 'object') body = { ...o.extraBody, ...body };
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => { try { ctrl.abort(); } catch {} }, o.timeoutMs);
+      try {
+        const res = await fetchFn(url, { method: 'POST', headers, body: JSON.stringify(body), signal: ctrl.signal });
+        if (!res.ok) {
+          lastErr = `http_${res.status}`;
+          out.push(null);
+          continue;
+        }
+        const data = await res.json();
+        const emb = proto === 'ollama'
+          ? (Array.isArray(data && data.embedding) ? data.embedding : null)
+          : (Array.isArray(data && data.data && data.data[0] && data.data[0].embedding) ? data.data[0].embedding : null);
+        out.push(normalizeVec(emb));
+      } catch (e) {
+        lastErr = String((e && e.message) || e || 'network_error').slice(0, 80);
+        out.push(null);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    return { vecs: out, error: out.some(Boolean) ? null : (lastErr || 'empty_embedding') };
+  }
+
+  let body = { model: o.model, input: arr };
   if (o.extraBody && typeof o.extraBody === 'object') body = { ...o.extraBody, ...body };
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), Math.max(300, Number(o.timeoutMs) || 8000));
+  const timer = setTimeout(() => { try { ctrl.abort(); } catch {} }, Math.max(o.timeoutMs, 5000));
   try {
-    const res = await fetch(url, { method: 'POST', headers, body: JSON.stringify(body), signal: ctrl.signal });
-    if (!res.ok) return null;
+    const res = await fetchFn(url, { method: 'POST', headers, body: JSON.stringify(body), signal: ctrl.signal });
+    if (!res.ok) return { vecs: arr.map(() => null), error: `http_${res.status}` };
     const data = await res.json();
-    const emb = proto === 'ollama'
-      ? (Array.isArray(data && data.embedding) ? data.embedding : null)
-      : (Array.isArray(data && data.data && data.data[0] && data.data[0].embedding) ? data.data[0].embedding : null);
-    if (!emb || !emb.length) return null;
-    // [4.5.46 修复] 统一 L2 归一化后存储：不同厂商返回是否已归一化不一致（ollama 原样返回、
-    //   多数云端已归一化），不统一的话 topic_embeddings 里存的量纲随厂商变化，
-    //   任何后续对向量做合并/取平均/阈值调优都会失真。cosineSimilarity 自身虽也除模长，
-    //   但"存归一化向量"是更强的契约（可逐维比较、可直接点积）。
-    const f32 = new Float32Array(emb.length);
-    let norm = 0;
-    for (let i = 0; i < emb.length; i++) { const v = Number(emb[i]) || 0; f32[i] = v; norm += v * v; }
-    if (norm > 0) { const inv = 1 / Math.sqrt(norm); for (let i = 0; i < f32.length; i++) f32[i] *= inv; }
-    return f32;
-  } catch {
-    return null;
+    const list = Array.isArray(data && data.data) ? data.data : [];
+    const vecs = arr.map(() => null);
+    for (let i = 0; i < list.length; i++) {
+      const item = list[i];
+      const idx = (item && Number.isInteger(item.index) && item.index >= 0 && item.index < arr.length) ? item.index : i;
+      if (idx < vecs.length) vecs[idx] = normalizeVec(item && item.embedding);
+    }
+    return { vecs, error: vecs.some(Boolean) ? null : 'empty_batch_embedding' };
+  } catch (e) {
+    return { vecs: arr.map(() => null), error: String((e && e.message) || e || 'network_error').slice(0, 80) };
   } finally {
     clearTimeout(timer);
   }
+}
+
+export async function fetchEmbedding(text, cfg = {}, deps = {}) {
+  const input = String(text || '');
+  if (!input) return null;
+  const res = await fetchEmbeddingsBatch([input], cfg, deps);
+  return (res && res.vecs && res.vecs[0]) || null;
 }
 
 export async function fetchOllamaEmbedding(text, cfg = {}) {
@@ -201,12 +257,14 @@ export async function fetchOllamaEmbedding(text, cfg = {}) {
 
 
 export class LocalSemanticIndex {
-  constructor(sqliteBackend, cfg = {}) {
+  constructor(sqliteBackend, cfg = {}, deps = {}) {
     this.be = sqliteBackend;
     this.cfg = { ...DEFAULT_SEMANTIC_CFG, ...cfg };
+    this.deps = deps || {};
     this._vecs = new Map();       // topicId -> { sha, vec: Float32Array }
     this._queryCache = new Map(); // query -> Float32Array (LRU <= 128)
     this._inFlight = new Set();
+    this._lastSync = { at: 0, updated: 0, total: 0, covered: 0, coveragePct: 0, error: null };
     this._initTable();
     this._loadFromDb();
   }
@@ -247,23 +305,101 @@ export class LocalSemanticIndex {
     } catch { /* noop */ }
   }
 
-  /** 后台增量索引主题向量（每次最多批处理 maxBatch 个变更主题，不阻塞主链路） */
-  async syncTopics(topics, { maxBatch = 20 } = {}) {
+  _recordSyncAudit(op, detail) {
+    try {
+      if (!this.be || !this.be.db) return;
+      this.be.db.prepare(
+        'INSERT INTO audit (at,op,topic_id,sentence_id,old_sha,new_sha,old_text,new_text,actor,detail) VALUES (?,?,?,?,?,?,?,?,?,?)'
+      ).run(Date.now(), op, null, null, null, null, null, null, 'runtime', JSON.stringify(detail || {}));
+    } catch { /* 审计失败不阻断 */ }
+  }
+
+  getStats(totalSearchableTopics = null) {
+    const total = Number(totalSearchableTopics) > 0
+      ? Number(totalSearchableTopics)
+      : (this._lastSync.total || this._vecs.size);
+    const covered = this._vecs.size;
+    const coveragePct = total > 0 ? Math.min(100, Number(((covered / total) * 100).toFixed(1))) : 0;
+    return {
+      enabled: !!this.cfg.enabled,
+      model: this.cfg.model || '',
+      vectors: covered,
+      totalTopics: total,
+      coveragePct,
+      effective: !!(this.cfg.enabled && coveragePct >= 10),
+      lastSyncAt: this._lastSync.at || 0,
+      lastError: this._lastSync.error || null,
+    };
+  }
+
+  /**
+   * [4.5.60 / Issue #6] 后台增量索引主题向量：
+   *   - 过滤 archived，按 active 优先 + updatedAt 降序排序（确保高价值活跃主题最先建立向量）；
+   *   - 使用 meta 表持久化游标 `semantic.sync.cursor` 与 20 条/批的批量 embedding 请求（单轮默认上限 100 条）；
+   *   - 透传 this.deps（含宿主 credentials 服务），失败写 audit + lastError 不静默。
+   */
+  async syncTopics(topics, { maxBatch = 100, chunkSize = 20 } = {}) {
     if (!this.cfg.enabled) return 0;
-    let updated = 0;
-    for (const t of Array.isArray(topics) ? topics : []) {
-      if (updated >= maxBatch) break;
-      if (!t || !t.id || t.state === 'archived') continue;
+    const liveList = (Array.isArray(topics) ? topics : []).filter((t) => t && t.id && t.state !== 'archived');
+    const statePri = (st) => (st === 'active' ? 3 : (st === 'draft' ? 2 : 1));
+    liveList.sort((a, b) => {
+      const dp = statePri(b.state) - statePri(a.state);
+      if (dp !== 0) return dp;
+      return (Number(b.updatedAt || b.updated_at || 0) - Number(a.updatedAt || a.updated_at || 0)) || String(a.id).localeCompare(String(b.id));
+    });
+
+    const total = liveList.length;
+    if (!total) {
+      this._lastSync = { at: Date.now(), updated: 0, total: 0, covered: this._vecs.size, coveragePct: 0, error: null };
+      return 0;
+    }
+
+    let cursor = 0;
+    try { cursor = Number(this.be && typeof this.be.getMeta === 'function' ? this.be.getMeta('semantic.sync.cursor') : 0) || 0; } catch { cursor = 0; }
+    if (cursor < 0 || cursor >= total) cursor = 0;
+    const rotated = cursor > 0 ? liveList.slice(cursor).concat(liveList.slice(0, cursor)) : liveList;
+
+    const pending = [];
+    for (const t of rotated) {
+      if (pending.length >= maxBatch) break;
       const digest = topicDigestText(t);
       if (!digest) continue;
       const sha = sha16Text(digest);
       const cur = this._vecs.get(t.id);
       if (cur && cur.sha === sha) continue;
-      const vec = await fetchEmbedding(digest, this.cfg);
-      if (!vec) break; // embedding 服务不可达/鉴权失败时立刻早退，不空转
-      this._vecs.set(t.id, { sha, vec });
-      this._saveToDb(t.id, sha, vec);
-      updated += 1;
+      pending.push({ id: t.id, sha, digest });
+    }
+
+    let updated = 0;
+    let syncErr = null;
+    const step = Math.max(1, Math.min(20, Number(chunkSize) || 20));
+    for (let i = 0; i < pending.length; i += step) {
+      const chunk = pending.slice(i, i + step);
+      const res = await fetchEmbeddingsBatch(chunk.map((x) => x.digest), this.cfg, this.deps);
+      if (res.error) syncErr = res.error;
+      let anyOk = false;
+      for (let j = 0; j < chunk.length; j++) {
+        const vec = res.vecs && res.vecs[j];
+        if (!vec) continue;
+        anyOk = true;
+        this._vecs.set(chunk[j].id, { sha: chunk[j].sha, vec });
+        this._saveToDb(chunk[j].id, chunk[j].sha, vec);
+        updated += 1;
+      }
+      if (!anyOk) break;
+    }
+
+    try {
+      if (this.be && typeof this.be.setMeta === 'function') {
+        const nextCursor = (cursor + updated) % total;
+        this.be.setMeta('semantic.sync.cursor', String(nextCursor));
+      }
+    } catch { /* ignore */ }
+
+    const cov = total > 0 ? Math.min(100, Number(((this._vecs.size / total) * 100).toFixed(1))) : 0;
+    this._lastSync = { at: Date.now(), updated, total, covered: this._vecs.size, coveragePct: cov, error: syncErr };
+    if (syncErr) {
+      this._recordSyncAudit('semantic.sync.fail', { error: syncErr, updated, covered: this._vecs.size, total });
     }
     return updated;
   }
@@ -274,7 +410,7 @@ export class LocalSemanticIndex {
     if (!key || this._queryCache.has(key) || this._inFlight.has(key)) return this._queryCache.get(key) || null;
     this._inFlight.add(key);
     try {
-      const vec = await fetchEmbedding(key, this.cfg);
+      const vec = await fetchEmbedding(key, this.cfg, this.deps);
       if (vec) {
         if (this._queryCache.size >= 128) this._queryCache.delete(this._queryCache.keys().next().value);
         this._queryCache.set(key, vec);
@@ -313,9 +449,11 @@ export class LocalSemanticIndex {
   }
 }
 
-export function createOllamaSemanticScorer(sqliteBackend, cfg = {}) {
-  const index = new LocalSemanticIndex(sqliteBackend, cfg);
+export function createOllamaSemanticScorer(sqliteBackend, cfg = {}, deps = {}) {
+  const index = new LocalSemanticIndex(sqliteBackend, cfg, deps);
   const scorer = (q, liveTopics) => index.scoreSync(q, liveTopics);
   scorer.index = index;
+  scorer.warmQuery = (q) => index.warmQuery(q);
+  scorer.getStats = (n) => index.getStats(n);
   return scorer;
 }

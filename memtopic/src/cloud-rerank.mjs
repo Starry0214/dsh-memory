@@ -56,6 +56,10 @@ export function normalizeRerankCfg(raw) {
   const norm = { ...DEFAULT_RERANK_CFG };
   if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
     if (typeof raw.enabled === 'boolean') norm.enabled = raw.enabled;
+    if (typeof raw.protocol === 'string' && raw.protocol.trim()) {
+      const p = raw.protocol.trim().toLowerCase();
+      norm.protocol = (p === 'dashscope' || p === 'openai' || p === 'openai-compatible') ? p : 'openai-compatible';
+    }
     if (typeof raw.endpoint === 'string' && /^https?:\/\/.+/.test(raw.endpoint.trim())) norm.endpoint = raw.endpoint.trim();
     if (typeof raw.baseUrl === 'string' && /^https?:\/\/.+/.test(raw.baseUrl.trim())) norm.baseUrl = raw.baseUrl.trim().replace(/\/+$/, '');
     if (typeof raw.apiKeyEnv === 'string' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(raw.apiKeyEnv.trim())) norm.apiKeyEnv = raw.apiKeyEnv.trim();

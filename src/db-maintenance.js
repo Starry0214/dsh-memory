@@ -16,20 +16,27 @@ export function runTopicDbMaintenance(be, { intervalMs = 86400000, maxAgeDays = 
   }
 }
 
-export function attachOptionalSemantic(be, store, semCfg, registerFn) {
+export function attachOptionalSemantic(be, store, semCfg, registerFn, deps = {}) {
   try {
     if (!semCfg || semCfg.enabled !== true || !be || be.kind !== "sqlite" || typeof registerFn !== "function") return false;
-    // [4.5.46 加固] 第二道门：即使 normalizeSemanticCfg 漏了，也不能拿半截配置去挂载
-    //   ——缺 endpoint/baseUrl 或缺 model 时直接不挂，避免后台反复发无效请求 + 空转建表。
     if (!(semCfg.endpoint || semCfg.baseUrl) || !String(semCfg.model || "").trim()) return false;
     import("../memtopic/src/semantic-ollama.mjs").then((semMod) => {
       if (!semMod || typeof semMod.createOllamaSemanticScorer !== "function") return;
-      const scorer = semMod.createOllamaSemanticScorer(be, semCfg);
+      const scorer = semMod.createOllamaSemanticScorer(be, semCfg, deps);
       registerFn(scorer);
       if (scorer.index && typeof scorer.index.syncTopics === "function" && store && typeof store.topics === "function") {
-        scorer.index.syncTopics(store.topics(), { maxBatch: 20 }).catch(() => {});
+        scorer.index.syncTopics(store.topics(), { maxBatch: 100 }).then(() => {
+          const st = scorer.index.getStats();
+          if (st && st.lastError && deps && typeof deps.onWarn === "function") {
+            deps.onWarn("[dsh-memory] [semantic] 向量同步异常：" + st.lastError + "（覆盖 " + st.vectors + "/" + st.totalTopics + "）");
+          }
+        }).catch((e) => {
+          if (deps && typeof deps.onWarn === "function") deps.onWarn("[dsh-memory] [semantic] 向量同步失败：" + ((e && e.message) || e));
+        });
       }
-    }).catch(() => {});
+    }).catch((e) => {
+      if (deps && typeof deps.onWarn === "function") deps.onWarn("[dsh-memory] [semantic] 模块加载失败：" + ((e && e.message) || e));
+    });
     return true;
   } catch {
     return false;
