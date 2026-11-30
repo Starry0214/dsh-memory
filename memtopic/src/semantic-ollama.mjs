@@ -15,6 +15,10 @@ export const DEFAULT_SEMANTIC_CFG = Object.freeze({
   endpoint: '',
   baseUrl: '',
   apiKeyEnv: '',
+  // [4.5.61] 直填 Key 通道：此前 DEFAULT 里没有该字段、normalize 也不保留 raw.apiKey，
+  //   导致「配置里直接写 Key」被静默丢弃（实测：输入 apiKey=sk-direct-test → 输出 undefined）。
+  //   resolveEmbeddingKey 本来就优先读 o.apiKey，这里补上字段即可打通。
+  apiKey: '',
   model: '',
   extraBody: null,
   extraHeaders: null,
@@ -69,6 +73,8 @@ export function normalizeSemanticCfg(raw) {
     if (typeof raw.endpoint === 'string' && /^https?:\/\/.+/.test(raw.endpoint.trim())) norm.endpoint = raw.endpoint.trim();
     if (typeof raw.baseUrl === 'string' && /^https?:\/\/.+/.test(raw.baseUrl.trim())) norm.baseUrl = raw.baseUrl.trim().replace(/\/+$/, '');
     if (typeof raw.apiKeyEnv === 'string' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(raw.apiKeyEnv.trim())) norm.apiKeyEnv = raw.apiKeyEnv.trim();
+    // [4.5.61] 保留直填 Key（resolveEmbeddingKey 优先用它；不再被静默丢弃）
+    if (typeof raw.apiKey === 'string' && raw.apiKey.trim()) norm.apiKey = raw.apiKey.trim();
     if (typeof raw.model === 'string' && raw.model.trim()) norm.model = raw.model.trim();
     norm.extraBody = sanitizePlainObj(raw.extraBody);
     norm.extraHeaders = sanitizePlainObj(raw.extraHeaders);

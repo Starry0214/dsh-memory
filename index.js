@@ -858,7 +858,7 @@ const PS_BACKUP = BACKUP_ROOT.replace(/\//g, "\\");
 //   为什么是 3.0 而不是 2.9：本批改的是**语义与契约**（错误可见性、水位/候选口径、账本保护、单元写失败可归因），
 //   不是叠加特性；且事后证明最关键的修复（`archivePendingEntry`）**覆盖面比设计时以为的更宽**。
 //   历史：v2.8.4（T1）时版本号曾停在 2.5.6，导致"重启后无法据版本判断加载了哪份字节" ⇒ 三处版本落点必须同步。
-const PLUGIN_VERSION = "4.5.60";
+const PLUGIN_VERSION = "4.5.61";
 // v2.8.4（T1·**构建指纹**）：版本号是人写的常量，**不能**回答用户重启后最关心的那个问题——"这次重启到底加载了哪份字节？"
 //   事故背景（2026-09-18）：同步了新构建、重启后横幅仍打 `就绪 v2.5.6`，用户据此无法确认加载是否成功。
 //   ⇒ 加载时自读本文件，把 **字节数 + sha256 前 8 位** 打进就绪行；与磁盘副本一比即知新旧（只读自身，零副作用）。
@@ -10319,8 +10319,42 @@ function topicDbRenderSearch(store, q, { budget = TOPICDB_SEARCH_BUDGET, brief =
  *   **不新开子代理** —— 一次 HTTP、几百 token、秒级返回。
  */
 let HOST_CREDENTIALS = null;
+/**
+ * [4.5.61] 凭据解析代理 —— 修复 4.5.60 的「deps 快照固化」缺陷。
+ *
+ * 缺陷现场（2026-11-30 生产实测绘制的时序）：
+ *   15:53:41  apply 开始 → `ctx.get("credentials")` 拿不到（DSH 该服务此时还没注册）
+ *                        → HOST_CREDENTIALS = null，并 schedule 3 秒后重试
+ *   15:53:43  topicDbEnsure 完成 → attachOptionalSemantic({ ...HOST_AI_DEPS() })
+ *                        → 展开运算符对 credentials 做**值拷贝**，此刻固化的是 null
+ *   15:53:44  setTimeout 到期，HOST_CREDENTIALS 才被赋上真服务 —— 但 scorer 里存的仍是 null
+ *   ⇒ 30 分钟周期同步复用同一快照 → 永远 missing_api_key
+ *   audit 实证 3 次：15:53:43 / 16:01:58 / **16:23:42（定时器首次触发也失败）**
+ *
+ * 修法：不再传裸值，改传一个**代理对象**，其 resolve 每次调用时才求值：
+ *   ① 动态读最新的 HOST_CREDENTIALS（服务晚就绪也能拿到）；
+ *   ② 服务仍不可用则直接回退读 ~/.dsh/.credentials.yaml（服务彻底缺失也能工作）。
+ */
+const _CRED_RESOLVE_PROXY = {
+  resolve: async function (name) {
+    const ref = String(name || "").trim();
+    if (!ref) return null;
+    try {
+      const svc = HOST_CREDENTIALS;
+      if (svc && typeof svc.resolve === "function") {
+        const hit = await svc.resolve(ref);
+        if (hit && typeof hit.value === "string" && hit.value.trim()) return hit;
+      }
+    } catch { /* 回退文件 */ }
+    try {
+      const v = readCredentialRefFromFile(ref);
+      if (v) return { value: v };
+    } catch { /* noop */ }
+    return null;
+  },
+};
 function HOST_AI_DEPS() {
-  return { credentials: HOST_CREDENTIALS, env: (typeof process !== "undefined" ? process.env : {}) };
+  return { credentials: _CRED_RESOLVE_PROXY, env: (typeof process !== "undefined" ? process.env : {}) };
 }
 
 /**
@@ -10340,6 +10374,27 @@ function HOST_AI_DEPS() {
  *   ③ 先写 .tmp 再原子 rename；④ 写前备份一次；⑤ 回读校验；⑥ Key 绝不进日志/返回值。
  */
 const CREDENTIALS_FILE = portable(path.join(DSH_HOME, ".credentials.yaml"));
+/**
+ * [4.5.61] 直接从 ~/.dsh/.credentials.yaml 的 refs: 段读取一个凭据值。
+ *
+ * 为什么需要它：DSH 的 credentials 服务在插件 apply 期间可能还没注册（实测延迟 >2s），
+ *   而云端增强（embedding / rerank / queryExpansion）的触发可能早于它。
+ *   用户把 Key 配在凭据库里，插件就应该能读到 —— 不依赖服务就绪时机。
+ *
+ * 只读，不改文件；名字做白名单校验；值去掉包裹引号；空值/'': 视为未配置。
+ */
+function readCredentialRefFromFile(name, filePath) {
+  try {
+    const nm = String(name || "").trim();
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(nm)) return "";
+    const target = filePath || CREDENTIALS_FILE;
+    const raw = fs.readFileSync(target, "utf8");
+    const m = raw.match(new RegExp("^[ \\t]*" + nm + ":[ \\t]*(.+)$", "m"));
+    if (!m) return "";
+    const v = String(m[1] || "").trim().replace(/^['"]|['"]$/g, "");
+    return (v && v !== "''") ? v : "";
+  } catch { return ""; }
+}
 const CREDENTIALS_FILE_BAK = CREDENTIALS_FILE + ".bak-dsh-memory";
 function yamlQuote(v) {
   // 保守：单引号包裹，内部单引号翻倍（YAML 单引号转义规则）
@@ -15553,7 +15608,9 @@ export { topicDbAutoExport as __topicdbAutoExport, topicDbMarkMd as __topicdbMar
 export { COMPAT as __compat, compatSelfCheck as __compatSelfCheck, compatFinalize as __compatFinalize,
   compatSkillsList as __compatSkillsList, compatDshPkg as __compatDshPkg,
   SCHEMASTERY_MODE as __schemasteryMode, compatSchemaStub as __compatSchemaStub,
-  ensureStandardSchema as __ensureStandardSchema };
+  ensureStandardSchema as __ensureStandardSchema,
+  // [4.5.61] 凭据解析测试钩子：验证「服务未就绪/缺失」时文件回退是否可用
+  HOST_AI_DEPS as __hostAiDeps, readCredentialRefFromFile as __readCredentialRefFromFile };
 
 export default {
   Config: ensureStandardSchema(SETTINGS_SCHEMA),
