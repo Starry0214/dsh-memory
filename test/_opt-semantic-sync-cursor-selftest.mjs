@@ -1,4 +1,4 @@
-// test/_opt-semantic-sync-cursor-selftest.mjs —— [4.5.61 / Issue #6] 语义向量游标同步 + 宿主凭据透传 + 批量请求 + 覆盖率可见性 + rerank 协议保留自测
+// test/_opt-semantic-sync-cursor-selftest.mjs —— [4.5.62 / Issue #6] 语义向量游标同步 + 宿主凭据透传 + 批量请求 + 覆盖率可见性 + rerank 协议保留自测
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -120,13 +120,13 @@ async function run() {
     const rc = normalizeRerankCfg({ enabled: true, protocol: 'dashscope', endpoint: 'https://proxy.example/v1/rerank', model: 'qwen3-rerank' });
     ok(rc.enabled === true && rc.protocol === 'dashscope', 'T6 normalizeRerankCfg 保留显式 protocol=dashscope', JSON.stringify(rc));
 
-    // T7: index.js 集成检查（HOST_AI_DEPS 透传 + warmQuery 预热 + stats.json retrieval + 定时 sync + 4.5.61）
+    // T7: index.js 集成检查（HOST_AI_DEPS 透传 + warmQuery 预热 + stats.json retrieval + 定时 sync + 4.5.62）
     const idxSrc = fs.readFileSync(path.resolve('index.js'), 'utf8');
-    const okIdx = idxSrc.includes('const PLUGIN_VERSION = "4.5.61";')
+    const okIdx = idxSrc.includes('const PLUGIN_VERSION = "4.5.62";')
       && idxSrc.includes('_SEMANTIC_SCORER.warmQuery(q)')
       && idxSrc.includes('base.retrieval = { semantic:')
       && idxSrc.includes('_SEMANTIC_SCORER.index.syncTopics(TOPICDB.store.topics()');
-    ok(okIdx, 'T7 index.js 已接入凭据透传、首次 query 预热、coverage 指标与定时增量同步 (4.5.61)');
+    ok(okIdx, 'T7 index.js 已接入凭据透传、首次 query 预热、coverage 指标与定时增量同步 (4.5.62)');
   } finally {
     fx.cleanup();
   }
