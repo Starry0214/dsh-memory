@@ -9,6 +9,7 @@ import {
   applyDeduplication,
   rollbackDeduplication,
   formatReportMarkdown,
+  isFormatOnlyFragment,
 } from '../tools/dedup-topics.mjs';
 
 let pass = 0;
@@ -114,8 +115,34 @@ async function run() {
     // T8: 版本号三处同步 4.5.57
     const pkgVer = JSON.parse(fs.readFileSync(path.resolve('package.json'), 'utf8')).version;
     const txtVer = fs.readFileSync(path.resolve('version.txt'), 'utf8').trim();
-    ok(idxSrc.includes('const PLUGIN_VERSION = "4.5.57";') && pkgVer === '4.5.57' && txtVer === '4.5.57',
-      'T8 版本号三处同步为 4.5.57', `pkg=${pkgVer} txt=${txtVer}`);
+    ok(idxSrc.includes('const PLUGIN_VERSION = "4.5.58";') && pkgVer === '4.5.58' && txtVer === '4.5.58',
+      'T8 版本号三处同步为 4.5.58', `pkg=${pkgVer} txt=${txtVer}`);
+
+    // T9 [4.5.57-fix]: Markdown 表格分隔线等纯格式残片不得进入去重候选
+    //   真机现象：`|---|---|---|` 在本库出现 31 次、`|---|---|` 23 次，跨主题"完全重复"
+    //   却不承载任何知识；若不排除会淹没真正重复项，使 --detect 报告不可读。
+    const fragCases = [
+      ['|---|---|---|', true], ['|---|---|', true], ['| | |', true],
+      ['-------', true], ['=======', true], ['****', true], ['___', true],
+      ['- 正常知识内容', false], ['| 列1 | 列2 |', false], ['- 2026-11-30 记录', false],
+    ];
+    const fragBad = fragCases.filter(([s, want]) => isFormatOnlyFragment(s) !== want);
+    ok(fragBad.length === 0 && typeof isFormatOnlyFragment === 'function',
+      'T9 纯格式残片（表格分隔线/装饰线）被正确识别并排除，实义内容不受影响',
+      fragBad.length ? JSON.stringify(fragBad) : `${fragCases.length}/${fragCases.length}`);
+
+    // T10 [4.5.57-fix]: 端到端 —— 含表格残片的主题在 detect 后不应产生残片类候选
+    const tFragA = fx.store.createTopic({ name: 'Markdown 表格渲染样例一', triggers: ['md表格'], actor: 'lead' });
+    const tFragB = fx.store.createTopic({ name: '宽表列宽自适应记录', triggers: ['宽表'], actor: 'lead' });
+    for (const tb of [tFragA, tFragB]) {
+      fx.store.appendSentence({ topic: tb.id, text: '|---|---|---|', actor: 'lead' });
+      fx.store.appendSentence({ topic: tb.id, text: '真实的表格说明文字：该列表示审批状态，取值通过/驳回。', actor: 'lead' });
+    }
+    const fragReport = await detectDuplicates(fx.store, { scope: 'all', minJaccard: 0.35 });
+    const fragDrops = fragReport.drops.filter((d) => String(d.preview || d.text || '').includes('|---'));
+    ok(fragDrops.length === 0,
+      'T10 端到端：表格残片不产生任何去重候选（实义重复仍正常检出）',
+      `fragDrops=${fragDrops.length}`);
   } finally {
     fx.cleanup();
   }

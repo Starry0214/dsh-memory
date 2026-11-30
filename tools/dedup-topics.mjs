@@ -36,6 +36,19 @@ export function normalizeStem(text) {
     .trim();
 }
 
+/**
+ * [4.5.57-fix] 判断是否为「纯格式残片」——Markdown 表格分隔线、装饰线等不承载知识的内容。
+ *   例：`|---|---|---|`、`-------`、`=======`、`****`、`___`、`| | |`
+ *   判据：去掉所有符号/空白类字符后，剩余实义字符不足 2 个。
+ */
+export function isFormatOnlyFragment(text) {
+  const t = String(text == null ? '' : text).trim();
+  if (!t) return true;
+  // 去掉表格/装饰用符号与空白（含全角）
+  const meaningful = t.replace(/[|\-:+=*_~#>\s\u3000.·—–]/g, '');
+  return meaningful.length < 2;
+}
+
 function charBigrams(str) {
   const clean = String(str || '').toLowerCase().replace(/[\s\u3000，。！？、；：,.!?;:()（）\[\]【】"'`]+/g, '');
   const set = new Set();
@@ -105,6 +118,11 @@ export function loadActiveSearchableSentences(store) {
       if (!text) continue;
       searchableChars += text.length;
       const stem = normalizeStem(text);
+      // [4.5.57-fix] 排除纯符号/表格残片：`|---|---|`、`------`、`===`、`***` 等
+      //   这些是 Markdown 表格分隔线与装饰线，跨主题 "完全重复" 但**不承载任何知识**。
+      //   实测本库有 108 句此类残片（`|---|---|---|` 31 次等），全部进候选会淹没真正重复项、让报告不可读。
+      //   判据：去掉所有符号类字符后若几乎没有实义字符 ⇒ 视为格式残片。
+      if (isFormatOnlyFragment(text)) continue;
       records.push({
         topicId: t.id,
         topicName: String(t.name || t.id),
