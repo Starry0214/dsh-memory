@@ -106,6 +106,9 @@ function collect() {
   // [4.5.10 MF4] P3 模块必须随 payload 分发：index.js 静态 import 它们，缺文件 = 插件加载失败
   //   （本机走 _verify/deploy-p3.mjs 复制模块所以长期未暴露；从 payload/install.ps1 全新安装会挂）。
   for (const rel of ['index.js', 'package.json', 'version.txt', 'AGENTS.template.md', 'tools/session-search.mjs',
+    // [4.5.58 / Issue #5 P1+P2] 离线去重/回滚/合并建议 CLI：使用者需要在生产库上直接跑
+    //   `node tools/dedup-topics.mjs <mem.db> --detect`，不打进 payload 则装完就没有这个入口。
+    'tools/dedup-topics.mjs',
     'p3-cost.js', 'p3-triggers.js', 'p3-readside.js', 'p25-topics.js',
     // [4.5.50] 六分区面板快照后端（原独立插件整合）：index.js 静态 import，缺文件 = 插件加载失败
     'panel-snapshot.js']) {

@@ -1,6 +1,6 @@
 {
   "version": "4.5.58",
-  "generatedAt": "2026-11-30T02:20:20.045Z",
+  "generatedAt": "2026-11-30T02:32:54.580Z",
   "files": [
     {
       "path": "AGENTS.template.md",
@@ -153,6 +153,11 @@
       "sha256": "16bbcf9a1f4a3b2b92cca595b0e3c8d7525cdab40051b8a70be38e11f62ed2ac"
     },
     {
+      "path": "tools/dedup-topics.mjs",
+      "bytes": 21674,
+      "sha256": "60f938f5c258e94458fd8fa384d42569bdc04815e8b405cc2d1dd015fbb78cd5"
+    },
+    {
       "path": "tools/session-search.mjs",
       "bytes": 80877,
       "sha256": "2ac00676cb0d88e67c54b2d9e5c56f76fffe1dae017f5c68db1880e22536d1e4",
@@ -181,7 +186,7 @@
   ],
   "zip": {
     "name": "dsh-memory-4.5.58.zip",
-    "bytes": 1786050,
-    "sha256": "bc2117464f36bc7349ee19ef8b6d65dcd900e967628f21297a06173d4463ba8d"
+    "bytes": 1793970,
+    "sha256": "80e80f0159e6e79772d623c2f55253a1d21017e691aa582c4c0681b4c9465ff0"
   }
 }
