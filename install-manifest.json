@@ -1,6 +1,6 @@
 {
-  "version": "4.5.63",
-  "generatedAt": "2026-11-30T10:21:48.849Z",
+  "version": "5.0.0",
+  "generatedAt": "2026-11-30T13:02:28.707Z",
   "files": [
     {
       "path": "AGENTS.template.md",
@@ -24,8 +24,8 @@
     },
     {
       "path": "index.js",
-      "bytes": 1900625,
-      "sha256": "65f0b6f664f06ab186e6879b54c3c74a1a5f7a0bfda63316038bdf9b708671e9"
+      "bytes": 1900624,
+      "sha256": "3c6b4466296cb1d0c88f8750cb4c6f1aa4c56d0db6e9696b09ad3843d72109bb"
     },
     {
       "path": "memtopic/src/backend-ledger.mjs",
@@ -129,8 +129,8 @@
     },
     {
       "path": "package.json",
-      "bytes": 627,
-      "sha256": "14b8d8df3d50dee3a12692e145081f1d6c159daf5a995dac62c6abdcb44cce68"
+      "bytes": 626,
+      "sha256": "fd8b9cba5114fb73ae7972c5ad444e19b02ec61194f56d929e585b0fe5ee63ae"
     },
     {
       "path": "panel-snapshot.js",
@@ -180,13 +180,13 @@
     },
     {
       "path": "version.txt",
-      "bytes": 6,
-      "sha256": "cf9d145c9a2c4bcf5961130b366c70d01baa649578139c7eae4b65e08d85a0a0"
+      "bytes": 5,
+      "sha256": "429cc44daee45e4f5575f3c10cd5d509b3bbf2f0225e0cc2af1665f80b1f3fbb"
     }
   ],
   "zip": {
-    "name": "dsh-memory-4.5.63.zip",
-    "bytes": 1801830,
-    "sha256": "09c2e160df6f0a532f0df8c22d47940dee99a5f7bc50535e55f14f582ba24819"
+    "name": "dsh-memory-5.0.0.zip",
+    "bytes": 1801825,
+    "sha256": "aa6db9790700ef0743d0e1151455c67114ee50a9333a01be8584d3429def030a"
   }
 }
