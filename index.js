@@ -858,7 +858,7 @@ const PS_BACKUP = BACKUP_ROOT.replace(/\//g, "\\");
 //   为什么是 3.0 而不是 2.9：本批改的是**语义与契约**（错误可见性、水位/候选口径、账本保护、单元写失败可归因），
 //   不是叠加特性；且事后证明最关键的修复（`archivePendingEntry`）**覆盖面比设计时以为的更宽**。
 //   历史：v2.8.4（T1）时版本号曾停在 2.5.6，导致"重启后无法据版本判断加载了哪份字节" ⇒ 三处版本落点必须同步。
-const PLUGIN_VERSION = "4.5.62";
+const PLUGIN_VERSION = "4.5.63";
 // v2.8.4（T1·**构建指纹**）：版本号是人写的常量，**不能**回答用户重启后最关心的那个问题——"这次重启到底加载了哪份字节？"
 //   事故背景（2026-09-18）：同步了新构建、重启后横幅仍打 `就绪 v2.5.6`，用户据此无法确认加载是否成功。
 //   ⇒ 加载时自读本文件，把 **字节数 + sha256 前 8 位** 打进就绪行；与磁盘副本一比即知新旧（只读自身，零副作用）。
@@ -10318,6 +10318,21 @@ function topicDbRenderSearch(store, q, { budget = TOPICDB_SEARCH_BUDGET, brief =
  * 与 @local/dsh-batch-llm-v8 同款做法（它也是 ctx.get('credentials').resolve(ref) 然后直接 HTTP），
  *   **不新开子代理** —— 一次 HTTP、几百 token、秒级返回。
  */
+/**
+ * [4.5.63] 稳定层注入头（含 opening <system-reminder>，结尾由调用方补 </system-reminder>）。
+ *
+ * histWasSeeded=true 表示：同一 session.id 上发生过 end-seed（「开新对话」），历史被清空后重注，
+ *   而 DSH 随后会重放历史、把早期版本的同段注入带回上下文 ⇒ 必须显式告知「以本段为准」。
+ *   真机案例（session-107219e1，2026-10-09 创建 / 2026-11-30 同 id 开新对话）：
+ *     旧 4425 字 vs 新 4433 字两份画像并存，开头字节完全相同，模型无从判断；
+ *     旧版还缺 11-01 新增的「称呼只用 starry」纪律。
+ * histWasSeeded=false（真首次创建，无旧快照）时输出与原版**逐字节一致**，不改变前缀缓存。
+ */
+function stableInjectHeader(histWasSeeded) {
+  return "<system-reminder>\n以下为跨会话持久记忆（dsh-memory 稳定层，自动注入）。按需引用；更具体细节请调用 memory_search 工具。\n"
+    + (histWasSeeded ? "（注：本会话历史中可能已有早期版本的同段注入；若内容有冲突，以本段为准——稳定层在此期间已更新）\n" : "");
+}
+
 let HOST_CREDENTIALS = null;
 /**
  * [4.5.61] 凭据解析代理 —— 修复 4.5.60 的「deps 快照固化」缺陷。
@@ -15610,7 +15625,9 @@ export { COMPAT as __compat, compatSelfCheck as __compatSelfCheck, compatFinaliz
   SCHEMASTERY_MODE as __schemasteryMode, compatSchemaStub as __compatSchemaStub,
   ensureStandardSchema as __ensureStandardSchema,
   // [4.5.61] 凭据解析测试钩子：验证「服务未就绪/缺失」时文件回退是否可用
-  HOST_AI_DEPS as __hostAiDeps, readCredentialRefFromFile as __readCredentialRefFromFile };
+  HOST_AI_DEPS as __hostAiDeps, readCredentialRefFromFile as __readCredentialRefFromFile,
+  // [4.5.63] 稳定层注入头测试钩子：验证 end-seed 重注时附带「以本段为准」提示
+  stableInjectHeader as __stableInjectHeader };
 
 export default {
   Config: ensureStandardSchema(SETTINGS_SCHEMA),
@@ -20495,6 +20512,14 @@ DREAM_TEST_HOOKS.limits = { main: PROJECT_CHAR_HARD, detail: DETAIL_TOPIC_CHAR_L
           // ★ 前缀缓存纪律（用户红线）：三档全部只经 agent.inject 在历史尾部一次性追加，绝不插入/改写已有前缀；
           //   通知文本在落历史那一刻冻结（含账本时间戳也一次性），此后每轮重发字节不变 → 旧前缀持续命中。
           let injectMode = "full"; let mG = false; let mI = false; let mS = false; let mP = false; let snapT = 0;
+          // [4.5.63] end-seed（同一 session.id 上「开新对话」）标记：历史为空但**存在旧注入快照**
+          //   ⇒ 之前注入过稳定层，这次是历史被 end-seed 清空后的重注。
+          //   真机现象（session-107219e1，2026-11-30）：10-09 创建时注入过一次，11-30 同 id 开新对话后
+          //   插件判 _histEmpty=true 走 full 重注；随后 DSH 重放历史把 10-09 的旧注入带回上下文 ⇒
+          //   同一上下文出现两份内容略有差异的用户画像（旧 4425 字 / 新 4433 字），且两段开头完全一样，
+          //   模型无从判断以哪份为准（旧版还没有 11-01 新增的「称呼只用 starry」纪律）。
+          //   判据 _histEmpty && snap：真首次创建时 snap 为空 → 不加提示，保持文案干净。
+          let histWasSeeded = false;
           const sidOfInject = agent && agent.session ? agent.session.id : null;
           const hG = createHash("sha256").update(globalMd || "").digest("hex");
           const hI = createHash("sha256").update(indexMd || "").digest("hex");
@@ -20554,6 +20579,7 @@ DREAM_TEST_HOOKS.limits = { main: PROJECT_CHAR_HARD, detail: DETAIL_TOPIC_CHAR_L
             } catch (eHE) { _histEmpty = false; }
             if (_histEmpty) {
               injectMode = "full";
+              histWasSeeded = !!snap;   // [4.5.63] 有旧快照 ⇒ end-seed 重注，注入头需带「以本段为准」提示
             } else if (snap) {
               // v2.4.8（B：used 闸）：存量旧格式条目 used 缺失 → 惰性按日志补算一次「是否出现过真实用户回合」
               if (snap.used === undefined) snap.used = resolveInjectUsedOnce(sidOfInject);
@@ -20600,9 +20626,7 @@ DREAM_TEST_HOOKS.limits = { main: PROJECT_CHAR_HARD, detail: DETAIL_TOPIC_CHAR_L
             }
             // [opt-4.5.45 满血版 Prompt Cache 前缀优先] 复用 p3Readside.buildStartupHeader({ prefixCacheOrder: true }) 统一预算校验与静态前缀置顶
             if (stableParts.length > 0 && TOPSESSION) {   // v2.3.8 F1: 子代理不吃稳定层注入（防 ghost 轮+省 5K tok/次）
-              agent.inject(makeMessage(
-                "<system-reminder>\n以下为跨会话持久记忆（dsh-memory 稳定层，自动注入）。按需引用；更具体细节请调用 memory_search 工具。\n" + stableParts.join("\n\n") + "\n</system-reminder>"
-              ));
+              agent.inject(makeMessage(stableInjectHeader(histWasSeeded) + stableParts.join("\n\n") + "\n</system-reminder>"));
               injectedParts.push("稳定层");
             } else if (stableParts.length === 0) {
               cwarn("[dsh-memory] 稳定层为空（global/index 读取失败）");
