@@ -1,0 +1,28 @@
+[
+  {
+    "id": "gemini-web",
+    "token": "REPLACE_WITH_RANDOM_TOKEN_OR_sha256:HEX",
+    "role": "cloud_agent",
+    "client": "gemini-web",
+    "rateLimitPerHour": 120
+  },
+  {
+    "id": "remote-mcp",
+    "token": "REPLACE_WITH_RANDOM_TOKEN_OR_sha256:HEX",
+    "role": "cloud_agent",
+    "client": "remote-mcp",
+    "rateLimitPerHour": 120
+  },
+  {
+    "id": "local-sync",
+    "token": "REPLACE_WITH_SYNC_DAEMON_TOKEN",
+    "role": "sync_daemon",
+    "client": "local-sync"
+  },
+  {
+    "id": "viewer",
+    "token": "REPLACE_WITH_READONLY_TOKEN",
+    "role": "readonly",
+    "client": "viewer"
+  }
+]

@@ -1,0 +1,40 @@
+services:
+  memory-server:
+    build:
+      context: ../../..
+      dockerfile: packages/memory-server/deploy/Dockerfile
+    container_name: dsh-memory-server
+    restart: unless-stopped
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "3847"
+      MEMORY_DATA_DIR: "/data"
+      MEMORY_TOKENS_FILE: "/config/tokens.json"
+    volumes:
+      - ./data:/data
+      - ./tokens.json:/config/tokens.json:ro
+    ports:
+      - "${BIND_HOST:-127.0.0.1}:${PORT:-3847}:3847"
+
+  # Optional built-in automatic HTTPS via Caddy:
+  # Run with: docker compose --profile https up -d
+  caddy:
+    image: caddy:2-alpine
+    container_name: dsh-memory-caddy
+    profiles: ["https"]
+    restart: unless-stopped
+    depends_on:
+      - memory-server
+    environment:
+      MEMORY_DOMAIN: "${MEMORY_DOMAIN:-mem.example.com}"
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  caddy_data:
+  caddy_config:

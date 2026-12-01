@@ -1,0 +1,17 @@
+{
+  "name": "@dsh-memory/server",
+  "version": "5.1.0-alpha.1",
+  "private": true,
+  "type": "module",
+  "description": "Standalone MCP (stdio + Streamable HTTP) and REST server for dsh-memory with cloud inbox and mirror hot-swap.",
+  "main": "./src/http-server.mjs",
+  "bin": {
+    "memory-mcp-stdio": "./bin/stdio.mjs",
+    "memory-server-http": "./bin/http.mjs"
+  },
+  "scripts": {
+    "start:stdio": "node ./bin/stdio.mjs",
+    "start:http": "node ./bin/http.mjs",
+    "test": "node ./test/run-server-tests.mjs"
+  }
+}
