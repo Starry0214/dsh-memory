@@ -1,0 +1,15 @@
+{
+  "name": "@dsh-memory/local-console",
+  "version": "5.1.0-alpha.1",
+  "private": true,
+  "type": "module",
+  "description": "Standalone local management console for dsh-memory (decoupled from DSH host, with cloud sync & search enhancer configuration).",
+  "main": "./src/local-server.mjs",
+  "bin": {
+    "memory-local-console": "./bin/local-console.mjs"
+  },
+  "scripts": {
+    "start": "node ./bin/local-console.mjs",
+    "test": "node ./test/run-local-console-tests.mjs"
+  }
+}

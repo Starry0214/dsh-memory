@@ -346,8 +346,8 @@ try {
     assert.equal(uiResp.status, 200);
     assert.match(uiResp.headers.get("content-type") || "", /text\/html/i);
     const html = await uiResp.text();
-    assert.match(html, /TABULARIUM/);
-    assert.match(html, /总览大殿/);
+    assert.match(html, /DSH MEMORY · CLOUD/);
+    assert.match(html, /云端总览/);
 
     // Panel APIs require auth
     const unauthOv = await fetch(`${baseUrl}/api/panel/overview`);

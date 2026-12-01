@@ -672,15 +672,15 @@
           </svg>
         </div>
         <div>
-          <div class="brand-title">TABULARIUM</div>
-          <div class="brand-sub">DSH Memory Cloud · 云端记忆中枢档案馆</div>
+          <div class="brand-title">DSH MEMORY · CLOUD</div>
+          <div class="brand-sub">云端记忆中枢控制面板</div>
         </div>
       </div>
       <div class="topbar-actions">
         <span id="hdr-health-pill" class="pill"><span class="pill-dot"></span><span>检测中…</span></span>
         <span id="hdr-role-pill" class="pill gold" style="display:none;"></span>
-        <button class="btn sm" id="btn-refresh-all">刷新全殿</button>
-        <button class="btn sm" id="btn-switch-token">更换令牌</button>
+        <button class="btn sm" id="btn-refresh-all">刷新</button>
+        <button class="btn sm" id="btn-switch-token">切换令牌</button>
       </div>
     </div>
   </header>
@@ -688,33 +688,33 @@
   <!-- Main Shell -->
   <div class="shell">
     <aside class="sidebar roman-frame">
-      <div class="nav-header">SENATVS · MEMORIA</div>
+      <div class="nav-header">CLOUD CONSOLE</div>
       <button class="nav-item active" data-tab="overview">
         <span class="nav-num">I</span>
-        <span>总览大殿<span class="nav-sub">FORUM</span></span>
+        <span>总览<span class="nav-sub">OVERVIEW</span></span>
       </button>
       <button class="nav-item" data-tab="search">
         <span class="nav-num">II</span>
-        <span>记忆检索<span class="nav-sub">SCRUTINIUM</span></span>
+        <span>记忆检索<span class="nav-sub">SEARCH</span></span>
       </button>
       <button class="nav-item" data-tab="codex">
         <span class="nav-num">III</span>
-        <span>典籍阅览<span class="nav-sub">CODEX</span></span>
+        <span>主题浏览<span class="nav-sub">TOPICS</span></span>
       </button>
       <button class="nav-item" data-tab="inbox">
         <span class="nav-num">IV</span>
-        <span>云端收件箱<span class="nav-sub">TABULA INBOX</span></span>
+        <span>云端收件箱<span class="nav-sub">INBOX</span></span>
       </button>
       <button class="nav-item" data-tab="bootstrap">
         <span class="nav-num">V</span>
-        <span>稳定层铭文<span class="nav-sub">INSCRIPTIONES</span></span>
+        <span>稳定层<span class="nav-sub">BOOTSTRAP</span></span>
       </button>
       <button class="nav-item" data-tab="connect">
         <span class="nav-num">VI</span>
-        <span>接入与自检<span class="nav-sub">CONEXIO</span></span>
+        <span>接入与自检<span class="nav-sub">INTEGRATION</span></span>
       </button>
       <div class="sidebar-footer">
-        本地为主 · 云端为辅<br />v5.1.0 Tabularium
+        本地为主 · 云端为辅<br />v5.1.0 Cloud
       </div>
     </aside>
 
@@ -723,8 +723,8 @@
       <section id="sec-overview" class="section active">
         <div class="section-head">
           <div>
-            <div class="section-kicker">SECTION I · FORUM MEMORIAE</div>
-            <h1 class="section-title">总览大殿</h1>
+            <div class="section-kicker">SECTION I · OVERVIEW</div>
+            <h1 class="section-title">云端总览</h1>
           </div>
           <span class="muted" id="ov-updated-at">上次同步：—</span>
         </div>
@@ -893,7 +893,7 @@
                 <label class="muted">正文内容（单条上限 2000 字，自动附带 origin=cloud）</label>
                 <textarea id="note-text" class="textarea" placeholder="记下结论、用户原话、精确命令或待办…"></textarea>
               </div>
-              <button type="submit" class="btn primary" id="btn-submit-note">镌刻入箱</button>
+              <button type="submit" class="btn primary" id="btn-submit-note">保存笔记</button>
             </form>
 
             <form id="form-proposal" style="display:none;">
@@ -992,7 +992,7 @@
           <path d="M12 2l3 5 5 1-3.5 4 1 5.5L12 15l-5.5 2.5 1-5.5L4 8l5-1 3-5z" />
         </svg>
       </div>
-      <h2 class="modal-title">TABULARIUM · 验印入殿</h2>
+      <h2 class="modal-title">令牌验证</h2>
       <p class="modal-desc">
         请输入你的 Bearer Token（支持 <code>gemini-web</code> / <code>remote-mcp</code> / <code>viewer</code> 令牌）。令牌仅保存在当前浏览器本地。
       </p>
@@ -1000,7 +1000,7 @@
         <input id="auth-token-input" type="password" class="input" placeholder="粘贴 Bearer Token（如 dshm_gem_...）" />
       </div>
       <div id="auth-error" class="muted mb-12" style="color:var(--crimson);min-height:18px;"></div>
-      <button id="btn-auth-submit" class="btn primary" style="width:100%;padding:10px;">验证令牌并进入档案馆</button>
+      <button id="btn-auth-submit" class="btn primary" style="width:100%;padding:10px;">验证并进入控制台</button>
     </div>
   </div>
 

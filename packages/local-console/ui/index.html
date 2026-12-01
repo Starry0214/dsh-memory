@@ -1,0 +1,1128 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DSH Memory · 本地控制面板</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@500;600;700&family=Noto+Serif+SC:wght@400;600;700&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --stone-bg: #f3ece0;
+      --stone-surface: #faf6ee;
+      --stone-card: #fffdf8;
+      --stone-elevated: #efe6d5;
+      --stone-border: #d9c8ae;
+      --stone-border-strong: #bfa886;
+      --ink-primary: #251d17;
+      --ink-secondary: #5a4939;
+      --ink-muted: #86735e;
+      --crimson: #7b1e26;
+      --crimson-dark: #5c131a;
+      --crimson-soft: rgba(123, 30, 38, 0.08);
+      --gold: #a97c2b;
+      --gold-bright: #c89b3c;
+      --gold-soft: rgba(169, 124, 43, 0.12);
+      --laurel: #2f5e41;
+      --laurel-soft: rgba(47, 94, 65, 0.11);
+      --shadow-carved: 0 2px 10px rgba(37, 29, 23, 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.85);
+      --font-display: "Cinzel", "Noto Serif SC", Georgia, "Songti SC", serif;
+      --font-serif: "Noto Serif SC", Georgia, "Times New Roman", "Songti SC", serif;
+      --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      --radius: 6px;
+    }
+
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      min-height: 100vh;
+      color: var(--ink-primary);
+      background:
+        radial-gradient(circle at 18% 0%, rgba(200, 155, 60, 0.12), transparent 42%),
+        radial-gradient(circle at 86% 100%, rgba(123, 30, 38, 0.08), transparent 44%),
+        var(--stone-bg);
+      font-family: var(--font-sans);
+      font-size: 14px;
+      line-height: 1.6;
+    }
+
+    .roman-frame {
+      background: var(--stone-card);
+      border: 1px solid var(--stone-border);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow-carved);
+      position: relative;
+    }
+    .roman-frame::after {
+      content: "";
+      position: absolute;
+      inset: 3px;
+      border: 1px solid rgba(191, 168, 134, 0.35);
+      border-radius: calc(var(--radius) - 2px);
+      pointer-events: none;
+    }
+
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 30;
+      background: linear-gradient(180deg, #faf5eb 0%, #f1e8d8 100%);
+      border-bottom: 2px solid var(--gold);
+      box-shadow: 0 3px 14px rgba(37, 29, 23, 0.08);
+    }
+    .topbar-inner {
+      max-width: 1440px;
+      margin: 0 auto;
+      padding: 12px 24px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+    .brand { display: flex; align-items: center; gap: 14px; }
+    .brand-emblem {
+      width: 40px;
+      height: 40px;
+      border-radius: 50%;
+      background: radial-gradient(circle at 35% 30%, #992933, var(--crimson-dark));
+      border: 2px solid var(--gold-bright);
+      display: grid;
+      place-items: center;
+      color: #f9e8be;
+      box-shadow: 0 2px 8px rgba(123, 30, 38, 0.3);
+      flex-shrink: 0;
+    }
+    .brand-title {
+      font-family: var(--font-display);
+      font-size: 18px;
+      font-weight: 700;
+      letter-spacing: 0.1em;
+      color: var(--ink-primary);
+    }
+    .brand-sub { font-size: 12px; color: var(--ink-muted); }
+    .topbar-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      border: 1px solid var(--stone-border-strong);
+      background: var(--stone-surface);
+      color: var(--ink-secondary);
+      white-space: nowrap;
+    }
+    .pill-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ink-muted); }
+    .pill.ok { border-color: rgba(47, 94, 65, 0.35); background: var(--laurel-soft); color: var(--laurel); }
+    .pill.ok .pill-dot { background: var(--laurel); }
+    .pill.crimson { border-color: rgba(123, 30, 38, 0.32); background: var(--crimson-soft); color: var(--crimson); }
+    .pill.gold { border-color: rgba(169, 124, 43, 0.4); background: var(--gold-soft); color: var(--gold); }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 7px 14px;
+      border-radius: 4px;
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      border: 1px solid var(--stone-border-strong);
+      background: linear-gradient(180deg, #fffdf9 0%, #efe5d4 100%);
+      color: var(--ink-primary);
+      transition: all 0.16s ease;
+    }
+    .btn:hover { border-color: var(--gold); background: #fffbf2; }
+    .btn.primary {
+      background: linear-gradient(180deg, #8e242e 0%, var(--crimson-dark) 100%);
+      border-color: #4f0f15;
+      color: #fdf5e6;
+      box-shadow: 0 2px 6px rgba(123, 30, 38, 0.25);
+    }
+    .btn.primary:hover { background: linear-gradient(180deg, #9d2934 0%, #6a161e 100%); }
+    .btn.sm { padding: 4px 10px; font-size: 12px; }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+
+    .shell {
+      max-width: 1440px;
+      margin: 0 auto;
+      padding: 22px 24px 48px;
+      display: grid;
+      grid-template-columns: 230px 1fr;
+      gap: 22px;
+      align-items: start;
+    }
+
+    .sidebar { position: sticky; top: 84px; padding: 14px 10px; }
+    .nav-header {
+      font-family: var(--font-display);
+      font-size: 11px;
+      letter-spacing: 0.18em;
+      color: var(--gold);
+      text-align: center;
+      padding: 4px 8px 12px;
+      border-bottom: 1px solid var(--stone-border);
+      margin-bottom: 10px;
+    }
+    .nav-item {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 10px 12px;
+      margin-bottom: 4px;
+      border: 1px solid transparent;
+      border-radius: 4px;
+      background: transparent;
+      color: var(--ink-secondary);
+      cursor: pointer;
+      text-align: left;
+      font-size: 13.5px;
+      transition: all 0.15s ease;
+    }
+    .nav-item:hover { background: var(--stone-elevated); color: var(--ink-primary); }
+    .nav-item.active {
+      background: linear-gradient(90deg, rgba(123, 30, 38, 0.11), rgba(200, 155, 60, 0.08));
+      border-color: rgba(169, 124, 43, 0.45);
+      border-left: 3px solid var(--crimson);
+      color: var(--crimson-dark);
+      font-weight: 600;
+    }
+    .nav-num {
+      font-family: var(--font-display);
+      font-size: 12px;
+      width: 24px;
+      color: var(--gold);
+      font-weight: 700;
+      text-align: center;
+      flex-shrink: 0;
+    }
+    .nav-item.active .nav-num { color: var(--crimson); }
+    .sidebar-footer {
+      margin-top: 14px;
+      padding-top: 12px;
+      border-top: 1px solid var(--stone-border);
+      text-align: center;
+      font-size: 11.5px;
+      color: var(--ink-muted);
+    }
+
+    .main { min-width: 0; }
+    .section { display: none; }
+    .section.active { display: block; }
+    .section-head {
+      display: flex;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 16px;
+      margin-bottom: 18px;
+      padding-bottom: 12px;
+      border-bottom: 1px solid var(--stone-border);
+    }
+    .section-title {
+      margin: 0;
+      font-family: var(--font-serif);
+      font-size: 22px;
+      font-weight: 700;
+      color: var(--ink-primary);
+    }
+
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 14px;
+      margin-bottom: 18px;
+    }
+    .kpi-card { padding: 16px 18px; }
+    .kpi-label {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 12px;
+      color: var(--ink-muted);
+      margin-bottom: 6px;
+    }
+    .kpi-roman { font-family: var(--font-display); color: var(--gold); font-weight: 700; font-size: 11px; }
+    .kpi-value { font-family: var(--font-display); font-size: 24px; font-weight: 700; color: var(--ink-primary); }
+    .kpi-meta { margin-top: 6px; font-size: 12px; color: var(--ink-secondary); }
+
+    .grid-2 { display: grid; grid-template-columns: 1.2fr 1fr; gap: 16px; margin-bottom: 18px; }
+    .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; margin-bottom: 16px; }
+    .card { padding: 18px 20px; margin-bottom: 16px; }
+    .card-title {
+      margin: 0 0 12px;
+      font-family: var(--font-serif);
+      font-size: 15px;
+      font-weight: 700;
+      color: var(--ink-primary);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding-bottom: 8px;
+      border-bottom: 1px dashed var(--stone-border);
+    }
+
+    .state-bar {
+      display: flex;
+      height: 12px;
+      border-radius: 999px;
+      overflow: hidden;
+      background: var(--stone-elevated);
+      border: 1px solid var(--stone-border);
+      margin: 10px 0 12px;
+    }
+    .state-seg { height: 100%; }
+    .seg-active { background: var(--laurel); }
+    .seg-draft { background: var(--gold-bright); }
+    .seg-dormant { background: #8e7c66; }
+    .seg-needs_review { background: var(--crimson); }
+    .seg-archived { background: #c9bca7; }
+    .legend { display: flex; flex-wrap: wrap; gap: 12px; font-size: 12px; color: var(--ink-secondary); }
+    .legend-item { display: inline-flex; align-items: center; gap: 6px; }
+    .legend-dot { width: 9px; height: 9px; border-radius: 2px; }
+
+    .input, .select {
+      width: 100%;
+      padding: 8px 12px;
+      border: 1px solid var(--stone-border-strong);
+      border-radius: 4px;
+      background: #fffefb;
+      color: var(--ink-primary);
+      font-family: inherit;
+      font-size: 13.5px;
+      outline: none;
+    }
+    .input:focus, .select:focus {
+      border-color: var(--crimson);
+      box-shadow: 0 0 0 2px rgba(123, 30, 38, 0.12);
+    }
+
+    .field { margin-bottom: 12px; }
+    .field label { display: block; font-size: 12px; color: var(--ink-muted); margin-bottom: 4px; }
+    .switch-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 12px; }
+
+    .search-bar { display: flex; gap: 10px; align-items: center; margin-bottom: 14px; flex-wrap: wrap; }
+    .search-bar .input { flex: 1; min-width: 240px; }
+
+    .result-pre {
+      background: var(--stone-surface);
+      border: 1px solid var(--stone-border);
+      border-radius: 4px;
+      padding: 16px;
+      white-space: pre-wrap;
+      word-break: break-word;
+      font-family: var(--font-mono);
+      font-size: 12.8px;
+      line-height: 1.65;
+      max-height: 600px;
+      overflow: auto;
+    }
+
+    .codex-grid { display: grid; grid-template-columns: 360px 1fr; gap: 16px; align-items: start; }
+    .topic-list { max-height: 620px; overflow-y: auto; display: grid; gap: 6px; padding-right: 4px; }
+    .topic-row {
+      padding: 10px 12px;
+      border: 1px solid var(--stone-border);
+      border-radius: 4px;
+      background: var(--stone-surface);
+      cursor: pointer;
+    }
+    .topic-row:hover { border-color: var(--gold); background: #fffdf8; }
+    .topic-row.selected { border-color: var(--crimson); background: var(--crimson-soft); }
+    .topic-row-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 3px; }
+    .topic-id { font-family: var(--font-mono); font-size: 11.5px; font-weight: 700; color: var(--crimson); }
+    .topic-name { font-weight: 600; font-size: 13.5px; word-break: break-word; }
+    .topic-meta { font-size: 11.5px; color: var(--ink-muted); margin-top: 4px; }
+
+    .sentence-list { display: grid; gap: 8px; margin-top: 12px; }
+    .sentence-item {
+      padding: 10px 12px;
+      background: var(--stone-surface);
+      border: 1px solid var(--stone-border);
+      border-left: 3px solid var(--gold);
+      border-radius: 4px;
+    }
+    .sentence-head { display: flex; justify-content: space-between; font-size: 11.5px; color: var(--ink-muted); margin-bottom: 4px; }
+    .sentence-text { font-size: 13.5px; white-space: pre-wrap; word-break: break-word; }
+
+    .enhancer-list { display: grid; gap: 10px; }
+    .enhancer-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 10px 12px;
+      background: var(--stone-surface);
+      border: 1px solid var(--stone-border);
+      border-radius: 4px;
+      gap: 10px;
+    }
+
+    .tabs { display: flex; gap: 6px; border-bottom: 1px solid var(--stone-border); margin-bottom: 14px; flex-wrap: wrap; }
+    .tab-btn {
+      padding: 7px 14px;
+      background: transparent;
+      border: none;
+      border-bottom: 2px solid transparent;
+      cursor: pointer;
+      font-size: 13px;
+      color: var(--ink-secondary);
+    }
+    .tab-btn.active { color: var(--crimson); border-bottom-color: var(--crimson); font-weight: 700; }
+
+    .progress-wrap { height: 8px; background: var(--stone-elevated); border-radius: 999px; overflow: hidden; border: 1px solid var(--stone-border); margin: 6px 0 12px; }
+    .progress-fill { height: 100%; background: linear-gradient(90deg, var(--gold), var(--crimson)); }
+
+    .code-box {
+      background: #231c17;
+      color: #f4ebd8;
+      border-radius: 4px;
+      padding: 14px 16px;
+      font-family: var(--font-mono);
+      font-size: 12.2px;
+      line-height: 1.6;
+      overflow-x: auto;
+      white-space: pre;
+      border: 1px solid var(--gold);
+    }
+
+    .toast {
+      position: fixed;
+      right: 22px;
+      bottom: 22px;
+      z-index: 120;
+      padding: 10px 16px;
+      border-radius: 4px;
+      background: var(--ink-primary);
+      color: #f9f1e2;
+      border: 1px solid var(--gold-bright);
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25);
+      font-size: 13px;
+      opacity: 0;
+      transform: translateY(10px);
+      pointer-events: none;
+      transition: all 0.2s ease;
+    }
+    .toast.show { opacity: 1; transform: translateY(0); }
+    .muted { color: var(--ink-muted); font-size: 12.5px; }
+    .row-between { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+    .mt-12 { margin-top: 12px; }
+    .mb-12 { margin-bottom: 12px; }
+
+    @media (max-width: 1080px) {
+      .shell { grid-template-columns: 1fr; }
+      .sidebar { position: static; display: flex; flex-wrap: wrap; gap: 6px; }
+      .nav-header, .sidebar-footer { display: none; }
+      .nav-item { width: auto; flex: 1 1 130px; margin-bottom: 0; }
+      .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .grid-2, .grid-3, .codex-grid { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-emblem" aria-hidden="true">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7">
+            <path d="M3 20h18M4 17h16M6 17V9M10 17V9M14 17V9M18 17V9M3 9l9-5 9 5H3z" />
+          </svg>
+        </div>
+        <div>
+          <div class="brand-title">DSH MEMORY · LOCAL</div>
+          <div class="brand-sub">独立本地记忆控制面板（与 DSH 解耦运行）</div>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <span id="hdr-db-pill" class="pill ok"><span class="pill-dot"></span><span>本地主库就绪</span></span>
+        <span id="hdr-sync-pill" class="pill gold">云端同步：未配置</span>
+        <button class="btn primary sm" id="btn-quick-sync">立即同步</button>
+        <button class="btn sm" id="btn-refresh">刷新</button>
+      </div>
+    </div>
+  </header>
+
+  <div class="shell">
+    <aside class="sidebar roman-frame">
+      <div class="nav-header">LOCAL CONSOLE</div>
+      <button class="nav-item active" data-tab="overview"><span class="nav-num">I</span><span>总览</span></button>
+      <button class="nav-item" data-tab="search"><span class="nav-num">II</span><span>记忆检索</span></button>
+      <button class="nav-item" data-tab="topics"><span class="nav-num">III</span><span>主题浏览</span></button>
+      <button class="nav-item" data-tab="sync"><span class="nav-num">IV</span><span>云端同步</span></button>
+      <button class="nav-item" data-tab="enhancers"><span class="nav-num">V</span><span>检索增强</span></button>
+      <button class="nav-item" data-tab="connect"><span class="nav-num">VI</span><span>稳定层与接入</span></button>
+      <div class="sidebar-footer">
+        仅监听 127.0.0.1<br />独立于 DSH 运行
+      </div>
+    </aside>
+
+    <main class="main">
+      <!-- I. OVERVIEW -->
+      <section id="sec-overview" class="section active">
+        <div class="section-head">
+          <h1 class="section-title">本地记忆库总览</h1>
+          <span class="muted" id="ov-db-path">主库路径：—</span>
+        </div>
+
+        <div class="kpi-grid">
+          <div class="roman-frame kpi-card">
+            <div class="kpi-label"><span>本地主库体积</span><span class="kpi-roman">I</span></div>
+            <div class="kpi-value" id="kpi-db-size">—</div>
+            <div class="kpi-meta">唯一主库（离线可用）</div>
+          </div>
+          <div class="roman-frame kpi-card">
+            <div class="kpi-label"><span>主题总数</span><span class="kpi-roman">II</span></div>
+            <div class="kpi-value" id="kpi-topics-total">—</div>
+            <div class="kpi-meta" id="kpi-topics-active">active —</div>
+          </div>
+          <div class="roman-frame kpi-card">
+            <div class="kpi-label"><span>累计句数 / 字数</span><span class="kpi-roman">III</span></div>
+            <div class="kpi-value" id="kpi-sentences">—</div>
+            <div class="kpi-meta" id="kpi-chars">— 字</div>
+          </div>
+          <div class="roman-frame kpi-card">
+            <div class="kpi-label"><span>云端回流笔记</span><span class="kpi-roman">IV</span></div>
+            <div class="kpi-value" id="kpi-cloud-notes">—</div>
+            <div class="kpi-meta" id="kpi-sync-last">上次推送：—</div>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="roman-frame card">
+            <div class="card-title"><span>主题状态分布</span></div>
+            <div class="state-bar" id="ov-state-bar"></div>
+            <div class="legend" id="ov-state-legend"></div>
+
+            <div class="card-title mt-12">
+              <span>最近更新的主题</span>
+              <button class="btn sm" onclick="switchTab('topics')">查看全部 →</button>
+            </div>
+            <div id="ov-recent-topics" class="topic-list" style="max-height:280px;"></div>
+          </div>
+
+          <div class="roman-frame card">
+            <div class="card-title">
+              <span>本地检索增强状态</span>
+              <button class="btn sm" onclick="switchTab('enhancers')">配置 →</button>
+            </div>
+            <div id="ov-enhancers" class="enhancer-list"></div>
+
+            <div class="card-title mt-12">
+              <span>云端同步状态</span>
+              <button class="btn sm" onclick="switchTab('sync')">同步设置 →</button>
+            </div>
+            <div id="ov-sync-summary" class="muted">加载中…</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- II. SEARCH -->
+      <section id="sec-search" class="section">
+        <div class="section-head">
+          <h1 class="section-title">本地记忆检索</h1>
+          <span class="muted" id="search-latency">直连本地主库</span>
+        </div>
+        <div class="roman-frame card">
+          <div class="search-bar">
+            <input id="search-input" class="input" placeholder="输入 1–3 个具体关键词…" />
+            <select id="search-mode" class="select" style="width:150px;">
+              <option value="brief">Brief 精简模式</option>
+              <option value="detail">Detail 全量模式</option>
+            </select>
+            <button id="btn-do-search" class="btn primary">检索</button>
+          </div>
+          <div id="search-quick-topics" class="mb-12" style="display:flex;gap:6px;flex-wrap:wrap;"></div>
+          <div id="search-output" class="result-pre">输入关键词并点击「检索」，使用与统一 MCP 相同的核心引擎查询本地记忆库。</div>
+        </div>
+      </section>
+
+      <!-- III. TOPICS -->
+      <section id="sec-topics" class="section">
+        <div class="section-head">
+          <h1 class="section-title">主题浏览</h1>
+          <span class="muted" id="topics-count">共 — 个主题</span>
+        </div>
+        <div class="codex-grid">
+          <div class="roman-frame card" style="padding:14px;">
+            <div class="search-bar" style="margin-bottom:10px;">
+              <input id="topics-filter" class="input" placeholder="按主题名 / ID / trigger 筛选…" />
+            </div>
+            <div class="row-between mb-12">
+              <select id="topics-state" class="select" style="width:160px;">
+                <option value="all">全部状态</option>
+                <option value="active">active（活跃）</option>
+                <option value="draft">draft（待转正）</option>
+                <option value="dormant">dormant（休眠）</option>
+                <option value="needs_review">needs_review（待裁决）</option>
+                <option value="archived">archived（已归档）</option>
+              </select>
+              <div style="display:flex;gap:6px;">
+                <button class="btn sm" id="topics-prev">上一页</button>
+                <button class="btn sm" id="topics-next">下一页</button>
+              </div>
+            </div>
+            <div id="topics-list" class="topic-list"></div>
+          </div>
+
+          <div class="roman-frame card" id="topic-reader">
+            <div class="muted" style="padding:40px 10px;text-align:center;">
+              请从左侧选择一个主题查看正文内容。
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- IV. CLOUD SYNC -->
+      <section id="sec-sync" class="section">
+        <div class="section-head">
+          <h1 class="section-title">云端同步</h1>
+          <span class="muted">规则：拉取云端收件箱入本地笔记 → 推送本地主库只读镜像</span>
+        </div>
+
+        <div class="grid-2">
+          <div class="roman-frame card">
+            <div class="card-title"><span>同步连接配置</span></div>
+            <form id="form-sync-cfg">
+              <div class="field">
+                <label>云端服务地址（URL）</label>
+                <input id="cfg-cloud-url" class="input" placeholder="https://mem.starry0214.one" />
+              </div>
+              <div class="field">
+                <label>Sync Token（仅 sync_daemon 角色，留空表示保持已保存令牌不变）</label>
+                <input id="cfg-sync-token" type="password" class="input" placeholder="输入新 Token 或留空保持不变" />
+                <div class="muted mt-12" id="cfg-sync-token-status"></div>
+              </div>
+              <div class="switch-row">
+                <label><input type="checkbox" id="cfg-auto-sync" /> 启用后台定时自动同步</label>
+                <div style="display:flex;align-items:center;gap:6px;">
+                  <span class="muted">间隔（秒）</span>
+                  <input id="cfg-sync-interval" type="number" min="60" class="input" style="width:100px;" value="900" />
+                </div>
+              </div>
+              <button type="submit" class="btn primary">保存同步配置</button>
+            </form>
+          </div>
+
+          <div class="roman-frame card">
+            <div class="card-title"><span>手动执行同步</span></div>
+            <p class="muted">
+              完整同步会先拉取云端未同步笔记写入本地 <code>笔记·cloud/&lt;client&gt;</code>，再在本地库有变更时推送压缩快照覆盖云端镜像（无变更自动跳过）。
+            </p>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px;">
+              <button class="btn primary" onclick="runSync('both', false)">立即完整同步</button>
+              <button class="btn" onclick="runSync('pull', false)">仅拉取云端笔记</button>
+              <button class="btn" onclick="runSync('push', true)">强制推送主库镜像</button>
+            </div>
+            <div class="card-title"><span>最近同步记录</span></div>
+            <div id="sync-history" class="enhancer-list"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- V. ENHANCERS -->
+      <section id="sec-enhancers" class="section">
+        <div class="section-head">
+          <h1 class="section-title">本地检索增强配置</h1>
+          <div style="display:flex;gap:8px;">
+            <button class="btn" id="btn-import-dsh">从本机 DSH 一键导入</button>
+            <button class="btn primary" id="btn-save-enhancers">保存增强配置</button>
+          </div>
+        </div>
+        <p class="muted mb-12">
+          独立保存于 <code>~/.dsh/memory/.local-console.json</code>，不影响 DSH 原有设置面板；所有项均默认关闭，配置后立即生效。
+        </p>
+
+        <div class="grid-3">
+          <div class="roman-frame card">
+            <div class="card-title">
+              <span>① 语义检索（Embedding）</span>
+              <label style="font-size:12px;"><input type="checkbox" id="enh-emb-on" /> 启用</label>
+            </div>
+            <div class="field">
+              <label>服务地址（兼容 OpenAI 接口）</label>
+              <input id="enh-emb-url" class="input" placeholder="https://.../compatible-mode/v1" />
+            </div>
+            <div class="field">
+              <label>模型名</label>
+              <input id="enh-emb-model" class="input" placeholder="qwen3.7-text-embedding-flash" />
+            </div>
+            <div class="field">
+              <label>API Key（留空保持原值）</label>
+              <input id="enh-emb-key" type="password" class="input" placeholder="粘贴 API Key" />
+              <div class="muted" id="enh-emb-key-status"></div>
+            </div>
+          </div>
+
+          <div class="roman-frame card">
+            <div class="card-title">
+              <span>② 精排（Rerank）</span>
+              <label style="font-size:12px;"><input type="checkbox" id="enh-rer-on" /> 启用</label>
+            </div>
+            <div class="field">
+              <label>服务地址</label>
+              <input id="enh-rer-url" class="input" placeholder="https://.../text-rerank" />
+            </div>
+            <div class="field">
+              <label>模型名</label>
+              <input id="enh-rer-model" class="input" placeholder="qwen3.7-text-rerank" />
+            </div>
+            <div class="field">
+              <label>API Key（留空保持原值）</label>
+              <input id="enh-rer-key" type="password" class="input" placeholder="粘贴 API Key" />
+              <div class="muted" id="enh-rer-key-status"></div>
+            </div>
+          </div>
+
+          <div class="roman-frame card">
+            <div class="card-title">
+              <span>③ 零命中改写（Rewrite）</span>
+              <label style="font-size:12px;"><input type="checkbox" id="enh-rw-on" /> 启用</label>
+            </div>
+            <div class="field">
+              <label>Chat Completions 接口地址</label>
+              <input id="enh-rw-url" class="input" placeholder="https://api.deepseek.com/v1/chat/completions" />
+            </div>
+            <div class="field">
+              <label>模型名</label>
+              <input id="enh-rw-model" class="input" placeholder="deepseek-chat" />
+            </div>
+            <div class="field">
+              <label>API Key（留空保持原值）</label>
+              <input id="enh-rw-key" type="password" class="input" placeholder="粘贴 API Key" />
+              <div class="muted" id="enh-rw-key-status"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VI. BOOTSTRAP & CONNECT -->
+      <section id="sec-connect" class="section">
+        <div class="section-head">
+          <h1 class="section-title">稳定层与 Agent 接入</h1>
+          <button class="btn sm" id="btn-copy-bp">复制当前稳定层内容</button>
+        </div>
+
+        <div class="roman-frame card">
+          <div class="tabs">
+            <button class="tab-btn active" data-bp="globalMd">global.md（全局记忆）</button>
+            <button class="tab-btn" data-bp="indexMd">index.md（记忆索引）</button>
+            <button class="tab-btn" data-bp="registryText">主题注册表切片</button>
+          </div>
+          <div class="muted" id="bp-budget-label">预算占用：—</div>
+          <div class="progress-wrap"><div class="progress-fill" id="bp-budget-bar" style="width:0%"></div></div>
+          <div id="bp-content" class="result-pre">加载中…</div>
+        </div>
+
+        <div class="roman-frame card">
+          <div class="card-title">
+            <span>通用本机 MCP 配置（Claude Code / Cursor / Codex）</span>
+            <button class="btn sm" onclick="copyText('tpl-stdio')">复制配置</button>
+          </div>
+          <div class="code-box" id="tpl-stdio"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div id="toast" class="toast"></div>
+
+  <script>
+    const state = {
+      overview: null,
+      config: null,
+      offset: 0,
+      limit: 40,
+      total: 0,
+      selectedTopicId: null,
+      bpData: null,
+      activeBp: "globalMd",
+    };
+
+    const $ = (s) => document.querySelector(s);
+    const $$ = (s) => Array.from(document.querySelectorAll(s));
+
+    function showToast(msg) {
+      const el = $("#toast");
+      el.textContent = msg;
+      el.classList.add("show");
+      clearTimeout(el._t);
+      el._t = setTimeout(() => el.classList.remove("show"), 2600);
+    }
+
+    function esc(s) {
+      return String(s == null ? "" : s)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    function fmtBytes(n) {
+      if (!n) return "0 B";
+      if (n >= 1024 * 1024) return (n / (1024 * 1024)).toFixed(2) + " MB";
+      if (n >= 1024) return (n / 1024).toFixed(1) + " KB";
+      return n + " B";
+    }
+
+    function fmtTime(val) {
+      if (!val) return "—";
+      const d = new Date(typeof val === "number" ? val : String(val));
+      return Number.isNaN(d.getTime()) ? String(val) : d.toLocaleString("zh-CN", { hour12: false });
+    }
+
+    function fmtDate(val) {
+      if (!val) return "";
+      const d = new Date(typeof val === "number" ? val : String(val));
+      if (Number.isNaN(d.getTime())) return "";
+      return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+    }
+
+    window.switchTab = function switchTab(tab) {
+      $$(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
+      $$(".section").forEach((s) => s.classList.toggle("active", s.id === `sec-${tab}`));
+      if (tab === "topics" && !$("#topics-list").children.length) loadTopics();
+      if (tab === "sync" || tab === "enhancers") loadConfig();
+      if (tab === "sync") loadSyncHistory();
+      if (tab === "connect" && !state.bpData) loadBootstrap();
+    };
+    $$(".nav-item").forEach((b) => b.addEventListener("click", () => switchTab(b.dataset.tab)));
+
+    async function loadOverview() {
+      const data = await fetch("/api/local/overview").then((r) => r.json());
+      state.overview = data;
+
+      $("#ov-db-path").textContent = `主库：${data.paths.dbPath}`;
+      $("#kpi-db-size").textContent = fmtBytes(data.db.bytes);
+      $("#kpi-topics-total").textContent = data.topics.total.toLocaleString();
+      $("#kpi-topics-active").textContent = `active ${data.topics.byState.active || 0} · draft ${data.topics.byState.draft || 0}`;
+      $("#kpi-sentences").textContent = data.topics.sentences.toLocaleString();
+      $("#kpi-chars").textContent = `${(data.topics.chars / 10000).toFixed(1)} 万字`;
+      $("#kpi-cloud-notes").textContent = String(data.topics.cloudNotes || 0);
+      $("#kpi-sync-last").textContent = `上次推送：${fmtTime(data.sync.lastState && data.sync.lastState.lastPushedAt)}`;
+
+      const sp = $("#hdr-sync-pill");
+      if (data.sync.configured) {
+        sp.className = data.sync.autoSyncEnabled ? "pill ok" : "pill gold";
+        sp.innerHTML = `<span class="pill-dot"></span><span>云端同步：${data.sync.autoSyncEnabled ? "自动开启" : "手动模式"}</span>`;
+      } else {
+        sp.className = "pill";
+        sp.textContent = "云端同步：未配置";
+      }
+
+      const states = [
+        ["active", "活跃 active", "seg-active"],
+        ["draft", "待转正 draft", "seg-draft"],
+        ["dormant", "休眠 dormant", "seg-dormant"],
+        ["needs_review", "待裁决 review", "seg-needs_review"],
+        ["archived", "已归档 archived", "seg-archived"],
+      ];
+      const total = Math.max(1, data.topics.total);
+      $("#ov-state-bar").innerHTML = states
+        .map(([k, , cls]) => {
+          const pct = ((data.topics.byState[k] || 0) / total) * 100;
+          return pct > 0 ? `<div class="state-seg ${cls}" style="width:${pct.toFixed(2)}%"></div>` : "";
+        })
+        .join("");
+      $("#ov-state-legend").innerHTML = states
+        .map(([k, label, cls]) => `<span class="legend-item"><span class="legend-dot ${cls}"></span>${label}：<b>${data.topics.byState[k] || 0}</b></span>`)
+        .join("");
+
+      $("#ov-recent-topics").innerHTML = (data.topics.recentTopics || [])
+        .map(
+          (t) => `<div class="topic-row" onclick="openTopic('${esc(t.id)}')">
+            <div class="topic-row-top"><span class="topic-id">${esc(t.id)}</span><span class="muted">${esc(t.state)}</span></div>
+            <div class="topic-name">${esc(t.name)}</div>
+            <div class="topic-meta">${t.sentences} 句 · ${t.chars} 字 · ${fmtDate(t.updatedAt)}</div>
+          </div>`
+        )
+        .join("");
+
+      const enh = data.enhancers || {};
+      $("#ov-enhancers").innerHTML = [
+        ["① 语义检索（Embedding）", enh.embedding],
+        ["② 精排（Rerank）", enh.rerank],
+        ["③ 零命中改写（Rewrite）", enh.zeroHitRewrite],
+      ]
+        .map(
+          ([name, on]) => `<div class="enhancer-row"><span><b>${name}</b></span><span class="pill ${on ? "ok" : ""}"><span class="pill-dot"></span>${on ? "已启用" : "未启用"}</span></div>`
+        )
+        .join("");
+
+      $("#ov-sync-summary").innerHTML = data.sync.configured
+        ? `目标云端：<b>${esc(data.sync.cloudUrl)}</b><br/>定时同步：${data.sync.autoSyncEnabled ? `每 ${data.sync.intervalSec} 秒` : "已关闭（手动触发）"}`
+        : "尚未配置云端同步地址和 Sync Token，请前往「云端同步」页面填写。";
+
+      $("#tpl-stdio").textContent = JSON.stringify(
+        {
+          mcpServers: {
+            "dsh-memory": {
+              command: "node",
+              args: ["<仓库路径>/packages/memory-server/bin/stdio.mjs"],
+              env: {
+                DSH_MEMORY_ROOT: data.paths.memoryRoot,
+                MEMTOPIC_DB: data.paths.dbPath,
+              },
+            },
+          },
+        },
+        null,
+        2
+      );
+    }
+
+    async function doSearch() {
+      const q = $("#search-input").value.trim();
+      if (!q) return showToast("请输入关键词");
+      const mode = $("#search-mode").value;
+      const t0 = performance.now();
+      $("#search-output").textContent = "检索中…";
+      const data = await fetch(`/api/local/search?q=${encodeURIComponent(q)}&detail=${mode === "detail" ? "1" : "0"}`).then((r) => r.json());
+      const ms = Math.round(performance.now() - t0);
+      $("#search-latency").textContent = `耗时 ${ms} ms · 模式：${mode}`;
+      $("#search-output").textContent = data.text || data.message || "";
+      const ids = Array.from(new Set(((data.text || "").match(/topic:(T-\d+)/g) || []).map((x) => x.slice(6))));
+      $("#search-quick-topics").innerHTML = ids
+        .slice(0, 10)
+        .map((id) => `<button class="btn sm" onclick="openTopic('${id}')">查看 ${id}</button>`)
+        .join("");
+    }
+    $("#btn-do-search").addEventListener("click", doSearch);
+    $("#search-input").addEventListener("keydown", (e) => { if (e.key === "Enter") doSearch(); });
+
+    async function loadTopics() {
+      const q = $("#topics-filter").value.trim();
+      const st = $("#topics-state").value;
+      const data = await fetch(
+        `/api/local/topics?q=${encodeURIComponent(q)}&state=${encodeURIComponent(st)}&offset=${state.offset}&limit=${state.limit}`
+      ).then((r) => r.json());
+      state.total = data.total || 0;
+      $("#topics-count").textContent = `共 ${state.total} 个主题`;
+      $("#topics-prev").disabled = state.offset <= 0;
+      $("#topics-next").disabled = state.offset + state.limit >= state.total;
+      $("#topics-list").innerHTML = (data.items || [])
+        .map(
+          (t) => `<div class="topic-row ${state.selectedTopicId === t.id ? "selected" : ""}" onclick="readTopic('${esc(t.id)}', 0)">
+            <div class="topic-row-top"><span class="topic-id">${esc(t.id)}</span><span class="muted">${esc(t.state)}</span></div>
+            <div class="topic-name">${esc(t.name)}</div>
+            <div class="topic-meta">${t.sentences} 句 · ${t.chars} 字</div>
+          </div>`
+        )
+        .join("") || '<div class="muted">没有匹配的主题</div>';
+    }
+
+    window.openTopic = async function openTopic(id) {
+      switchTab("topics");
+      await readTopic(id, 0);
+    };
+
+    window.readTopic = async function readTopic(id, offset = 0) {
+      state.selectedTopicId = id;
+      const data = await fetch(`/api/local/topic/${encodeURIComponent(id)}?offset=${offset}&limit=100`).then((r) => r.json());
+      if (!data.ok) return;
+      const t = data.topic;
+      const trigs = (t.triggers || []).map((x) => `<span class="pill gold">${esc(x)}</span>`).join(" ");
+      const sents = (data.sentences || [])
+        .map((s) => {
+          const dt = fmtDate(s.updatedAt || s.createdAt);
+          const sup = s.supersedeCount > 0 ? `<span class="pill crimson">取代旧版</span>` : "";
+          return `<div class="sentence-item">
+            <div class="sentence-head"><span><b>#${s.id}</b>${dt ? " · [" + dt + "]" : ""} ${sup}</span><span>${s.src ? "⟪" + esc(s.src) + "⟫" : ""}</span></div>
+            <div class="sentence-text">${esc(s.text)}</div>
+          </div>`;
+        })
+        .join("");
+      $("#topic-reader").innerHTML = `
+        <div class="card-title">
+          <span><span class="topic-id">${esc(t.id)}</span> · ${esc(t.name)}</span>
+          <span class="pill">${esc(t.state)} · ${t.totalSentences} 句 / ${t.chars} 字</span>
+        </div>
+        ${trigs ? `<div class="mb-12" style="display:flex;gap:6px;flex-wrap:wrap;">${trigs}</div>` : ""}
+        <div class="sentence-list">${sents || '<div class="muted">暂无正文</div>'}</div>
+        <div class="row-between mt-12">
+          <span class="muted">第 ${offset + 1}–${offset + (data.sentences || []).length} 句 / 共 ${t.totalSentences} 句</span>
+          <div style="display:flex;gap:6px;">
+            ${offset > 0 ? `<button class="btn sm" onclick="readTopic('${esc(t.id)}', ${Math.max(0, offset - 100)})">上一批</button>` : ""}
+            ${data.hasMore ? `<button class="btn sm" onclick="readTopic('${esc(t.id)}', ${offset + 100})">下一页</button>` : ""}
+          </div>
+        </div>`;
+    };
+
+    let ft = null;
+    $("#topics-filter").addEventListener("input", () => { clearTimeout(ft); ft = setTimeout(() => { state.offset = 0; loadTopics(); }, 220); });
+    $("#topics-state").addEventListener("change", () => { state.offset = 0; loadTopics(); });
+    $("#topics-prev").addEventListener("click", () => { state.offset = Math.max(0, state.offset - state.limit); loadTopics(); });
+    $("#topics-next").addEventListener("click", () => { state.offset += state.limit; loadTopics(); });
+
+    async function loadConfig() {
+      const data = await fetch("/api/local/config").then((r) => r.json());
+      const c = data.config;
+      state.config = c;
+      $("#cfg-cloud-url").value = c.sync.cloudUrl || "";
+      $("#cfg-sync-token").value = "";
+      $("#cfg-sync-token-status").textContent = c.sync.syncToken.hasSecret ? `已保存令牌：${c.sync.syncToken.preview}` : "尚未配置令牌";
+      $("#cfg-auto-sync").checked = Boolean(c.sync.autoSyncEnabled);
+      $("#cfg-sync-interval").value = c.sync.intervalSec || 900;
+
+      $("#enh-emb-on").checked = Boolean(c.enhancers.embedding.enabled);
+      $("#enh-emb-url").value = c.enhancers.embedding.url || "";
+      $("#enh-emb-model").value = c.enhancers.embedding.model || "";
+      $("#enh-emb-key").value = "";
+      $("#enh-emb-key-status").textContent = c.enhancers.embedding.apiKey.hasSecret ? `已保存 Key：${c.enhancers.embedding.apiKey.preview}` : "未设置";
+
+      $("#enh-rer-on").checked = Boolean(c.enhancers.rerank.enabled);
+      $("#enh-rer-url").value = c.enhancers.rerank.url || "";
+      $("#enh-rer-model").value = c.enhancers.rerank.model || "";
+      $("#enh-rer-key").value = "";
+      $("#enh-rer-key-status").textContent = c.enhancers.rerank.apiKey.hasSecret ? `已保存 Key：${c.enhancers.rerank.apiKey.preview}` : "未设置";
+
+      $("#enh-rw-on").checked = Boolean(c.enhancers.zeroHitRewrite.enabled);
+      $("#enh-rw-url").value = c.enhancers.zeroHitRewrite.url || "";
+      $("#enh-rw-model").value = c.enhancers.zeroHitRewrite.model || "";
+      $("#enh-rw-key").value = "";
+      $("#enh-rw-key-status").textContent = c.enhancers.zeroHitRewrite.apiKey.hasSecret ? `已保存 Key：${c.enhancers.zeroHitRewrite.apiKey.preview}` : "未设置";
+    }
+
+    $("#form-sync-cfg").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const resp = await fetch("/api/local/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sync: {
+            cloudUrl: $("#cfg-cloud-url").value.trim(),
+            syncToken: $("#cfg-sync-token").value.trim(),
+            autoSyncEnabled: $("#cfg-auto-sync").checked,
+            intervalSec: Number($("#cfg-sync-interval").value) || 900,
+          },
+        }),
+      }).then((r) => r.json());
+      if (resp.ok) {
+        showToast("云端同步配置已保存");
+        loadConfig();
+        loadOverview();
+      }
+    });
+
+    $("#btn-save-enhancers").addEventListener("click", async () => {
+      const resp = await fetch("/api/local/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          enhancers: {
+            embedding: {
+              enabled: $("#enh-emb-on").checked,
+              url: $("#enh-emb-url").value.trim(),
+              model: $("#enh-emb-model").value.trim(),
+              apiKey: $("#enh-emb-key").value.trim(),
+            },
+            rerank: {
+              enabled: $("#enh-rer-on").checked,
+              url: $("#enh-rer-url").value.trim(),
+              model: $("#enh-rer-model").value.trim(),
+              apiKey: $("#enh-rer-key").value.trim(),
+            },
+            zeroHitRewrite: {
+              enabled: $("#enh-rw-on").checked,
+              url: $("#enh-rw-url").value.trim(),
+              model: $("#enh-rw-model").value.trim(),
+              apiKey: $("#enh-rw-key").value.trim(),
+            },
+          },
+        }),
+      }).then((r) => r.json());
+      if (resp.ok) {
+        showToast("检索增强配置已保存并热生效");
+        loadConfig();
+        loadOverview();
+      }
+    });
+
+    $("#btn-import-dsh").addEventListener("click", async () => {
+      const resp = await fetch("/api/local/config/import-dsh", { method: "POST" }).then((r) => r.json());
+      if (resp.ok) {
+        showToast("已从本机 DSH 导入全部增强配置");
+        loadConfig();
+        loadOverview();
+      } else {
+        showToast(`导入失败：${resp.message || "未知错误"}`);
+      }
+    });
+
+    window.runSync = async function runSync(mode, forcePush) {
+      showToast("正在执行同步…");
+      const data = await fetch("/api/local/sync/run", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode, forcePush }),
+      }).then((r) => r.json());
+      if (data.ok) {
+        const pullMsg = data.pull ? `拉取 ${data.pull.inserted} 条` : "";
+        const pushMsg = data.push ? (data.push.skipped ? "镜像无变化跳过" : `推送 ${fmtBytes(data.push.gzipBytes)}`) : "";
+        showToast(`同步完成（${data.durMs} ms）：${[pullMsg, pushMsg].filter(Boolean).join(" · ")}`);
+      } else {
+        showToast(`同步失败：${data.error || data.message || "未知错误"}`);
+      }
+      loadSyncHistory();
+      loadOverview();
+    };
+    $("#btn-quick-sync").addEventListener("click", () => runSync("both", false));
+
+    async function loadSyncHistory() {
+      const data = await fetch("/api/local/sync/history").then((r) => r.json());
+      const items = data.items || [];
+      $("#sync-history").innerHTML = items.length
+        ? items
+            .map(
+              (r) => `<div class="enhancer-row">
+                <div>
+                  <b>${esc(r.mode)}</b> · ${fmtTime(r.at)} (${r.durMs} ms)<br/>
+                  <span class="muted">${r.ok ? `拉取新增 ${r.pull?.inserted ?? 0} 条 · 推送 ${r.push ? (r.push.skipped ? "跳过" : fmtBytes(r.push.gzipBytes)) : "未执行"}` : esc(r.error)}</span>
+                </div>
+                <span class="pill ${r.ok ? "ok" : "crimson"}">${r.ok ? "成功" : "失败"}</span>
+              </div>`
+            )
+            .join("")
+        : '<div class="muted">本次启动后尚无同步记录</div>';
+    }
+
+    async function loadBootstrap() {
+      state.bpData = await fetch("/api/local/bootstrap").then((r) => r.json());
+      renderBp();
+    }
+    function renderBp() {
+      const d = state.bpData || {};
+      const k = state.activeBp;
+      const txt = d[k] || "（暂无内容）";
+      const budget = k === "globalMd" ? 3000 : k === "indexMd" ? 2000 : 1500;
+      const pct = Math.min(100, Math.round((txt.length / budget) * 100));
+      $("#bp-budget-label").textContent = `当前字数：${txt.length} / 预算 ${budget} 字（${pct}%）`;
+      $("#bp-budget-bar").style.width = `${pct}%`;
+      $("#bp-content").textContent = txt;
+    }
+    $$("[data-bp]").forEach((btn) =>
+      btn.addEventListener("click", () => {
+        $$("[data-bp]").forEach((b) => b.classList.toggle("active", b === btn));
+        state.activeBp = btn.dataset.bp;
+        renderBp();
+      })
+    );
+    $("#btn-copy-bp").addEventListener("click", async () => {
+      await navigator.clipboard.writeText($("#bp-content").textContent || "");
+      showToast("已复制到剪贴板");
+    });
+    window.copyText = async function copyText(id) {
+      await navigator.clipboard.writeText($("#" + id).textContent || "");
+      showToast("配置已复制");
+    };
+    $("#btn-refresh").addEventListener("click", () => { loadOverview(); showToast("已刷新"); });
+
+    loadOverview();
+  </script>
+</body>
+</html>
