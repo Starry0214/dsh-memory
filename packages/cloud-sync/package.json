@@ -1,0 +1,14 @@
+{
+  "name": "@dsh-memory/cloud-sync",
+  "version": "5.1.0-alpha.1",
+  "private": true,
+  "type": "module",
+  "description": "Local-primary cloud sync daemon/CLI for dsh-memory (Pull cloud_inbox -> Local mem.db -> ACK -> Push mirror.db).",
+  "main": "./src/sync-runner.mjs",
+  "bin": {
+    "memory-cloud-sync": "./bin/sync.mjs"
+  },
+  "scripts": {
+    "test": "node ./test/run-sync-tests.mjs"
+  }
+}
