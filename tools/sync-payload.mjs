@@ -118,6 +118,7 @@ function collect() {
   }
   walk(ROOT, 'client', files);
   walk(ROOT, 'memtopic/src', files);
+  walk(ROOT, 'packages/memory-core/src', files);
   walk(ROOT, 'src', files);
   // [4.5.14] 3D 图谱第三方库随 payload 分发：路由优先插件目录 vendor/，安装版图谱才能加载
   //   （历史只在 ~/.dsh/memory/vendor 手工放置，全新安装会 404）。
@@ -125,6 +126,7 @@ function collect() {
   // 只打 .mjs 运行时模块（spec/、.run/、*.json 不随 payload 分发）；vendor 只保留 .js 实体
   const filtered = files.filter((rel) => {
     if (rel.startsWith('memtopic/src/')) return rel.endsWith('.mjs');
+    if (rel.startsWith('packages/memory-core/src/')) return rel.endsWith('.mjs');
     if (rel.startsWith('vendor/')) return rel.endsWith('.js');
     return true;
   });

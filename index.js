@@ -336,6 +336,13 @@ import * as p25Topics from "./p25-topics.js";
 //   用户口径：「两个插件整合进记忆插件吧」
 //   它注册 /dsh-memory-panel/snapshot.json（六分区的数据源），仅依赖 node 内置模块。
 import * as panelSnapshot from "./panel-snapshot.js";
+// [5.1] 唯一真源渲染与装饰剥离原语（DSH / AGY / MCP Server / Cloud Hub 共用）
+import {
+  CONFLICT_MARK_RE,
+  formatSentenceTimeTag,
+  formatTopicDateTag,
+  stripMemoryLineDecorations,
+} from "./packages/memory-core/src/render.mjs";
 // v2.0.9(M3): zstd 能力守卫——Node<22.17 无 zlib.zstdDecompressSync，消息流提取必失败，
 // silent 模式会走 skippedNoFlow 照常消号=批量静默丢失；探测失败则 silent 强制降级 remind（只提醒不消号）。
 const ZSTD_OK = typeof zlib.zstdDecompressSync === "function";
@@ -5135,7 +5142,7 @@ function renderReviewQueueForPrompt(qr) {
 //   它也只有手工维护的 MEMORY-知识库修正历史.md，没有自动机制；我们这一步是把断掉的链接回库模式）。
 //   标记词表与原 md 脚本 `_mem-sink/audit-conflict-2.mjs` 的 MARKER 对齐（少一个词就会漏一整类更正，
 //   自测实证：漏 `先前判断有误` 会让「先前判断有误，实测为 302」这类句完全不被统计）。
-const CONFLICT_MARK_RE = /作废|已失效|不再成立|被推翻|推翻|证伪|改判|更正|订正|旧结论|已过时|废弃|不再适用|老结论|先前判断有误|原判断|误判已纠正|已被取代|改版|已迁移|已切换|现改用|新接口|新版(?:接口|方案|API|协议)/i;
+// [5.1] CONFLICT_MARK_RE 已收口至 packages/memory-core/src/render.mjs（文件顶部静态 import）
 const CONFLICT_SELF_RE = /结论时效表|主题时效链|时效索引|时效冲突指针索引/;   // 自身产出不入统计（否则每轮自我复读、越滚越大）
 // [4.5.57 / Issue #5 P0 + Issue #3] 原名「结论时效表·自动索引」与既有 T-0224「结论时效表」触发 contains 禁建区，导致每轮 create.reject 静默失败；改为独立无冲突名。
 const CONFLICT_INDEX_TOPIC = "时效冲突指针索引";
@@ -10118,46 +10125,8 @@ function topicDbSupersedeMap(store) {
   } catch { /* 无 supersedes.index 时静默返回空 */ }
   return { counts, byTopicSuperseded };
 }
-function formatSentenceTimeTag(s, supCounts) {
-  const ts = Number((s && (s.updatedAt || s.createdAt)) || 0);
-  let tag = "";
-  if (ts > 0 && Number.isFinite(ts)) {
-    try { tag += "[" + dayStrLocal(new Date(ts)) + "] "; } catch {}
-  }
-  const nSup = (supCounts && s && s.id != null) ? (supCounts.get(Number(s.id)) || 0) : 0;
-  if (nSup > 0) tag += (nSup > 1 ? "（取代旧版×" + nSup + "） " : "（取代旧版） ");
-  return tag;
-}
-function formatTopicDateTag(t, hs) {
-  let ts = 0;
-  if (Array.isArray(hs)) {
-    for (const h of hs) {
-      const hts = Number((h && (h.updatedAt || h.createdAt)) || 0);
-      if (hts > ts) ts = hts;
-    }
-  }
-  if (!ts) ts = Number((t && t.updatedAt) || 0);
-  if (ts > 0 && Number.isFinite(ts)) {
-    try { return " · 更新 " + dayStrLocal(new Date(ts)); } catch {}
-  }
-  return "";
-}
-// [5.0.2 / Issue #7 P0-2] 统一剥离 memory_read / memory_search 渲染装饰：
-//   行首可选 `- ` + `[#id]` + `[YYYY-MM-DD]` + `（取代旧版...）`/`[已取代旧版...]` + 行尾 `⟪src⟫`
-function stripMemoryLineDecorations(raw) {
-  let s = String(raw == null ? "" : raw).trim();
-  s = s.replace(/\s*⟪[^⟫]*⟫\s*$/, "").trim();
-  s = s.replace(/^\s*-\s+(?=\[(?:#|\d{4}-\d{2}-\d{2}|已取代旧版)|（取代旧版)/, "");
-  for (let i = 0; i < 4; i++) {
-    const next = s
-      .replace(/^\[#[^\]]+\]\s*/, "")
-      .replace(/^\[\d{4}-\d{2}-\d{2}\]\s*/, "")
-      .replace(/^(?:（取代旧版(?:×\d+)?）|\[已取代旧版(?:×\d+)?\])\s*/, "");
-    if (next === s) break;
-    s = next;
-  }
-  return s.trim();
-}
+// [5.1] formatSentenceTimeTag / formatTopicDateTag / stripMemoryLineDecorations
+//   已统一收口至 packages/memory-core/src/render.mjs（顶部静态 import，DSH/AGY/云端共用唯一实现）
 function topicDbSearchTopics(store, q, { maxTopics = 6, semanticHits = null, nowMs = null } = {}) {
   const tokens = topicDbTokens(q);
   if (!tokens.length) return { hits: [], conflicts: [] };

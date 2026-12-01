@@ -1,6 +1,6 @@
 {
   "version": "5.0.2",
-  "generatedAt": "2026-12-01T13:05:39.447Z",
+  "generatedAt": "2026-12-01T16:09:27.838Z",
   "files": [
     {
       "path": "AGENTS.template.md",
@@ -24,8 +24,8 @@
     },
     {
       "path": "index.js",
-      "bytes": 1909341,
-      "sha256": "c0b4c4dd852011e9244115ab3e722d135782155c9f4fed7fb4924e8b457b468c"
+      "bytes": 1908039,
+      "sha256": "d6acbc0506b6ace4826d3dbeec9ca8dae28470cd48ec6cbb9ba90246b2e926c9"
     },
     {
       "path": "memtopic/src/backend-ledger.mjs",
@@ -133,6 +133,51 @@
       "sha256": "63c0ded320b2c4f513c5399f159bbda3286eb6605c28c6e2251758554ec46917"
     },
     {
+      "path": "packages/memory-core/src/auth.mjs",
+      "bytes": 3048,
+      "sha256": "91c0854caeaa10b9c07bcd7c475f628e78c31dd5e42625ad266be0c9b779bc75"
+    },
+    {
+      "path": "packages/memory-core/src/bootstrap.mjs",
+      "bytes": 2242,
+      "sha256": "b82525d401fb201a09d144738d39923a9eb4a43963a2c5b6b06187882006ead0"
+    },
+    {
+      "path": "packages/memory-core/src/guards.mjs",
+      "bytes": 15620,
+      "sha256": "452b5c1e2d19256361aa2309e2cf0240172d15bf0da0fc5de829a189eb034840"
+    },
+    {
+      "path": "packages/memory-core/src/index.mjs",
+      "bytes": 1171,
+      "sha256": "e697575fd1f75a81ecddd2c59b5f93b3fc053dee0ba1e0c5ed1b3f4f01951e0f"
+    },
+    {
+      "path": "packages/memory-core/src/p25-topics.mjs",
+      "bytes": 36790,
+      "sha256": "6920e6ddc90161d2ebfaf30a57b373ea0046d0c382ad09ebb30e8ec0e880903d"
+    },
+    {
+      "path": "packages/memory-core/src/render.mjs",
+      "bytes": 3470,
+      "sha256": "cfe2524f65d1e29aea4a90b5354189722d8bcf58ff810782e14b8538cf0cc81c"
+    },
+    {
+      "path": "packages/memory-core/src/search.mjs",
+      "bytes": 25870,
+      "sha256": "abec94b16a7e6d3563f33c0720a02947eca324d39551d0962efc49b5dbd419e4"
+    },
+    {
+      "path": "packages/memory-core/src/store.mjs",
+      "bytes": 4612,
+      "sha256": "615172bd6685031b26d732cf3b11ebe8e1b3e830389e82ec8dafc24904473885"
+    },
+    {
+      "path": "packages/memory-core/src/tools.mjs",
+      "bytes": 87228,
+      "sha256": "b6c6890348a6a7ead1247d9aadc68096c0059946aaf0cbfb7805e7e3ddb045bc"
+    },
+    {
       "path": "panel-snapshot.js",
       "bytes": 47546,
       "sha256": "d0c146aade77ca1b87bde383178f546febec8ec2c645e23f442dfa6e132c4f63"
@@ -186,7 +231,7 @@
   ],
   "zip": {
     "name": "dsh-memory-5.0.2.zip",
-    "bytes": 1805361,
-    "sha256": "a703ecd8c8a15dec9a94ca54d934f3b333acaa77562d681973d2c776d5570710"
+    "bytes": 1861331,
+    "sha256": "7e0ec215bbcab8c6594d8765e5e8642d5f89d0641e7f8d2bdbfb3523eb579f0c"
   }
 }
