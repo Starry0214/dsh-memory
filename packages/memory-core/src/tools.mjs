@@ -614,6 +614,7 @@ export function createMemoryCore(deps = {}) {
     memoryRoot = process.env.DSH_MEMORY_ROOT || "",
     mode = "local",
     readonly = mode === "cloud",
+    memoryTopicDbEnabled = true,
     createIfMissing = false,
     storeContext = null,
     stableBundle = null,
@@ -956,7 +957,7 @@ export function createMemoryCore(deps = {}) {
         const rel = resolveStableFileRel(a.file);
         const rawRel = portablePath(a.file || "").trim().replace(/^\.\//, "");
         if (!rel) {
-          if (cfg.memoryTopicDbEnabled && /^(projects|knowledge|sessions|tools)\//i.test(rawRel)) {
+          if (memoryTopicDbEnabled && /^(projects|knowledge|sessions|tools)\//i.test(rawRel)) {
             return jsonText({
               ok: true,
               rel: rawRel,
@@ -1404,7 +1405,7 @@ export function createMemoryCore(deps = {}) {
           const fileRel = typeof p.file === "string" ? portablePath(p.file).trim().replace(/^\.\//, "") : "";
 
           if (!topicRef) {
-            if (cfg.memoryTopicDbEnabled && fileRel && exportFileRe.test(fileRel)) {
+            if (memoryTopicDbEnabled && fileRel && exportFileRe.test(fileRel)) {
               const msg = `${fileRel} 是导出视图（真源在主题库）；请改用 topic:"<主题名/ID>" 寻址`;
               return jsonText({ ok: false, mode: "rejected", error: "EXPORT_VIEW_READONLY", wrote: 0, rejected: true, message: msg, errors: [`patches[${i}] ${msg}`] });
             }
