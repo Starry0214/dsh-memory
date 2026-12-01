@@ -858,7 +858,7 @@ const PS_BACKUP = BACKUP_ROOT.replace(/\//g, "\\");
 //   为什么是 3.0 而不是 2.9：本批改的是**语义与契约**（错误可见性、水位/候选口径、账本保护、单元写失败可归因），
 //   不是叠加特性；且事后证明最关键的修复（`archivePendingEntry`）**覆盖面比设计时以为的更宽**。
 //   历史：v2.8.4（T1）时版本号曾停在 2.5.6，导致"重启后无法据版本判断加载了哪份字节" ⇒ 三处版本落点必须同步。
-const PLUGIN_VERSION = "5.0.0";
+const PLUGIN_VERSION = "5.0.1";
 // v2.8.4（T1·**构建指纹**）：版本号是人写的常量，**不能**回答用户重启后最关心的那个问题——"这次重启到底加载了哪份字节？"
 //   事故背景（2026-09-18）：同步了新构建、重启后横幅仍打 `就绪 v2.5.6`，用户据此无法确认加载是否成功。
 //   ⇒ 加载时自读本文件，把 **字节数 + sha256 前 8 位** 打进就绪行；与磁盘副本一比即知新旧（只读自身，零副作用）。
@@ -9890,6 +9890,14 @@ const TOPICDB_SEARCH_BUDGET = 3600;     // memory_search 主题块单次返回�
 //   旧 900 实测 8 主题×300 字命中行时只可见 ~4.5 个主题且不列被截 ID ⇒ 可发现性下降，CRA 要求修）。
 //   超预算时尾部主题降级为「仅 topic:id「名」」清单（topicDbRenderSearch），可发现性不降。
 const TOPICDB_SEARCH_BUDGET_BRIEF = 1400;
+// [5.0.1] memory_read 单主题固定字符预算 —— **不暴露给模型**（对标 mimocode readBudgetedSectionAware）。
+//   动机（2026-12-01 实测）：此前 `maxChars` 暴露且只 `Math.max(200, ...)` 无上限，
+//   模型传 maxChars:999999 即可让 199,978 字的索引主题全文进上下文（≈119,700 tokens，
+//   占 128K 窗口 93%）⇒ 必然撑爆。mimocode 的做法是预算**硬编码在调用点、模型无法指定**。
+//   阈值取舍：全库 770 个可搜索主题均值 6,425 字（99% 能一次读完），20,000 字 ≈ 12,000 tokens
+//   （中文 1.67 字符/token）占 128K 窗口 ~9%；仅 8 个 >4 万字主题会触发分页（它们本就是索引类，
+//   该用 memory_search 定位）。同类路径 buildExternalFacts(:3930) 也是 20,000 上限，保持一致。
+const READ_TOPIC_BUDGET_CHARS = 20000;
 
 function topicSessionKey(agent, kind) {
   let sid = "";
@@ -10331,6 +10339,57 @@ function topicDbRenderSearch(store, q, { budget = TOPICDB_SEARCH_BUDGET, brief =
 function stableInjectHeader(histWasSeeded) {
   return "<system-reminder>\n以下为跨会话持久记忆（dsh-memory 稳定层，自动注入）。按需引用；更具体细节请调用 memory_search 工具。\n"
     + (histWasSeeded ? "（注：本会话历史中可能已有早期版本的同段注入；若内容有冲突，以本段为准——稳定层在此期间已更新）\n" : "");
+}
+
+/**
+ * [5.0.1] memory_read 三层降级渲染（对标 mimocode `budgeted-read.ts` 的 readBudgetedSectionAware）。
+ *
+ * 为什么需要：旧实现是 `text.slice(0, budget)`——① 可能切在句子中间（语义残缺）；
+ *   ② budget 来自模型传入的 `maxChars` 且只 `Math.max(200,...)` 无上限 ⇒ 传 999999
+ *   可让 199,978 字的索引主题全文进上下文（≈119,700 tokens，占 128K 窗口 93%）。
+ *
+ * 三层（对应 mimocode 的「全文 / 骨架 / 部分」）：
+ *   ① 全量：header + 全部句子 ≤ budget ⇒ 原文返回（全库均值 6,425 字，99% 主题走这里）
+ *   ② 分句填充：按**整句**累加（句子是语义原子，不拆），到 budget 为止；
+ *      尾部给「已显示第 X~Y 句 / 共 N 句，其余 K 句未显示，续读传 offset=Y」找回把手
+ *      （对应 mimocode 的 `Read(file, offset=N) for the rest`）
+ *   ③ 单句超长：offset 所指那句本身就超 budget ⇒ 截断该句并显式标注（保护性兜底，
+ *      应对 T-0653 那类 10,380 字长句）
+ *
+ * @param {{header:string, rows:string[], totalSent:number, start:number, budget:number}} p
+ * @returns {string}
+ */
+function renderBudgetedTopic({ header, rows, totalSent, start, budget }) {
+  const from = Math.max(0, Math.min(Math.floor(Number(start) || 0), totalSent));
+  const page = rows.slice(from);
+  const cap = Math.max(200, Math.floor(Number(budget) || READ_TOPIC_BUDGET_CHARS));
+  // ① 全量（仅从第 1 句起读时才可能；续读页天然是部分）
+  if (from === 0) {
+    let allLen = header.length;
+    for (const line of page) allLen += line.length + 1;
+    if (allLen <= cap) return header + (page.length ? "\n" + page.join("\n") : "");
+  }
+  // ② 分句填充
+  let text = header + (from > 0 ? "\n  [续读] 从第 " + (from + 1) + " 句起" : "");
+  let used = text.length;
+  let shown = 0;
+  for (const line of page) {
+    const cost = line.length + 1;
+    if (used + cost > cap) break;
+    text += "\n" + line; used += cost; shown += 1;
+  }
+  // ③ 单句就放不下 ⇒ 截断该句并标注
+  if (shown === 0 && page.length > 0) {
+    const room = Math.max(120, cap - used - 160);
+    text += "\n" + page[0].slice(0, room) + "…（该句超长已截断）";
+    shown = 1;
+  }
+  const rest = totalSent - from - shown;
+  if (rest > 0) {
+    text += "\n[注：已显示第 " + (from + 1) + "~" + (from + shown) + " 句（共 " + totalSent + " 句），其余 " + rest + " 句未显示；"
+      + "续读传 offset=" + (from + shown) + "（每次上限 " + cap + " 字）；查具体内容用 memory_search]";
+  }
+  return text;
 }
 
 let HOST_CREDENTIALS = null;
@@ -15193,8 +15252,17 @@ function topicDbRegisterTools(toolSvc, deps = {}) {
   // memory_read：按主题读取全部句子（返回主题块）
   compatTool(toolSvc, {
     name: "memory_read",
-    description: "按主题读取正文（返回该主题全部句子 + 状态/triggers 元信息）。flag 关时本工具不注册。",
-    parameters: { type: "object", properties: { topic: { type: "string", description: "主题 ID（T-0001）或名字/别名" }, maxChars: { type: "number", description: "返回字符预算（默认 4000）" } }, required: ["topic"] },
+    description: "按主题读取正文（返回该主题句子 + 状态/triggers 元信息）。flag 关时本工具不注册。"
+      + "【预算】单次正文上限 " + READ_TOPIC_BUDGET_CHARS + " 字（≈12K tokens；尾部提示行另计，实测峰值 ~" + (READ_TOPIC_BUDGET_CHARS + 100) + " 字），**不可调**——防大主题撑爆上下文；"
+      + "超出时按整句填充并给出「其余 N 句未显示」，用 offset 续读（每次仍受同一预算约束）。",
+    parameters: {
+      type: "object",
+      properties: {
+        topic: { type: "string", description: "主题 ID（T-0001）或名字/别名" },
+        offset: { type: "number", description: "句子起始偏移（默认 0）。仅在返回提示「其余 N 句未显示」时用于续读下一页" },
+      },
+      required: ["topic"],
+    },
     output: out,
     // [4.5.39] 签名加 exec —— 需要它读 SUBAGENT_GUARDS 判定「本次调用方是不是 dream」，
     //   只有 dream 才输出 [#id] 前缀（主会话/普通子代理输出零变化）。
@@ -15208,7 +15276,9 @@ function topicDbRegisterTools(toolSvc, deps = {}) {
         const t = store.readTopic(ref);
         // [续期接线 2026-11-06] 显式读取 = 最强的"使用"信号（与检索命中同口径，1h 内不重复记）
         try { if (t && t.id) markTopicHits(store, [t], "read"); } catch (eMH) { }
-        const budget = Math.max(200, Number(a.maxChars || 4000) || 4000);
+        const budget = READ_TOPIC_BUDGET_CHARS;
+        // [5.0.1] 分页偏移（只用于「续读下一页」，不能放大单次预算）
+        const startAt = Math.max(0, Math.floor(Number(a.offset) || 0));
         // [task-16] 元信息分两行：triggers: = 参与判定/加权的 effectiveTriggers；
         //   generic(ignored): = 被忽略的泛化词（保留存储、明确标注不参与判定，决策 24）。
         //   数据层没提供 genericTriggers（老库）时第二行显示 "-"，格式仍稳定（两行都在）。
@@ -15234,19 +15304,21 @@ function topicDbRegisterTools(toolSvc, deps = {}) {
             _showSentenceId = !!(_gR && String(_gR.kind) === "dream");
           }
         } catch (eSidR) { _showSentenceId = false; }
-        let text = "topic:" + t.id + " @ " + (TOPIC_STATE_LABEL[t.state] || t.state) + "「" + t.name + "」（" + t.sentences.length + " 句 / " + t.chars + " 字）"
+        // ── [5.0.1] 三层降级渲染（对标 mimocode budgeted-read.ts 的 readBudgetedSectionAware）──
+        //   实现见模块级 renderBudgetedTopic()：① 全量 ② 按整句填充+分页把手 ③ 单句超长截断。
+        const header = "topic:" + t.id + " @ " + (TOPIC_STATE_LABEL[t.state] || t.state) + "「" + t.name + "」（" + t.sentences.length + " 句 / " + t.chars + " 字）"
           + "\n  triggers: " + (eff.length ? eff.join("/") : "-")
           + "\n  generic(ignored): " + (gen.length ? gen.join("/") : "-")
           + (_showSentenceId ? "\n  [寻址] 行首 [#id] 可直接传给 memory_split_topic / memory_move_sentences 的 sentence_ids（**不要抄写原文**）" : "")
           // [溯源纪律 2026-11-04] 行尾 `⟪src⟫` = 该句来源（导出视图相对路径 / knowledge 档 / 合并来源标记）。
           //   用途：看到一句话能判断出处、回原文核对；split 的 sentence_texts 匹配会**自动剥掉**该后缀，不影响逐字匹配。
-          + "\n" + t.sentences.map((s) =>
-            "- " + (_showSentenceId ? ("[#" + s.id + "] ") : "")
-            + s.text
-            + (s.src ? " ⟪" + String(s.src).slice(0, 40) + "⟫" : "")
-          ).join("\n");
-        if (text.length > budget) text = text.slice(0, budget) + "\n[注：超预算已截断，需要更多用 maxChars 提高]";
-        return text;
+          ;
+        const rowOf = (s) =>
+          "- " + (_showSentenceId ? ("[#" + s.id + "] ") : "")
+          + s.text
+          + (s.src ? " ⟪" + String(s.src).slice(0, 40) + "⟫" : "");
+        const rows = t.sentences.map(rowOf);
+        return renderBudgetedTopic({ header, rows, totalSent: t.sentences.length, start: startAt, budget });
       } catch (e) { return JSON.stringify(topicDbMemErr(e)); }
     },
   });
@@ -15627,7 +15699,9 @@ export { COMPAT as __compat, compatSelfCheck as __compatSelfCheck, compatFinaliz
   // [4.5.61] 凭据解析测试钩子：验证「服务未就绪/缺失」时文件回退是否可用
   HOST_AI_DEPS as __hostAiDeps, readCredentialRefFromFile as __readCredentialRefFromFile,
   // [4.5.63] 稳定层注入头测试钩子：验证 end-seed 重注时附带「以本段为准」提示
-  stableInjectHeader as __stableInjectHeader };
+  stableInjectHeader as __stableInjectHeader,
+  // [5.0.1] memory_read 三层降级渲染测试钩子 + 固定预算常量
+  renderBudgetedTopic as __renderBudgetedTopic, READ_TOPIC_BUDGET_CHARS as __readTopicBudgetChars };
 
 export default {
   Config: ensureStandardSchema(SETTINGS_SCHEMA),
