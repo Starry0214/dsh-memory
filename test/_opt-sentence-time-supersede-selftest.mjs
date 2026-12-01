@@ -1,4 +1,4 @@
-// test/_opt-sentence-time-supersede-selftest.mjs —— [5.0.2 / Issue #7] memory_search / memory_read 句级时间与取代关系展示自测
+// test/_opt-sentence-time-supersede-selftest.mjs —— [5.0.2 / Issue #7] memory_search / memory_read 句级时间、取代关系、零读库性能与全路径装饰剥离自测
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -31,7 +31,6 @@ function dayLocal(ms) {
 async function run() {
   const fx = makeFixture();
   try {
-    // 复现 Issue #7：旧接口口径（2026-10-15）vs 新接口口径（2026-11-27）
     const tsOld = new Date('2026-10-15T10:00:00Z').getTime();
     const tsNew = new Date('2026-11-27T10:00:00Z').getTime();
     const dayOld = dayLocal(tsOld);
@@ -53,43 +52,80 @@ async function run() {
       actor: 'lead',
     });
     fx.be.db.prepare('UPDATE sentences SET created_at=?, updated_at=? WHERE id=?').run(tsNew, tsNew, sSup.newSentenceId);
-    fx.be.db.prepare('UPDATE topics SET created_at=?, updated_at=? WHERE id=?').run(tsNew, tsNew, tNewTopic.id);
+    // 故意把 topic.updated_at 设为旧日期，验证统一以句级最大时间展示
+    fx.be.db.prepare('UPDATE topics SET created_at=?, updated_at=? WHERE id=?').run(tsOld, tsOld, tNewTopic.id);
 
-    // T1: formatSentenceTimeTag 同时输出句级日期与 [已取代旧版]
+    // T1: formatSentenceTimeTag 输出 [日期] + （取代旧版）
     const supCounts = new Map([[sSup.newSentenceId, 1]]);
     const tagOld = plugin.__formatSentenceTimeTag({ id: sOld.sentenceId, createdAt: tsOld, updatedAt: tsOld }, supCounts);
     const tagNew = plugin.__formatSentenceTimeTag({ id: sSup.newSentenceId, createdAt: tsNew, updatedAt: tsNew }, supCounts);
-    ok(tagOld.includes(`[${dayOld}]`) && !tagOld.includes('已取代旧版'),
-      'T1a 旧句带句级日期标记', tagOld);
-    ok(tagNew.includes(`[${dayNew}]`) && tagNew.includes('[已取代旧版]'),
-      'T1b 新句同时带句级日期与 [已取代旧版] 标记', tagNew);
+    ok(tagOld.includes(`[${dayOld}]`) && !tagOld.includes('取代旧版'), 'T1a 旧句带句级日期标记', tagOld);
+    ok(tagNew.includes(`[${dayNew}]`) && tagNew.includes('（取代旧版）'), 'T1b 新句同时带句级日期与（取代旧版）标记', tagNew);
 
-    // T2: topicDbRenderSearch (sync detail + brief) 显式展示主题更新日期、句级日期与 [已取代旧版]
+    // T2 & P0-1: topicDbRenderSearch detail/brief 零额外 readTopic 调用 + 日期/取代展示 + brief 空格规范
+    let readTopicCalls = 0;
+    const origReadTopic = fx.store.readTopic.bind(fx.store);
+    fx.store.readTopic = (...args) => { readTopicCalls += 1; return origReadTopic(...args); };
+
     const searchDetail = plugin.__topicDbRenderSearch(fx.store, 'admin/config', { brief: false, budget: 4000 });
+    const searchBrief = plugin.__topicDbRenderSearch(fx.store, 'admin/config', { brief: true, budget: 4000 });
+    const searchAsync = await plugin.__topicDbRenderSearchAsync(fx.store, 'admin/config', { brief: false, budget: 4000 });
+
+    ok(readTopicCalls === 0, 'T2 P0-1 零额外 readTopic() 调用（消除 2.8–3.5× 延迟回归）', `readTopicCalls=${readTopicCalls}`);
     ok(searchDetail && searchDetail.includes(`更新 ${dayOld}`) && searchDetail.includes(`更新 ${dayNew}`)
         && searchDetail.includes(`[${dayOld}] FAQ配置后台接口`)
-        && searchDetail.includes(`[${dayNew}] [已取代旧版] FAQ配置后台接口已改版`),
-      'T2 memory_search detail 结果清晰区分新旧口径时间与取代关系', searchDetail);
+        && searchDetail.includes(`[${dayNew}] （取代旧版） FAQ配置后台接口已改版`),
+      'T3a memory_search detail 展示句级日期、（取代旧版）及统一句级更新日期');
+    ok(searchBrief && searchBrief.includes(` · 更新 ${dayNew} · 相关度 `)
+        && searchBrief.includes(`[${dayNew}] （取代旧版）`) && searchBrief.includes(`[${dayOld}]`),
+      'T3b memory_search brief 分隔符空格规范且展示句级日期与（取代旧版）');
+    ok(searchAsync && searchAsync.includes(`[${dayNew}] （取代旧版）`),
+      'T3c topicDbRenderSearchAsync 异步通道同步展示句级日期与（取代旧版）');
 
-    const searchBrief = plugin.__topicDbRenderSearch(fx.store, 'admin/config', { brief: true, budget: 4000 });
-    ok(searchBrief && searchBrief.includes(`[${dayNew}] [已取代旧版]`) && searchBrief.includes(`[${dayOld}]`),
-      'T3 memory_search brief 结果同样展示句级日期与 [已取代旧版]');
+    // 恢复 readTopic 用于后续测试
+    fx.store.readTopic = origReadTopic;
 
-    // T4: CONFLICT_MARK_RE 覆盖「改版 / 已迁移 / 已切换 / 新接口 / 新版」
+    // T4: P0-2 装饰剥离与逐字复制闭环（含 - [#id] [日期] （取代旧版） 原文 ⟪src⟫）
+    const origRaw = 'FAQ配置后台接口 admin/config/list + admin/config/save，body {scope:{...}}';
+    const copiedDreamLine = `- [#${sOld.sentenceId}] [${dayOld}] （取代旧版） ${origRaw} ⟪topic:T-0279⟫`;
+    const copiedNormalLine = `[${dayOld}] ${origRaw} ⟪topic:T-0279⟫`;
+    const copiedBulletLine = `- [${dayOld}] ${origRaw}`;
+    ok(plugin.__stripMemoryLineDecorations(copiedDreamLine) === origRaw
+        && plugin.__stripMemoryLineDecorations(copiedNormalLine) === origRaw
+        && plugin.__stripMemoryLineDecorations(copiedBulletLine) === origRaw
+        && plugin.__stripMemoryLineDecorations('- 普通带杠开头的正文条目') === '- 普通带杠开头的正文条目',
+      'T4a P0-2 stripMemoryLineDecorations 精准剥离装饰并保留普通列表前缀');
+
+    // T4b: 真实带装饰整行直接传入 replaceSentence / deleteSentence（模拟 memory_write / memory_dream_patch / memory_forget）
+    const strippedForReplace = plugin.__stripMemoryLineDecorations(copiedDreamLine);
+    const repRes = fx.store.replaceSentence({ topic: tOldTopic.id, oldText: strippedForReplace, newText: origRaw + '（已核对）', actor: 'runtime' });
+    ok(repRes && repRes.sentenceId > 0, 'T4b P0-2 带完整装饰整行剥离后 replaceSentence 命中零报错');
+
+    // T5: unsupersedeSentence 撤销后，新句不再显示（取代旧版）
+    fx.store.unsupersedeSentence({ oldSentenceId: sBase.sentenceId, reason: '测试撤销' });
+    const afterUnsup = plugin.__topicDbRenderSearch(fx.store, 'list-all', { brief: false, budget: 4000 });
+    ok(afterUnsup && !afterUnsup.includes('（取代旧版）') && afterUnsup.includes(`[${dayNew}]`),
+      'T5 unsupersede 后（取代旧版）标记立即消失，日期标记仍保留');
+
+    // T6: CONFLICT_MARK_RE 精确词表（防「新版 skill 脚本」噪声）
     ok(plugin.__conflictMarkRe.test('已于 2026-11-27 改版为 list-all')
-        && plugin.__conflictMarkRe.test('该接口已切换至新版鉴权')
-        && plugin.__conflictMarkRe.test('旧方案已迁移至主题库'),
-      'T4 CONFLICT_MARK_RE 覆盖改版/已切换/已迁移/新版等表述');
+        && plugin.__conflictMarkRe.test('接口已迁移到新网关')
+        && plugin.__conflictMarkRe.test('新版接口去掉了 scope 包裹')
+        && !plugin.__conflictMarkRe.test('新版 skill 脚本已同步')
+        && !plugin.__conflictMarkRe.test('请更新到新版插件'),
+      'T6 CONFLICT_MARK_RE 覆盖改版/新接口/新版接口且过滤「新版 skill/插件」非冲突噪声');
 
-    // T5: index.js memory_read 路径与版本号 5.0.2 检查
+    // T7: index.js 全链路剥离挂点 + 版本号 5.0.2 检查
     const idxSrc = fs.readFileSync(path.resolve('index.js'), 'utf8');
     const pkgVer = JSON.parse(fs.readFileSync(path.resolve('package.json'), 'utf8')).version;
     const txtVer = fs.readFileSync(path.resolve('version.txt'), 'utf8').trim();
-    ok(idxSrc.includes('const _supMapRead = topicDbSupersedeMap(TOPICDB.store);')
-        && idxSrc.includes('+ formatSentenceTimeTag(s, _supMapRead.counts)')
+    ok(idxSrc.includes('const stripAll = (x) => stripMemoryLineDecorations(x);')
+        && idxSrc.includes('oldText: stripMemoryLineDecorations(a.old_text)')
+        && idxSrc.includes('sel.text = stripMemoryLineDecorations(a.text);')
+        && idxSrc.includes('const oldS = stripMemoryLineDecorations(v.old_string);')
         && idxSrc.includes('const PLUGIN_VERSION = "5.0.2";')
         && pkgVer === '5.0.2' && txtVer === '5.0.2',
-      'T5 memory_read 已接入句级时间+取代统计且版本号三处同步 5.0.2');
+      'T7 P0-2 全 5 处精确匹配入口均接入 stripMemoryLineDecorations 且版本号同步 5.0.2');
   } finally {
     fx.cleanup();
   }

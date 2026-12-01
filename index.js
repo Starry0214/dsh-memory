@@ -5135,7 +5135,7 @@ function renderReviewQueueForPrompt(qr) {
 //   它也只有手工维护的 MEMORY-知识库修正历史.md，没有自动机制；我们这一步是把断掉的链接回库模式）。
 //   标记词表与原 md 脚本 `_mem-sink/audit-conflict-2.mjs` 的 MARKER 对齐（少一个词就会漏一整类更正，
 //   自测实证：漏 `先前判断有误` 会让「先前判断有误，实测为 302」这类句完全不被统计）。
-const CONFLICT_MARK_RE = /作废|已失效|不再成立|被推翻|推翻|证伪|改判|更正|订正|旧结论|已过时|废弃|不再适用|老结论|先前判断有误|原判断|误判已纠正|已被取代|改版|已迁移|已切换|现改用|新接口|新版/i;
+const CONFLICT_MARK_RE = /作废|已失效|不再成立|被推翻|推翻|证伪|改判|更正|订正|旧结论|已过时|废弃|不再适用|老结论|先前判断有误|原判断|误判已纠正|已被取代|改版|已迁移|已切换|现改用|新接口|新版(?:接口|方案|API|协议)/i;
 const CONFLICT_SELF_RE = /结论时效表|主题时效链|时效索引|时效冲突指针索引/;   // 自身产出不入统计（否则每轮自我复读、越滚越大）
 // [4.5.57 / Issue #5 P0 + Issue #3] 原名「结论时效表·自动索引」与既有 T-0224「结论时效表」触发 contains 禁建区，导致每轮 create.reject 静默失败；改为独立无冲突名。
 const CONFLICT_INDEX_TOPIC = "时效冲突指针索引";
@@ -10125,15 +10125,38 @@ function formatSentenceTimeTag(s, supCounts) {
     try { tag += "[" + dayStrLocal(new Date(ts)) + "] "; } catch {}
   }
   const nSup = (supCounts && s && s.id != null) ? (supCounts.get(Number(s.id)) || 0) : 0;
-  if (nSup > 0) tag += (nSup > 1 ? "[已取代旧版×" + nSup + "] " : "[已取代旧版] ");
+  if (nSup > 0) tag += (nSup > 1 ? "（取代旧版×" + nSup + "） " : "（取代旧版） ");
   return tag;
 }
-function formatTopicDateTag(t) {
-  const ts = Number((t && t.updatedAt) || 0);
+function formatTopicDateTag(t, hs) {
+  let ts = 0;
+  if (Array.isArray(hs)) {
+    for (const h of hs) {
+      const hts = Number((h && (h.updatedAt || h.createdAt)) || 0);
+      if (hts > ts) ts = hts;
+    }
+  }
+  if (!ts) ts = Number((t && t.updatedAt) || 0);
   if (ts > 0 && Number.isFinite(ts)) {
     try { return " · 更新 " + dayStrLocal(new Date(ts)); } catch {}
   }
   return "";
+}
+// [5.0.2 / Issue #7 P0-2] 统一剥离 memory_read / memory_search 渲染装饰：
+//   行首可选 `- ` + `[#id]` + `[YYYY-MM-DD]` + `（取代旧版...）`/`[已取代旧版...]` + 行尾 `⟪src⟫`
+function stripMemoryLineDecorations(raw) {
+  let s = String(raw == null ? "" : raw).trim();
+  s = s.replace(/\s*⟪[^⟫]*⟫\s*$/, "").trim();
+  s = s.replace(/^\s*-\s+(?=\[(?:#|\d{4}-\d{2}-\d{2}|已取代旧版)|（取代旧版)/, "");
+  for (let i = 0; i < 4; i++) {
+    const next = s
+      .replace(/^\[#[^\]]+\]\s*/, "")
+      .replace(/^\[\d{4}-\d{2}-\d{2}\]\s*/, "")
+      .replace(/^(?:（取代旧版(?:×\d+)?）|\[已取代旧版(?:×\d+)?\])\s*/, "");
+    if (next === s) break;
+    s = next;
+  }
+  return s.trim();
 }
 function topicDbSearchTopics(store, q, { maxTopics = 6, semanticHits = null, nowMs = null } = {}) {
   const tokens = topicDbTokens(q);
@@ -10192,7 +10215,7 @@ function topicDbSearchTopics(store, q, { maxTopics = 6, semanticHits = null, now
       const low = String(r.text).toLowerCase();
       const hit = tokens.filter((tk) => low.includes(tk));
       if (!hit.length) continue;
-      rowHits.push({ text: r.text, src: r.src || "", hit, updatedAt: Number(r.updatedAt) || 0, ord: Number(r.ord) || 0 });
+      rowHits.push({ id: r.id, text: r.text, src: r.src || "", hit, createdAt: Number(r.createdAt) || 0, updatedAt: Number(r.updatedAt) || 0, ord: Number(r.ord) || 0 });
       for (const tk of hit) seen.add(tk);
     }
     for (const tk of seen) dfMap.set(tk, (dfMap.get(tk) || 0) + 1);
@@ -10246,7 +10269,13 @@ function topicDbSearchTopics(store, q, { maxTopics = 6, semanticHits = null, now
             return (sb - sa) || (b.updatedAt - a.updatedAt) || (b.ord - a.ord);
           })
         : item.rowHits;
-      scored.push({ topic: item.t, score: Math.round(score * 100) / 100, hits: rankedRows.slice(0, 3).map((x) => ({ text: x.text, src: x.src })) });
+      const _top3Rows = rankedRows.slice(0, 3);
+      const _hitsArr = _top3Rows.map((x) => ({ text: x.text, src: x.src }));
+      Object.defineProperty(_hitsArr, "_hitsMeta", {
+        value: _top3Rows.map((x) => ({ id: x.id, ord: x.ord, createdAt: x.createdAt || 0, updatedAt: x.updatedAt || 0 })),
+        enumerable: false,
+      });
+      scored.push({ topic: item.t, score: Math.round(score * 100) / 100, hits: _hitsArr });
     }
   }
   scored.sort((a, b) => b.score - a.score || (b.topic.updatedAt || 0) - (a.topic.updatedAt || 0));
@@ -10301,32 +10330,21 @@ function topicDbRenderSearch(store, q, { budget = TOPICDB_SEARCH_BUDGET, brief =
     : "";
   // [task-16] 主题块里的 triggers 只列 effectiveTriggers（不参与加权的泛化词单列标注），
   //   与 memory_topics 行尾标注同源：泛化词"保留可见、不参与判定"。
-  const topicHeadOf = (t, score) => {
+  const topicHeadOf = (t, score, hsMeta) => {
     const trig = topicDbTriggers(t);
     return "【主题】topic:" + t.id + " @ " + (TOPIC_STATE_LABEL[t.state] || t.state) + "「" + t.name + "」"
       + (trig.length ? " triggers:" + trig.slice(0, 6).join("/") : "")
       + topicDbGenericTag(t)
-      + "（" + t.sentences + " 句 / " + t.chars + " 字" + (t.aliases && t.aliases.length ? " / 别名 " + t.aliases.length : "") + formatTopicDateTag(t) + "，相关度 " + score + "）";
+      + "（" + t.sentences + " 句 / " + t.chars + " 字" + (t.aliases && t.aliases.length ? " / 别名 " + t.aliases.length : "") + formatTopicDateTag(t, hsMeta) + "，相关度 " + score + "）";
   };
   // [溯源纪律 2026-11-04 对齐 MiMo-Code] 命中行带 `⟪src⟫` 来源（原文件/知识档相对路径）——
   //   MiMo 的纪律是「记忆=工作索引，原始轨迹=真源，怀疑冲突时拿 session_id 回查」；我们句子表本就有 src 列，
   //   但检索结果一直不显示 ⇒ 模型看到一句话无法判断出处、更无从回查。现在直接给出来源，可 grep/read 原文核对。
   const _supMapSync = topicDbSupersedeMap(store);
-  const _sentLookupSync = (tid) => {
-    const m = new Map();
-    try {
-      const rt = store && typeof store.readTopic === "function" ? store.readTopic(tid) : null;
-      for (const s of (rt && Array.isArray(rt.sentences) ? rt.sentences : [])) {
-        if (s && s.text != null && !m.has(s.text)) m.set(s.text, s);
-      }
-    } catch {}
-    return m;
-  };
-  const hitLineOf = (x, lineCap, sentMap) => {
+  const hitLineOf = (x, lineCap, meta) => {
     const txt = String(x.text == null ? "" : x.text);
     const shown = (lineCap > 0 && txt.length > lineCap) ? (txt.slice(0, lineCap) + "…") : txt;
-    const sMeta = (x && x.id != null) ? x : (sentMap && sentMap.get(txt));
-    const metaTag = formatSentenceTimeTag(sMeta || x, _supMapSync.counts);
+    const metaTag = formatSentenceTimeTag(meta || x, _supMapSync.counts);
     return "  - " + metaTag + shown + (x.src ? " ⟪" + String(x.src).slice(0, 40) + "⟫" : "");
   };
   if (!brief) {
@@ -10334,9 +10352,9 @@ function topicDbRenderSearch(store, q, { budget = TOPICDB_SEARCH_BUDGET, brief =
     const blocks = [];
     if (conflictBlock) blocks.push(conflictBlock);
     for (const { topic: t, score, hits: hs } of hits) {
-      const _sMapD = hs.length ? _sentLookupSync(t.id) : null;
-      const body = hs.length ? hs.map((x) => hitLineOf(x, 0, _sMapD)).join("\n") : "  - （主题名/triggers 命中，无正文行摘录）";
-      blocks.push(topicHeadOf(t, score) + "\n" + body);
+      const _metaD = (hs && hs._hitsMeta) || [];
+      const body = hs.length ? hs.map((x, i) => hitLineOf(x, 0, _metaD[i])).join("\n") : "  - （主题名/triggers 命中，无正文行摘录）";
+      blocks.push(topicHeadOf(t, score, _metaD) + "\n" + body);
     }
     let out = headLine + blocks.join("\n\n");
     if (out.length > budget) out = out.slice(0, budget) + "\n\n[注：主题块超预算已截断，用 memory_read 读具体主题]";
@@ -10350,14 +10368,14 @@ function topicDbRenderSearch(store, q, { budget = TOPICDB_SEARCH_BUDGET, brief =
   let used = out.length + briefTip.length + 2;
   const fullBlocks = [];
   const restTopics = [];
-  const briefHeadOf = (t, score) => {
+  const briefHeadOf = (t, score, hsMeta) => {
     const stLbl = TOPIC_STATE_LABEL[t.state] || t.state;
-    return "[" + t.id + "] " + t.name + "（" + stLbl + "·" + t.sentences + "句" + formatTopicDateTag(t) + "·相关度" + score + "）";
+    return "[" + t.id + "] " + t.name + "（" + stLbl + " · " + t.sentences + " 句" + formatTopicDateTag(t, hsMeta) + " · 相关度 " + score + "）";
   };
   for (const { topic: t, score, hits: hs } of hits) {
-    const _sMapBr = hs.length ? _sentLookupSync(t.id) : null;
-    const body = hs.length ? hitLineOf(hs[0], BRIEF_LINE_CAP, _sMapBr) : "  - （主题名/triggers 命中，无正文行摘录）";
-    const block = briefHeadOf(t, score) + "\n" + body;
+    const _metaB = (hs && hs._hitsMeta) || [];
+    const body = hs.length ? hitLineOf(hs[0], BRIEF_LINE_CAP, _metaB[0]) : "  - （主题名/triggers 命中，无正文行摘录）";
+    const block = briefHeadOf(t, score, _metaB) + "\n" + body;
     if (used + block.length + 2 <= budget) { fullBlocks.push(block); used += block.length + 2; }
     else restTopics.push("- topic:" + t.id + "「" + String(t.name).slice(0, 18) + "」相关度 " + score);
   }
@@ -10662,22 +10680,18 @@ async function topicDbRenderSearchAsync(store, q, { budget = TOPICDB_SEARCH_BUDG
   if (!wantRerank && effectiveQ === q) return topicDbRenderSearch(store, q, { budget, brief });
   const headLine = "检索命中 " + res.hits.length + " 个主题（主题账本" + (wantRerank ? "·云端精排" : "") + (effectiveQ !== q ? "·关键词扩写:" + effectiveQ : "") + "）：\n\n";
   const _supMapAsync = topicDbSupersedeMap(store);
-  const hitLineOf = (x, cap, sentMap) => {
+  const hitLineOf = (x, cap, meta) => {
     const txt = String(x.text == null ? "" : x.text);
     const shown = (cap > 0 && txt.length > cap) ? (txt.slice(0, cap) + "…") : txt;
-    const sMeta = (x && x.id != null) ? x : (sentMap && sentMap.get(txt));
-    const metaTag = formatSentenceTimeTag(sMeta || x, _supMapAsync.counts);
+    const metaTag = formatSentenceTimeTag(meta || x, _supMapAsync.counts);
     return "  - " + metaTag + shown + (x.src ? " ⟪" + String(x.src).slice(0, 40) + "⟫" : "");
   };
   const blocks = [];
   for (const { topic: t, score, hits: hs } of res.hits) {
     const stLbl = TOPIC_STATE_LABEL[t.state] || t.state;
-    const hd = "[" + t.id + "] " + t.name + "（" + stLbl + "·" + t.sentences + "句" + formatTopicDateTag(t) + "·相关度" + score + "）";
-    const _sMapA = new Map();
-    if (hs.length && store && typeof store.readTopic === "function") {
-      try { for (const s of (store.readTopic(t.id).sentences || [])) { if (s && s.text != null && !_sMapA.has(s.text)) _sMapA.set(s.text, s); } } catch {}
-    }
-    const body = hs.length ? (brief ? hitLineOf(hs[0], 160, _sMapA) : hs.map((x) => hitLineOf(x, 0, _sMapA)).join("\n")) : "  - （主题名/triggers 命中）";
+    const _metaA = (hs && hs._hitsMeta) || [];
+    const hd = "[" + t.id + "] " + t.name + "（" + stLbl + " · " + t.sentences + " 句" + formatTopicDateTag(t, _metaA) + " · 相关度 " + score + "）";
+    const body = hs.length ? (brief ? hitLineOf(hs[0], 160, _metaA[0]) : hs.map((x, i) => hitLineOf(x, 0, _metaA[i])).join("\n")) : "  - （主题名/triggers 命中）";
     blocks.push(hd + "\n" + body);
   }
   let out = headLine + blocks.join("\n\n");
@@ -15496,7 +15510,7 @@ function topicDbRegisterTools(toolSvc, deps = {}) {
           return JSON.stringify({ ok: true, op, actor, ...r });
         }
         if (op === "replace") {
-          const r = await Promise.resolve(store.replaceSentence({ topic, oldText: String(a.old_text == null ? "" : a.old_text), newText: text, actor }));
+          const r = await Promise.resolve(store.replaceSentence({ topic, oldText: stripMemoryLineDecorations(a.old_text), newText: text, actor }));
           topicDbHealthTick(true, null, store);   // [topicdb] task-10 A1：写入健康计数（ok/txDepthLeak）
           return JSON.stringify({ ok: true, op, actor, topic: r.topic, sentenceId: r.sentenceId, oldSha: r.oldSha, newSha: r.newSha, promoted: r.promoted || null });
         }
@@ -15634,7 +15648,7 @@ function topicDbRegisterTools(toolSvc, deps = {}) {
         const a = (args && typeof args === "object") ? args : {};
         const sel = {};
         if (a.sentenceId != null) sel.id = Number(a.sentenceId);
-        if (typeof a.text === "string" && a.text.trim()) sel.text = a.text;
+        if (typeof a.text === "string" && a.text.trim()) sel.text = stripMemoryLineDecorations(a.text);
         const r = store.deleteSentence(a.topic, sel, { actor: "runtime", reason: typeof a.reason === "string" ? a.reason : "user-forget" });
         let exportScheduled = false;
         try { exportScheduled = topicDbScheduleAutoExport("forget") === true; } catch (eX) { }
@@ -15649,7 +15663,7 @@ function topicDbRegisterTools(toolSvc, deps = {}) {
 // [4.5.47] memory_correct 旧句原文解析（优先用公开 readTopic API；仅在 ④开启且未 force 时调用，关闭时零查询开销）
 function resolveOldSentenceText(store, topic, oldSentenceId, oldText) {
   try {
-    if (typeof oldText === "string" && oldText.trim()) return oldText;
+    if (typeof oldText === "string" && oldText.trim()) return stripMemoryLineDecorations(oldText);
     if (oldSentenceId == null) return "";
     if (store && typeof store.readTopic === "function") {
       const rt = store.readTopic(topic);
@@ -15760,7 +15774,7 @@ export { topicDbAutoExport as __topicdbAutoExport, topicDbMarkMd as __topicdbMar
 export { COMPAT as __compat, compatSelfCheck as __compatSelfCheck, compatFinalize as __compatFinalize,
   compatSkillsList as __compatSkillsList, compatDshPkg as __compatDshPkg,
   SCHEMASTERY_MODE as __schemasteryMode, compatSchemaStub as __compatSchemaStub,
-  ensureStandardSchema as __ensureStandardSchema, formatSentenceTimeTag as __formatSentenceTimeTag, topicDbRenderSearch as __topicDbRenderSearch, CONFLICT_MARK_RE as __conflictMarkRe,
+  ensureStandardSchema as __ensureStandardSchema, formatSentenceTimeTag as __formatSentenceTimeTag, topicDbRenderSearch as __topicDbRenderSearch, topicDbRenderSearchAsync as __topicDbRenderSearchAsync, stripMemoryLineDecorations as __stripMemoryLineDecorations, CONFLICT_MARK_RE as __conflictMarkRe,
   // [4.5.61] 凭据解析测试钩子：验证「服务未就绪/缺失」时文件回退是否可用
   HOST_AI_DEPS as __hostAiDeps, readCredentialRefFromFile as __readCredentialRefFromFile,
   // [4.5.63] 稳定层注入头测试钩子：验证 end-seed 重注时附带「以本段为准」提示
@@ -16692,7 +16706,7 @@ export default {
                 doAppend(t.id, payload, "topic:" + v.topicRef); sentencesAdded += 1;
                 applied.push("topic:" + v.topicRef + "(append)");
               } else if (v.action === "edit") {
-                const oldS = String(v.old_string == null ? "" : v.old_string);
+                const oldS = stripMemoryLineDecorations(v.old_string);
                 const newS = String(v.new_string == null ? "" : v.new_string);
                 const whole = live.filter((x) => x === oldS).length;
                 if (whole === 1 && newS.trim() && !live.includes(newS)) { store.replaceSentence({ topic: t.id, oldText: oldS, newText: newS, actor: "runtime" }); sentencesReplaced += 1; applied.push("topic:" + v.topicRef + "(edit→replaceSentence)"); }
@@ -16701,7 +16715,7 @@ export default {
                   store.deleteSentence(t.id, { text: oldS }, { actor: "runtime" }); sentencesDeleted += 1; applied.push("topic:" + v.topicRef + "(edit→append+delete)");
                 } else throw Object.assign(new Error("edit 目标句不唯一或新句已存在（whole=" + whole + "）"), { code: "TEXT_NOT_UNIQUE" });
               } else if (v.action === "delete") {
-                const text = String(v.content || "").trim();
+                const text = stripMemoryLineDecorations(v.content);
                 if (!text) { skipped.push("topic:" + v.topicRef + "(delete空)"); continue; }
                 store.deleteSentence(t.id, { text: text }, { actor: "runtime" }); sentencesDeleted += 1; applied.push("topic:" + v.topicRef + "(delete)");
               } else if (v.action === "replace") {
@@ -16752,7 +16766,7 @@ export default {
               addedEntries.push({ topicId: tid, sentenceId: r.sentenceId, text: payload });
               applied.push(v.rel + "(append)");
             } else if (v.action === "edit") {
-              const oldS = String(v.old_string == null ? "" : v.old_string);
+              const oldS = stripMemoryLineDecorations(v.old_string);
               const newS = String(v.new_string == null ? "" : v.new_string);
               const whole = live.filter((t) => t === oldS).length;
               if (whole === 1 && newS.trim() && !live.includes(newS)) {
@@ -16774,7 +16788,7 @@ export default {
                 throw Object.assign(new Error("edit 目标句不唯一或新句已存在（whole=" + whole + "）"), { code: "TEXT_NOT_UNIQUE" });
               }
             } else if (v.action === "delete") {
-              const text = String(v.content || "").trim();
+              const text = stripMemoryLineDecorations(v.content);
               if (!text) { skipped.push(v.rel + "(delete空)"); continue; }
               store.deleteSentence(tid, { text: text }, { actor: "runtime" });
               undo.push(() => { try { store.appendSentence({ topic: tid, text: text, src: v.rel, actor: "runtime" }); } catch (e) {} });
@@ -22851,7 +22865,7 @@ compatOn(ctx, "session/event", (session, event) => {
              const newName = String(a.name || "").trim();
              // [溯源纪律 2026-11-04] memory_read 现在在行尾附 `⟪src⟫` 来源标记；dream 逐字复制整行时会连它一起带过来。
              //   这里先剥掉该后缀再匹配（也兼容用户/模型手工去掉后缀的写法），保证「逐字复制即可用」不被格式增强破坏。
-             const stripSrcTag = (x) => String(x == null ? "" : x).replace(/\s*⟪[^⟫]*⟫\s*$/, "").trim();
+             const stripSrcTag = (x) => stripMemoryLineDecorations(x);
              // [4.5.39] 双寻址：sentence_ids（推荐）与 sentence_texts（兼容旧版）二选一
              const hasIds = Array.isArray(a.sentence_ids) && a.sentence_ids.length > 0;
              const hasTexts = Array.isArray(a.sentence_texts) && a.sentence_texts.some((x) => stripSrcTag(x));
@@ -22917,7 +22931,7 @@ compatOn(ctx, "session/event", (session, event) => {
                skippedDriftedIds = dr.skippedDriftedIds || [];
              } else {
                // 旧路径：文本 → id（精确且唯一）；顺手剥掉可能被误复制的 [#id] 前缀
-               const stripAll = (x) => String(x == null ? "" : x).replace(/^\[#[^\]]+\]\s*/, "").replace(/\s*⟪[^⟫]*⟫\s*$/, "").trim();
+               const stripAll = (x) => stripMemoryLineDecorations(x);
                const byText = new Map();
                for (const s of sents) { const k = String(s.text || ""); if (!byText.has(k)) byText.set(k, []); byText.get(k).push(s); }
                for (const t0 of texts) {
