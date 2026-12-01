@@ -1,0 +1,22 @@
+{
+  "name": "@dsh-memory/core",
+  "version": "5.1.0-alpha.1",
+  "private": true,
+  "type": "module",
+  "description": "Single-source memory core for DSH, Antigravity, MCP servers, and cloud hub.",
+  "main": "./src/index.mjs",
+  "exports": {
+    ".": "./src/index.mjs",
+    "./store": "./src/store.mjs",
+    "./render": "./src/render.mjs",
+    "./search": "./src/search.mjs",
+    "./guards": "./src/guards.mjs",
+    "./auth": "./src/auth.mjs",
+    "./bootstrap": "./src/bootstrap.mjs",
+    "./p25-topics": "./src/p25-topics.mjs",
+    "./tools": "./src/tools.mjs"
+  },
+  "scripts": {
+    "test": "node test/run-core-tests.mjs"
+  }
+}

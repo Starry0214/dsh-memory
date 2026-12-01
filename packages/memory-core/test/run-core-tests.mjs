@@ -1,0 +1,333 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import {
+  openMemoryStore,
+  createMemoryCore,
+  createLocalStandardAuth,
+  createCloudAuth,
+  createHostAuth,
+  stripMemoryLineDecorations,
+  CONFLICT_MARK_RE,
+  topicDbSearchTopics,
+  topicDbRenderSearch,
+  TOOL_DEFINITIONS,
+} from "../src/index.mjs";
+
+const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "memory-core-test-"));
+const dbPath = path.join(tmpRoot, ".memtopic", "mem.db");
+const memoryRoot = path.join(tmpRoot, "memory");
+fs.mkdirSync(memoryRoot, { recursive: true });
+fs.writeFileSync(path.join(memoryRoot, "global.md"), "# 全局记忆\n- 称呼：starry\n", "utf8");
+fs.writeFileSync(path.join(memoryRoot, "index.md"), "# 记忆索引\n- 插件解耦 -> T-0001\n", "utf8");
+
+let passed = 0;
+let failed = 0;
+
+async function runTest(name, fn) {
+  try {
+    await fn();
+    passed += 1;
+    console.log(`PASS  ${name}`);
+  } catch (err) {
+    failed += 1;
+    console.error(`FAIL  ${name}`);
+    console.error(err && err.stack ? err.stack : err);
+  }
+}
+
+function parseJsonResult(res) {
+  assert.ok(res && typeof res.text === "string", "tool result must have text");
+  return JSON.parse(res.text);
+}
+
+// Seed a real SQLite topic DB
+const storeCtx = await openMemoryStore({ dbPath, createIfMissing: true });
+const topicA = storeCtx.runWrite(() => {
+  const cr = storeCtx.store.createTopic({
+    name: "核心解耦架构验证",
+    triggers: ["核心解耦", "memory-core", "云端收件箱"],
+    actor: "dream",
+  });
+  storeCtx.store.setState(cr.id, "active", { actor: "runtime", reason: "seed" });
+  storeCtx.store.appendSentence({
+    topic: cr.id,
+    text: "旧结论：端口使用 8080 且不支持 HTTPS。",
+    src: "docs/arch.md",
+    actor: "dream",
+  });
+  storeCtx.store.appendSentence({
+    topic: cr.id,
+    text: "新结论：统一使用 memory-core 作为唯一真源。",
+    src: "docs/arch.md",
+    actor: "dream",
+  });
+  storeCtx.store.appendSentence({
+    topic: cr.id,
+    text: "待删除测试句：临时调试标记 xyz-991。",
+    src: "docs/tmp.md",
+    actor: "dream",
+  });
+  storeCtx.store.appendSentence({
+    topic: cr.id,
+    text: "待编辑测试句：默认同步间隔 60 分钟。",
+    src: "docs/sync.md",
+    actor: "dream",
+  });
+  return cr.id;
+});
+
+const dreamAuth = createHostAuth(async () => ({
+  allowed: true,
+  role: "dream",
+  actor: "dream-test",
+  convId: "conv-dream-001",
+  cwd: tmpRoot,
+}));
+
+try {
+  await runTest("T0: TOOL_DEFINITIONS exposes 17 tools including memory_bootstrap", async () => {
+    const names = TOOL_DEFINITIONS.map((t) => t.name);
+    assert.equal(names.length, 17);
+    assert.ok(names.includes("memory_bootstrap"));
+    assert.ok(names.includes("memory_search"));
+    assert.ok(names.includes("memory_read"));
+    assert.ok(names.includes("memory_note"));
+    assert.ok(names.includes("memory_move_sentences"));
+  });
+
+  await runTest("T1: memory_bootstrap works in both local memoryRoot and cloud stableBundle modes", async () => {
+    const localCore = createMemoryCore({ storeContext: storeCtx, memoryRoot });
+    const localRes = await localCore.callTool("memory_bootstrap", {});
+    assert.match(localRes.text, /称呼：starry/);
+    assert.match(localRes.text, /插件解耦/);
+    assert.match(localRes.text, /核心解耦架构验证/);
+
+    const cloudCore = createMemoryCore({
+      storeContext: storeCtx,
+      mode: "cloud",
+      stableBundle: {
+        globalMd: "# Cloud Global\n- from bundle",
+        indexMd: "# Cloud Index\n- cloud-only",
+      },
+    });
+    const cloudRes = await cloudCore.callTool("memory_bootstrap", {});
+    assert.match(cloudRes.text, /from bundle/);
+    assert.match(cloudRes.text, /cloud-only/);
+    assert.ok(!cloudRes.text.includes("称呼：starry"), "cloud mode should use stableBundle, not local disk");
+  });
+
+  await runTest("T2: stripMemoryLineDecorations + verbatim copy-paste from memory_read works across ALL write entries", async () => {
+    const core = createMemoryCore({
+      storeContext: storeCtx,
+      memoryRoot,
+      authAdapter: dreamAuth,
+      isDreamActive: () => true,
+    });
+
+    // 1) Read topic in dream mode (includes [#id], [YYYY-MM-DD], and ⟪src⟫)
+    const readRes = await core.callTool("memory_read", { topic: topicA });
+    const lines = readRes.text.split("\n").filter((l) => l.startsWith("- "));
+    assert.equal(lines.length, 4);
+    assert.match(lines[0], /^- \[#\d+\] \[\d{4}-\d{2}-\d{2}\] .*⟪docs\/arch\.md⟫$/);
+
+    // 2) Verbatim copy-paste into memory_correct
+    const oldPortLine = lines[0];
+    const corrRes = parseJsonResult(
+      await core.callTool("memory_correct", {
+        topic: topicA,
+        oldText: oldPortLine,
+        newText: "现结论：统一走 HTTPS 443 端口。",
+        reason: "5.1 定稿",
+      })
+    );
+    assert.equal(corrRes.ok, true, `memory_correct failed: ${JSON.stringify(corrRes)}`);
+
+    // 3) Read again -> superseded sentence gets （取代旧版） badge; verify verbatim copy-paste into memory_write(replace)
+    const readAfterCorr = await core.callTool("memory_read", { topic: topicA });
+    const lines2 = readAfterCorr.text.split("\n").filter((l) => l.startsWith("- "));
+    const replacedTargetLine = lines2.find((l) => l.includes("现结论：统一走 HTTPS 443 端口。"));
+    assert.ok(replacedTargetLine, "superseded line must appear in memory_read");
+    const wrRes = parseJsonResult(
+      await core.callTool("memory_write", {
+        op: "replace",
+        topic: topicA,
+        old_text: replacedTargetLine,
+        text: "现结论：统一走 HTTPS 443 + Caddy 反代。",
+      })
+    );
+    assert.equal(wrRes.ok, true, `memory_write(replace) failed: ${JSON.stringify(wrRes)}`);
+
+    // 4) Verbatim copy-paste into memory_dream_patch(edit)
+    const editTargetLine = lines.find((l) => l.includes("默认同步间隔 60 分钟"));
+    const patchEditRes = parseJsonResult(
+      await core.callTool("memory_dream_patch", {
+        patches: [
+          {
+            topic: topicA,
+            action: "edit",
+            old_string: editTargetLine,
+            new_string: "待编辑测试句：默认同步间隔 15 分钟。",
+          },
+        ],
+      })
+    );
+    assert.equal(patchEditRes.ok, true, `memory_dream_patch(edit) failed: ${JSON.stringify(patchEditRes)}`);
+
+    // 5) Verbatim copy-paste into memory_forget
+    const delTargetLine = lines.find((l) => l.includes("临时调试标记 xyz-991"));
+    const forgetRes = parseJsonResult(
+      await core.callTool("memory_forget", {
+        topic: topicA,
+        text: delTargetLine,
+        reason: "cleanup",
+      })
+    );
+    assert.equal(forgetRes.ok, true, `memory_forget failed: ${JSON.stringify(forgetRes)}`);
+
+    // 6) Verify unit helper for all combined decorations
+    assert.equal(
+      stripMemoryLineDecorations("- [#99] [2026-12-01] （取代旧版×2） 正文内容 ⟪src/a.md⟫"),
+      "正文内容"
+    );
+    assert.equal(
+      stripMemoryLineDecorations("- [2026-12-01] [已取代旧版] 旧徽标兼容 ⟪src/b.md⟫"),
+      "旧徽标兼容"
+    );
+  });
+
+  await runTest("T3: memory_search uses non-enum _hitsMeta with ZERO extra readTopic N+1 calls & narrow CONFLICT_MARK_RE", async () => {
+    let readTopicCalls = 0;
+    const origReadTopic = storeCtx.store.readTopic.bind(storeCtx.store);
+    const wrappedStore = Object.create(storeCtx.store);
+    wrappedStore.readTopic = (...args) => {
+      readTopicCalls += 1;
+      return origReadTopic(...args);
+    };
+
+    const { hits } = topicDbSearchTopics(wrappedStore, "memory-core", { maxTopics: 5 });
+    assert.ok(hits.length >= 1, "should hit seeded topic");
+    // _hitsMeta must be non-enumerable so JSON serialization stays clean
+    const serialized = JSON.stringify(hits[0].hits);
+    assert.ok(!serialized.includes("_hitsMeta"), "_hitsMeta must be non-enumerable");
+    assert.ok(Array.isArray(hits[0].hits._hitsMeta), "_hitsMeta must exist on hits array");
+    assert.ok(hits[0].hits._hitsMeta[0].id != null, "_hitsMeta must carry sentence id");
+
+    // Reset counter and render search -> must NOT call readTopic() for each hit topic
+    readTopicCalls = 0;
+    const rendered = topicDbRenderSearch(wrappedStore, "memory-core", { brief: false });
+    assert.equal(readTopicCalls, 0, `expected 0 readTopic calls during render, got ${readTopicCalls}`);
+    assert.match(rendered, /\[\d{4}-\d{2}-\d{2}\]/, "rendered search must include sentence date tag");
+    assert.match(rendered, /· 更新 \d{4}-\d{2}-\d{2}/, "rendered search header must include topic update date");
+
+    // Verify narrowed CONFLICT_MARK_RE
+    assert.equal(CONFLICT_MARK_RE.test("新版接口已上线"), true);
+    assert.equal(CONFLICT_MARK_RE.test("新版方案定稿"), true);
+    assert.equal(CONFLICT_MARK_RE.test("新版发布公告"), false);
+  });
+
+  await runTest("T4: AuthAdapter matrix (LOCAL_STANDARD, CLOUD_READONLY, CLOUD_AGENT + cloudSink + merged inbox search)", async () => {
+    // 1) LOCAL_STANDARD blocks Dream-only writes, allows memory_note
+    const stdCore = createMemoryCore({
+      storeContext: storeCtx,
+      memoryRoot,
+      authAdapter: createLocalStandardAuth(),
+    });
+    const blockedWrite = parseJsonResult(
+      await stdCore.callTool("memory_write", { op: "append", topic: topicA, text: "unauthorized" })
+    );
+    assert.equal(blockedWrite.ok, false);
+    assert.equal(blockedWrite.code, "WRITE_DREAM_ONLY");
+
+    const localNote = parseJsonResult(
+      await stdCore.callTool("memory_note", { text: "本机通用 MCP 测试笔记" })
+    );
+    assert.equal(localNote.ok, true);
+    assert.equal(localNote.topicName, "笔记·local/mcp");
+
+    // 2) CLOUD_READONLY blocks memory_note
+    const roCore = createMemoryCore({
+      storeContext: storeCtx,
+      mode: "cloud",
+      authAdapter: createCloudAuth({ role: "readonly", client: "viewer", tokenId: "tok-ro" }),
+    });
+    const roNote = parseJsonResult(await roCore.callTool("memory_note", { text: "should fail" }));
+    assert.equal(roNote.ok, false);
+    assert.equal(roNote.code, "CLOUD_READONLY_TOKEN");
+
+    // 3) CLOUD_AGENT routes note/correct/forget to cloudSink with server-enforced origin/client flag
+    const inboxRecords = [];
+    const cloudCore = createMemoryCore({
+      storeContext: storeCtx,
+      mode: "cloud",
+      authAdapter: createCloudAuth({ role: "cloud_agent", client: "gemini-web", tokenId: "tok-gem-1" }),
+      cloudSink: {
+        async appendNote(entry) {
+          const rec = { id: `inb-${inboxRecords.length + 1}`, createdAt: new Date().toISOString(), ...entry };
+          inboxRecords.push(rec);
+          return { ok: true, id: rec.id, origin: rec.origin, client: rec.client };
+        },
+        async appendProposal(entry) {
+          const rec = { id: `inb-${inboxRecords.length + 1}`, createdAt: new Date().toISOString(), ...entry };
+          inboxRecords.push(rec);
+          return { ok: true, id: rec.id, op: rec.op, origin: rec.origin, client: rec.client };
+        },
+      },
+      cloudInboxSearcher: async (q) =>
+        inboxRecords.filter((r) => String(r.text || r.content || "").includes(q)),
+    });
+
+    const cNote = parseJsonResult(
+      await cloudCore.callTool("memory_note", { text: "云端独有关键词量子风铃结论" })
+    );
+    assert.equal(cNote.ok, true);
+    assert.equal(cNote.origin, "cloud");
+    assert.equal(cNote.client, "gemini-web");
+
+    const cProp = parseJsonResult(
+      await cloudCore.callTool("memory_correct", {
+        topic: topicA,
+        newText: "提案：改为 10 分钟同步",
+        reason: "cloud test",
+      })
+    );
+    assert.equal(cProp.ok, true);
+    assert.equal(cProp.op, "correct_proposal");
+    assert.equal(cProp.origin, "cloud");
+
+    const cDreamBlocked = parseJsonResult(
+      await cloudCore.callTool("memory_write", { op: "append", topic: topicA, text: "no" })
+    );
+    assert.equal(cDreamBlocked.ok, false);
+    assert.equal(cDreamBlocked.code, "CLOUD_DREAM_DISABLED");
+
+    // Cloud search merges unsynced inbox even when mirror has 0 hits
+    const cSearch = await cloudCore.callTool("memory_search", { query: "量子风铃" });
+    assert.match(cSearch.text, /云端待同步笔记/);
+    assert.match(cSearch.text, /\[cloud:gemini-web\]/);
+    assert.match(cSearch.text, /量子风铃/);
+
+    // session_search on cloud returns clear local-only notice
+    const cSess = await cloudCore.callTool("session_search", { query: "test" });
+    assert.match(cSess.text, /仅在本机宿主可用/);
+  });
+
+  await runTest("T5: openMemoryStore(readonly: true) serves reads and fail-closes direct writes", async () => {
+    const roStore = await openMemoryStore({ dbPath, readonly: true });
+    try {
+      const roCore = createMemoryCore({ storeContext: roStore, mode: "cloud" });
+      const sRes = await roCore.callTool("memory_search", { query: "memory-core" });
+      assert.match(sRes.text, /核心解耦架构验证/);
+      assert.throws(() => roStore.runWrite(() => {}), /READONLY_MIRROR|readonly/i);
+    } finally {
+      roStore.close();
+    }
+  });
+} finally {
+  storeCtx.close();
+  fs.rmSync(tmpRoot, { recursive: true, force: true });
+}
+
+console.log(`\nSummary: ${passed} PASS, ${failed} FAIL`);
+if (failed > 0) process.exit(1);
