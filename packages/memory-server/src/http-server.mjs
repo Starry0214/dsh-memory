@@ -1,6 +1,11 @@
+import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { createMemoryCore, createCloudAuth, createEnvSearchEnhancers } from "../../memory-core/src/index.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const UI_INDEX_PATH = path.resolve(__dirname, "..", "ui", "index.html");
 import { CloudInboxStore } from "./cloud-inbox.mjs";
 import { loadTokenRegistry } from "./token-auth.mjs";
 import { MirrorManager } from "./mirror-mgr.mjs";
@@ -46,6 +51,20 @@ export function createHttpMemoryServer(opts = {}) {
       const urlObj = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
       const pathname = urlObj.pathname;
       const method = (req.method || "GET").toUpperCase();
+
+      // Public Roman Control Panel UI (no memory data embedded; client authenticates with Bearer token)
+      if (method === "GET" && (pathname === "/" || pathname === "/ui" || pathname === "/ui/")) {
+        if (fs.existsSync(UI_INDEX_PATH)) {
+          const html = fs.readFileSync(UI_INDEX_PATH, "utf8");
+          res.writeHead(200, {
+            "Content-Type": "text/html; charset=utf-8",
+            "Content-Length": Buffer.byteLength(html),
+            "Cache-Control": "no-cache",
+          });
+          res.end(html);
+          return;
+        }
+      }
 
       // Public health endpoint (no sensitive content exposed)
       if (method === "GET" && pathname === "/api/health") {
@@ -122,6 +141,7 @@ export function createHttpMemoryServer(opts = {}) {
           inbox,
           mirror,
           tokenRegistry,
+          enhancers,
         });
       }
 

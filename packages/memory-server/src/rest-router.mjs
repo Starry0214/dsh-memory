@@ -1,5 +1,10 @@
 import zlib from "node:zlib";
-import { createCloudAuth } from "../../memory-core/src/index.mjs";
+import {
+  createCloudAuth,
+  buildBootstrapPayload,
+  collectSupersedeCounts,
+  topicDbTriggers,
+} from "../../memory-core/src/index.mjs";
 
 const MAX_JSON_BODY_BYTES = 1024 * 1024; // 1MB for normal JSON APIs
 const MAX_MIRROR_BODY_BYTES = 128 * 1024 * 1024; // 128MB for mirror upload
@@ -63,7 +68,13 @@ function respondToolOutput(res, format, toolOut) {
   }
 }
 
-export async function handleRestRequest(req, res, urlObj, identity, { core, inbox, mirror, tokenRegistry }) {
+export async function handleRestRequest(
+  req,
+  res,
+  urlObj,
+  identity,
+  { core, inbox, mirror, tokenRegistry, enhancers }
+) {
   const pathname = urlObj.pathname;
   const method = (req.method || "GET").toUpperCase();
   const format = urlObj.searchParams.get("format") || "json";
@@ -76,6 +87,162 @@ export async function handleRestRequest(req, res, urlObj, identity, { core, inbo
       return true;
     }
     return false;
+  }
+
+  // ── PANEL STRUCTURED APIs (authenticated, read-only views) ───────────────
+  if (method === "GET" && pathname === "/api/panel/overview") {
+    const mMeta = mirror.getMeta();
+    const iStats = inbox.stats();
+    const ready = await ensureMirrorReady();
+    let topicStats = {
+      total: 0,
+      sentences: 0,
+      chars: 0,
+      byState: { active: 0, draft: 0, dormant: 0, needs_review: 0, archived: 0 },
+      recentTopics: [],
+    };
+    if (ready) {
+      const ctx = await mirror.getStoreContext();
+      const all = ctx.store.topics() || [];
+      topicStats.total = all.length;
+      for (const t of all) {
+        const st = String(t.state || "draft");
+        topicStats.byState[st] = (topicStats.byState[st] || 0) + 1;
+        topicStats.sentences += Number(t.sentences || 0);
+        topicStats.chars += Number(t.chars || 0);
+      }
+      topicStats.recentTopics = all
+        .filter((t) => t.state !== "archived")
+        .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+        .slice(0, 8)
+        .map((t) => ({
+          id: t.id,
+          name: t.name,
+          state: t.state,
+          sentences: Number(t.sentences || 0),
+          chars: Number(t.chars || 0),
+          updatedAt: t.updatedAt || 0,
+        }));
+    }
+    return sendJson(res, 200, {
+      ok: true,
+      version: "5.1.0",
+      identity: {
+        tokenId: identity.tokenId,
+        role: identity.role,
+        client: identity.client,
+        canWriteInbox: identity.role === "cloud_agent",
+      },
+      mirror: mMeta,
+      topics: topicStats,
+      inbox: iStats,
+      enhancers: (enhancers && enhancers.enabledFlags) || {
+        embedding: false,
+        rerank: false,
+        zeroHitRewrite: false,
+      },
+    });
+  }
+
+  if (method === "GET" && pathname === "/api/panel/topics") {
+    const ready = await ensureMirrorReady();
+    if (!ready) {
+      return sendJson(res, 200, { ok: true, mirrorReady: false, total: 0, items: [] });
+    }
+    const ctx = await mirror.getStoreContext();
+    const q = String(urlObj.searchParams.get("q") || "").trim().toLowerCase();
+    const stateFilter = String(urlObj.searchParams.get("state") || "all").trim();
+    const offset = Math.max(0, Number(urlObj.searchParams.get("offset") || 0) || 0);
+    const limit = Math.min(200, Math.max(1, Number(urlObj.searchParams.get("limit") || 50) || 50));
+
+    let rows = ctx.store.topics() || [];
+    if (stateFilter && stateFilter !== "all") {
+      rows = rows.filter((t) => String(t.state || "") === stateFilter);
+    }
+    if (q) {
+      rows = rows.filter((t) => {
+        const hay = [t.id, t.name, ...(t.aliases || []), ...topicDbTriggers(t)].join(" ").toLowerCase();
+        return hay.includes(q);
+      });
+    }
+    rows.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0) || (a.id < b.id ? -1 : 1));
+    const total = rows.length;
+    const page = rows.slice(offset, offset + limit).map((t) => ({
+      id: t.id,
+      name: t.name,
+      state: t.state,
+      sentences: Number(t.sentences || 0),
+      chars: Number(t.chars || 0),
+      triggers: topicDbTriggers(t).slice(0, 6),
+      updatedAt: t.updatedAt || 0,
+      parentId: t.parentId || null,
+    }));
+    return sendJson(res, 200, { ok: true, mirrorReady: true, total, offset, limit, items: page });
+  }
+
+  if (method === "GET" && pathname.startsWith("/api/panel/topic/")) {
+    const ready = await ensureMirrorReady();
+    if (!ready) {
+      return sendJson(res, 503, { ok: false, code: "MIRROR_NOT_READY", message: "云端镜像尚未初始化" });
+    }
+    const topicRef = decodeURIComponent(pathname.slice("/api/panel/topic/".length)).trim();
+    const offset = Math.max(0, Number(urlObj.searchParams.get("offset") || 0) || 0);
+    const limit = Math.min(300, Math.max(1, Number(urlObj.searchParams.get("limit") || 120) || 120));
+    const ctx = await mirror.getStoreContext();
+    const t = ctx.store.readTopic(topicRef);
+    const supCounts = collectSupersedeCounts(ctx.store, t.id);
+    const allSents = Array.isArray(t.sentences) ? t.sentences : [];
+    const pageSents = allSents.slice(offset, offset + limit).map((s) => ({
+      id: s.id,
+      text: s.text,
+      src: s.src || "",
+      createdAt: Number(s.createdAt) || 0,
+      updatedAt: Number(s.updatedAt) || 0,
+      supersedeCount: supCounts.get(Number(s.id)) || 0,
+    }));
+    return sendJson(res, 200, {
+      ok: true,
+      topic: {
+        id: t.id,
+        name: t.name,
+        state: t.state,
+        chars: Number(t.chars || 0),
+        totalSentences: allSents.length,
+        triggers: Array.isArray(t.triggers) ? t.triggers : [],
+        aliases: Array.isArray(t.aliases) ? t.aliases : [],
+        updatedAt: Number(t.updatedAt) || 0,
+      },
+      offset,
+      limit,
+      hasMore: offset + pageSents.length < allSents.length,
+      sentences: pageSents,
+    });
+  }
+
+  if (method === "GET" && pathname === "/api/panel/inbox") {
+    const status = String(urlObj.searchParams.get("status") || "all");
+    const client = String(urlObj.searchParams.get("client") || "");
+    const limit = Number(urlObj.searchParams.get("limit") || 100);
+    const items = inbox.listAll({ status, client, limit });
+    return sendJson(res, 200, { ok: true, stats: inbox.stats(), items });
+  }
+
+  if (method === "GET" && pathname === "/api/panel/bootstrap") {
+    const ready = await ensureMirrorReady();
+    const ctx = ready ? await mirror.getStoreContext() : null;
+    const bp = buildBootstrapPayload({
+      store: ctx ? ctx.store : null,
+      stableBundle: mirror.getStableBundle(),
+      includeRegistry: true,
+    });
+    return sendJson(res, 200, {
+      ok: true,
+      mirrorReady: ready,
+      globalMd: bp.globalMd,
+      indexMd: bp.indexMd,
+      registryText: bp.registryText,
+      budgets: { global: 3000, index: 2000, registry: 1500 },
+    });
   }
 
   // ── SYNC ENDPOINTS (sync_daemon ONLY) ────────────────────────────────────

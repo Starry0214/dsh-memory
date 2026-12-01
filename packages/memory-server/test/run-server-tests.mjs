@@ -340,6 +340,51 @@ try {
     assert.equal(responses[1].result.tools.length, 17);
     assert.match(responses[2].result.content[0].text, /青鸾二号已上线/);
   });
+
+  await runTest("T6: Roman Control Panel UI (/) and /api/panel/* structured APIs", async () => {
+    const uiResp = await fetch(`${baseUrl}/`);
+    assert.equal(uiResp.status, 200);
+    assert.match(uiResp.headers.get("content-type") || "", /text\/html/i);
+    const html = await uiResp.text();
+    assert.match(html, /TABULARIUM/);
+    assert.match(html, /总览大殿/);
+
+    // Panel APIs require auth
+    const unauthOv = await fetch(`${baseUrl}/api/panel/overview`);
+    assert.equal(unauthOv.status, 401);
+
+    const ov = await fetch(`${baseUrl}/api/panel/overview`, {
+      headers: { Authorization: `Bearer ${TOK_GEMINI}` },
+    }).then((r) => r.json());
+    assert.equal(ov.ok, true);
+    assert.equal(ov.identity.client, "gemini-web");
+    assert.equal(ov.identity.canWriteInbox, true);
+    assert.ok(ov.topics.total >= 1);
+
+    const topics = await fetch(`${baseUrl}/api/panel/topics?q=${encodeURIComponent("云端记忆")}`, {
+      headers: { Authorization: `Bearer ${TOK_GEMINI}` },
+    }).then((r) => r.json());
+    assert.equal(topics.ok, true);
+    assert.ok(topics.items.length >= 1);
+
+    const detail = await fetch(`${baseUrl}/api/panel/topic/${encodeURIComponent(seededTopicId)}`, {
+      headers: { Authorization: `Bearer ${TOK_GEMINI}` },
+    }).then((r) => r.json());
+    assert.equal(detail.ok, true);
+    assert.ok(detail.sentences.length >= 2);
+
+    const inboxData = await fetch(`${baseUrl}/api/panel/inbox?status=all`, {
+      headers: { Authorization: `Bearer ${TOK_GEMINI}` },
+    }).then((r) => r.json());
+    assert.equal(inboxData.ok, true);
+    assert.ok(inboxData.items.length >= 2);
+
+    const bp = await fetch(`${baseUrl}/api/panel/bootstrap`, {
+      headers: { Authorization: `Bearer ${TOK_GEMINI}` },
+    }).then((r) => r.json());
+    assert.equal(bp.ok, true);
+    assert.match(bp.globalMd, /starry/);
+  });
 } finally {
   await app.close();
   seedCtx.close();

@@ -249,10 +249,60 @@ export class CloudInboxStore {
          FROM cloud_inbox`
       )
       .get();
+    const byClientRows = this.db
+      .prepare(
+        `SELECT client, COUNT(*) AS total,
+                SUM(CASE WHEN synced_at IS NULL THEN 1 ELSE 0 END) AS unsynced
+         FROM cloud_inbox
+         GROUP BY client
+         ORDER BY total DESC`
+      )
+      .all();
     return {
       total: Number((row && row.total) || 0),
       unsynced: Number((row && row.unsynced) || 0),
+      byClient: byClientRows.map((r) => ({
+        client: r.client,
+        total: Number(r.total || 0),
+        unsynced: Number(r.unsynced || 0),
+      })),
     };
+  }
+
+  listAll({ status = "all", client = "", limit = 100 } = {}) {
+    const cap = Math.max(1, Math.min(500, Number(limit) || 100));
+    const where = [];
+    const params = [];
+    if (status === "unsynced") where.push("synced_at IS NULL");
+    else if (status === "synced") where.push("synced_at IS NOT NULL");
+    if (client) {
+      where.push("client = ?");
+      params.push(String(client));
+    }
+    const sql =
+      `SELECT id, origin, client, token_id, op, workspace, topic_hint,
+              target_sentence_id, content, metadata_json, created_at,
+              synced_at, local_topic_id, local_sentence_id
+       FROM cloud_inbox` +
+      (where.length ? ` WHERE ${where.join(" AND ")}` : "") +
+      ` ORDER BY created_at DESC LIMIT ?`;
+    params.push(cap);
+    const rows = this.db.prepare(sql).all(...params);
+    return rows.map((r) => ({
+      id: r.id,
+      origin: r.origin,
+      client: r.client,
+      tokenId: r.token_id,
+      op: r.op,
+      workspace: r.workspace || "",
+      topicHint: r.topic_hint || "",
+      targetSentenceId: r.target_sentence_id,
+      content: r.content,
+      createdAt: r.created_at,
+      syncedAt: r.synced_at || null,
+      localTopicId: r.local_topic_id || null,
+      localSentenceId: r.local_sentence_id ?? null,
+    }));
   }
 
   close() {

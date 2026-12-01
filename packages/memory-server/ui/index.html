@@ -1,0 +1,1541 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TABULARIUM · DSH Memory Cloud</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@500;600;700&family=Noto+Serif+SC:wght@400;600;700&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --stone-bg: #f3ece0;
+      --stone-surface: #faf6ee;
+      --stone-card: #fffdf8;
+      --stone-elevated: #efe6d5;
+      --stone-border: #d9c8ae;
+      --stone-border-strong: #bfa886;
+      --ink-primary: #251d17;
+      --ink-secondary: #5a4939;
+      --ink-muted: #86735e;
+      --crimson: #7b1e26;
+      --crimson-dark: #5c131a;
+      --crimson-soft: rgba(123, 30, 38, 0.08);
+      --gold: #a97c2b;
+      --gold-bright: #c89b3c;
+      --gold-soft: rgba(169, 124, 43, 0.12);
+      --laurel: #2f5e41;
+      --laurel-soft: rgba(47, 94, 65, 0.11);
+      --amber: #9a5b13;
+      --amber-soft: rgba(154, 91, 19, 0.12);
+      --shadow-carved: 0 2px 10px rgba(37, 29, 23, 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.85);
+      --shadow-modal: 0 24px 60px rgba(37, 29, 23, 0.24);
+      --font-display: "Cinzel", "Noto Serif SC", Georgia, "Songti SC", serif;
+      --font-serif: "Noto Serif SC", Georgia, "Times New Roman", "Songti SC", serif;
+      --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      --radius: 6px;
+    }
+
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      min-height: 100vh;
+      color: var(--ink-primary);
+      background:
+        radial-gradient(circle at 18% 0%, rgba(200, 155, 60, 0.12), transparent 42%),
+        radial-gradient(circle at 86% 100%, rgba(123, 30, 38, 0.08), transparent 44%),
+        var(--stone-bg);
+      font-family: var(--font-sans);
+      font-size: 14px;
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    /* Classical engraved double frame */
+    .roman-frame {
+      background: var(--stone-card);
+      border: 1px solid var(--stone-border);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow-carved);
+      position: relative;
+    }
+    .roman-frame::after {
+      content: "";
+      position: absolute;
+      inset: 3px;
+      border: 1px solid rgba(191, 168, 134, 0.35);
+      border-radius: calc(var(--radius) - 2px);
+      pointer-events: none;
+    }
+
+    /* Top cornice header */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 30;
+      background: linear-gradient(180deg, #faf5eb 0%, #f1e8d8 100%);
+      border-bottom: 2px solid var(--gold);
+      box-shadow: 0 3px 14px rgba(37, 29, 23, 0.08);
+    }
+    .topbar-inner {
+      max-width: 1440px;
+      margin: 0 auto;
+      padding: 12px 24px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+    }
+    .brand-emblem {
+      width: 40px;
+      height: 40px;
+      border-radius: 50%;
+      background: radial-gradient(circle at 35% 30%, #992933, var(--crimson-dark));
+      border: 2px solid var(--gold-bright);
+      display: grid;
+      place-items: center;
+      color: #f9e8be;
+      box-shadow: 0 2px 8px rgba(123, 30, 38, 0.3);
+      flex-shrink: 0;
+    }
+    .brand-title {
+      font-family: var(--font-display);
+      font-size: 18px;
+      font-weight: 700;
+      letter-spacing: 0.14em;
+      color: var(--ink-primary);
+      line-height: 1.15;
+    }
+    .brand-sub {
+      font-family: var(--font-serif);
+      font-size: 12px;
+      color: var(--ink-muted);
+      letter-spacing: 0.06em;
+    }
+    .topbar-actions {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    /* Badges & Buttons */
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      border: 1px solid var(--stone-border-strong);
+      background: var(--stone-surface);
+      color: var(--ink-secondary);
+      white-space: nowrap;
+    }
+    .pill-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--ink-muted);
+    }
+    .pill.ok { border-color: rgba(47, 94, 65, 0.35); background: var(--laurel-soft); color: var(--laurel); }
+    .pill.ok .pill-dot { background: var(--laurel); }
+    .pill.crimson { border-color: rgba(123, 30, 38, 0.32); background: var(--crimson-soft); color: var(--crimson); }
+    .pill.gold { border-color: rgba(169, 124, 43, 0.4); background: var(--gold-soft); color: var(--gold); }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 7px 14px;
+      border-radius: 4px;
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      border: 1px solid var(--stone-border-strong);
+      background: linear-gradient(180deg, #fffdf9 0%, #efe5d4 100%);
+      color: var(--ink-primary);
+      transition: all 0.16s ease;
+    }
+    .btn:hover { border-color: var(--gold); background: #fffbf2; }
+    .btn:active { transform: translateY(1px); }
+    .btn.primary {
+      background: linear-gradient(180deg, #8e242e 0%, var(--crimson-dark) 100%);
+      border-color: #4f0f15;
+      color: #fdf5e6;
+      box-shadow: 0 2px 6px rgba(123, 30, 38, 0.25);
+    }
+    .btn.primary:hover { background: linear-gradient(180deg, #9d2934 0%, #6a161e 100%); }
+    .btn.sm { padding: 4px 10px; font-size: 12px; }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+
+    /* Shell Layout */
+    .shell {
+      max-width: 1440px;
+      margin: 0 auto;
+      padding: 22px 24px 48px;
+      display: grid;
+      grid-template-columns: 236px 1fr;
+      gap: 22px;
+      align-items: start;
+    }
+
+    /* Classical Column Sidebar */
+    .sidebar {
+      position: sticky;
+      top: 84px;
+      padding: 14px 10px;
+    }
+    .nav-header {
+      font-family: var(--font-display);
+      font-size: 11px;
+      letter-spacing: 0.2em;
+      color: var(--gold);
+      text-align: center;
+      padding: 4px 8px 12px;
+      border-bottom: 1px solid var(--stone-border);
+      margin-bottom: 10px;
+    }
+    .nav-item {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 10px 12px;
+      margin-bottom: 4px;
+      border: 1px solid transparent;
+      border-radius: 4px;
+      background: transparent;
+      color: var(--ink-secondary);
+      cursor: pointer;
+      text-align: left;
+      transition: all 0.15s ease;
+      font-size: 13.5px;
+    }
+    .nav-item:hover {
+      background: var(--stone-elevated);
+      color: var(--ink-primary);
+    }
+    .nav-item.active {
+      background: linear-gradient(90deg, rgba(123, 30, 38, 0.11), rgba(200, 155, 60, 0.08));
+      border-color: rgba(169, 124, 43, 0.45);
+      border-left: 3px solid var(--crimson);
+      color: var(--crimson-dark);
+      font-weight: 600;
+    }
+    .nav-num {
+      font-family: var(--font-display);
+      font-size: 12px;
+      width: 24px;
+      color: var(--gold);
+      font-weight: 700;
+      text-align: center;
+      flex-shrink: 0;
+    }
+    .nav-item.active .nav-num { color: var(--crimson); }
+    .nav-sub {
+      display: block;
+      font-family: var(--font-display);
+      font-size: 9.5px;
+      letter-spacing: 0.12em;
+      color: var(--ink-muted);
+      font-weight: 500;
+    }
+    .sidebar-footer {
+      margin-top: 14px;
+      padding-top: 12px;
+      border-top: 1px solid var(--stone-border);
+      text-align: center;
+      font-family: var(--font-serif);
+      font-size: 11.5px;
+      color: var(--ink-muted);
+    }
+
+    /* Main content area */
+    .main { min-width: 0; }
+    .section { display: none; animation: fadeIn 0.2s ease; }
+    .section.active { display: block; }
+    @keyframes fadeIn {
+      from { opacity: 0; transform: translateY(4px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+
+    .section-head {
+      display: flex;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 16px;
+      margin-bottom: 18px;
+      padding-bottom: 12px;
+      border-bottom: 1px solid var(--stone-border);
+    }
+    .section-kicker {
+      font-family: var(--font-display);
+      font-size: 11px;
+      letter-spacing: 0.22em;
+      color: var(--gold);
+      text-transform: uppercase;
+    }
+    .section-title {
+      margin: 2px 0 0;
+      font-family: var(--font-serif);
+      font-size: 22px;
+      font-weight: 700;
+      color: var(--ink-primary);
+    }
+
+    /* Stat Grid */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 14px;
+      margin-bottom: 18px;
+    }
+    .kpi-card {
+      padding: 16px 18px;
+    }
+    .kpi-label {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 12px;
+      color: var(--ink-muted);
+      margin-bottom: 6px;
+    }
+    .kpi-roman {
+      font-family: var(--font-display);
+      color: var(--gold);
+      font-weight: 700;
+      font-size: 11px;
+    }
+    .kpi-value {
+      font-family: var(--font-display);
+      font-size: 26px;
+      font-weight: 700;
+      color: var(--ink-primary);
+      line-height: 1.2;
+    }
+    .kpi-meta {
+      margin-top: 6px;
+      font-size: 12px;
+      color: var(--ink-secondary);
+    }
+
+    /* Two-column panels */
+    .grid-2 {
+      display: grid;
+      grid-template-columns: 1.25fr 1fr;
+      gap: 16px;
+      margin-bottom: 18px;
+    }
+    .card { padding: 18px 20px; margin-bottom: 16px; }
+    .card-title {
+      margin: 0 0 12px;
+      font-family: var(--font-serif);
+      font-size: 15px;
+      font-weight: 700;
+      color: var(--ink-primary);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding-bottom: 8px;
+      border-bottom: 1px dashed var(--stone-border);
+    }
+
+    /* State distribution bar */
+    .state-bar {
+      display: flex;
+      height: 12px;
+      border-radius: 999px;
+      overflow: hidden;
+      background: var(--stone-elevated);
+      border: 1px solid var(--stone-border);
+      margin: 10px 0 12px;
+    }
+    .state-seg { height: 100%; transition: width 0.3s ease; }
+    .seg-active { background: var(--laurel); }
+    .seg-draft { background: var(--gold-bright); }
+    .seg-dormant { background: #8e7c66; }
+    .seg-needs_review { background: var(--crimson); }
+    .seg-archived { background: #c9bca7; }
+    .legend {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      font-size: 12px;
+      color: var(--ink-secondary);
+    }
+    .legend-item { display: inline-flex; align-items: center; gap: 6px; }
+    .legend-dot { width: 9px; height: 9px; border-radius: 2px; }
+
+    /* Enhancer tiles */
+    .enhancer-list { display: grid; gap: 10px; }
+    .enhancer-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 10px 12px;
+      background: var(--stone-surface);
+      border: 1px solid var(--stone-border);
+      border-radius: 4px;
+    }
+    .enhancer-name { font-weight: 600; font-size: 13px; color: var(--ink-primary); }
+    .enhancer-desc { font-size: 12px; color: var(--ink-muted); }
+
+    /* Form Controls */
+    .input, .select, .textarea {
+      width: 100%;
+      padding: 8px 12px;
+      border: 1px solid var(--stone-border-strong);
+      border-radius: 4px;
+      background: #fffefb;
+      color: var(--ink-primary);
+      font-family: inherit;
+      font-size: 13.5px;
+      outline: none;
+      transition: border-color 0.15s;
+    }
+    .input:focus, .select:focus, .textarea:focus {
+      border-color: var(--crimson);
+      box-shadow: 0 0 0 2px rgba(123, 30, 38, 0.12);
+    }
+    .textarea { min-height: 92px; resize: vertical; }
+
+    .search-bar {
+      display: flex;
+      gap: 10px;
+      align-items: center;
+      margin-bottom: 14px;
+      flex-wrap: wrap;
+    }
+    .search-bar .input { flex: 1; min-width: 240px; }
+
+    /* Result / Codex styling */
+    .result-pre {
+      background: var(--stone-surface);
+      border: 1px solid var(--stone-border);
+      border-radius: 4px;
+      padding: 16px;
+      white-space: pre-wrap;
+      word-break: break-word;
+      font-family: var(--font-mono);
+      font-size: 12.8px;
+      line-height: 1.65;
+      color: var(--ink-primary);
+      max-height: 620px;
+      overflow: auto;
+    }
+
+    /* Codex split view */
+    .codex-grid {
+      display: grid;
+      grid-template-columns: 360px 1fr;
+      gap: 16px;
+      align-items: start;
+    }
+    .topic-list {
+      max-height: 640px;
+      overflow-y: auto;
+      display: grid;
+      gap: 6px;
+      padding-right: 4px;
+    }
+    .topic-row {
+      padding: 10px 12px;
+      border: 1px solid var(--stone-border);
+      border-radius: 4px;
+      background: var(--stone-surface);
+      cursor: pointer;
+      transition: all 0.14s ease;
+    }
+    .topic-row:hover { border-color: var(--gold); background: #fffdf8; }
+    .topic-row.selected {
+      border-color: var(--crimson);
+      background: var(--crimson-soft);
+    }
+    .topic-row-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 3px;
+    }
+    .topic-id {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      font-weight: 700;
+      color: var(--crimson);
+    }
+    .topic-name {
+      font-weight: 600;
+      font-size: 13.5px;
+      color: var(--ink-primary);
+      word-break: break-word;
+    }
+    .topic-meta {
+      font-size: 11.5px;
+      color: var(--ink-muted);
+      margin-top: 4px;
+    }
+
+    /* Sentence cards in Reader */
+    .sentence-list { display: grid; gap: 8px; margin-top: 12px; }
+    .sentence-item {
+      padding: 10px 12px;
+      background: var(--stone-surface);
+      border: 1px solid var(--stone-border);
+      border-left: 3px solid var(--gold);
+      border-radius: 4px;
+    }
+    .sentence-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 4px;
+      font-size: 11.5px;
+      color: var(--ink-muted);
+    }
+    .sentence-text {
+      font-size: 13.5px;
+      color: var(--ink-primary);
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    /* Inbox list */
+    .inbox-list { display: grid; gap: 10px; }
+    .inbox-item {
+      padding: 12px 14px;
+      border: 1px solid var(--stone-border);
+      border-radius: 4px;
+      background: var(--stone-surface);
+    }
+    .inbox-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-bottom: 6px;
+    }
+
+    /* Tabs */
+    .tabs {
+      display: flex;
+      gap: 6px;
+      border-bottom: 1px solid var(--stone-border);
+      margin-bottom: 14px;
+      flex-wrap: wrap;
+    }
+    .tab-btn {
+      padding: 7px 14px;
+      background: transparent;
+      border: 1px solid transparent;
+      border-bottom: 2px solid transparent;
+      cursor: pointer;
+      font-size: 13px;
+      color: var(--ink-secondary);
+      font-weight: 500;
+    }
+    .tab-btn.active {
+      color: var(--crimson);
+      border-bottom-color: var(--crimson);
+      font-weight: 700;
+    }
+
+    /* Budget progress */
+    .progress-wrap {
+      height: 8px;
+      background: var(--stone-elevated);
+      border-radius: 999px;
+      overflow: hidden;
+      border: 1px solid var(--stone-border);
+      margin: 6px 0 12px;
+    }
+    .progress-fill {
+      height: 100%;
+      background: linear-gradient(90deg, var(--gold), var(--crimson));
+      transition: width 0.25s ease;
+    }
+
+    /* Code block */
+    .code-box {
+      position: relative;
+      background: #231c17;
+      color: #f4ebd8;
+      border-radius: 4px;
+      padding: 14px 16px;
+      font-family: var(--font-mono);
+      font-size: 12.2px;
+      line-height: 1.6;
+      overflow-x: auto;
+      white-space: pre;
+      border: 1px solid var(--gold);
+    }
+
+    /* Auth Gate Modal */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 100;
+      background: rgba(31, 23, 18, 0.62);
+      backdrop-filter: blur(4px);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+    }
+    .modal-backdrop.hidden { display: none; }
+    .modal-card {
+      width: 100%;
+      max-width: 460px;
+      padding: 28px 28px 24px;
+      box-shadow: var(--shadow-modal);
+      text-align: center;
+    }
+    .modal-crest {
+      width: 56px;
+      height: 56px;
+      margin: 0 auto 12px;
+      border-radius: 50%;
+      background: radial-gradient(circle at 35% 30%, #992933, var(--crimson-dark));
+      border: 2px solid var(--gold-bright);
+      color: #f8e5b5;
+      display: grid;
+      place-items: center;
+    }
+    .modal-title {
+      font-family: var(--font-display);
+      font-size: 20px;
+      letter-spacing: 0.14em;
+      margin: 0 0 6px;
+    }
+    .modal-desc {
+      font-size: 13px;
+      color: var(--ink-secondary);
+      margin: 0 0 18px;
+    }
+
+    /* Toast */
+    .toast {
+      position: fixed;
+      right: 22px;
+      bottom: 22px;
+      z-index: 120;
+      padding: 10px 16px;
+      border-radius: 4px;
+      background: var(--ink-primary);
+      color: #f9f1e2;
+      border: 1px solid var(--gold-bright);
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25);
+      font-size: 13px;
+      opacity: 0;
+      transform: translateY(10px);
+      pointer-events: none;
+      transition: all 0.2s ease;
+    }
+    .toast.show { opacity: 1; transform: translateY(0); }
+
+    .muted { color: var(--ink-muted); font-size: 12.5px; }
+    .row-between { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+    .mt-12 { margin-top: 12px; }
+    .mb-12 { margin-bottom: 12px; }
+
+    @media (max-width: 1080px) {
+      .shell { grid-template-columns: 1fr; }
+      .sidebar { position: static; display: flex; flex-wrap: wrap; gap: 6px; }
+      .nav-header, .sidebar-footer { display: none; }
+      .nav-item { width: auto; flex: 1 1 150px; margin-bottom: 0; }
+      .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .grid-2, .codex-grid { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <!-- Top Imperial Header -->
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-emblem" aria-hidden="true">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7">
+            <path d="M3 20h18M4 17h16M6 17V9M10 17V9M14 17V9M18 17V9M3 9l9-5 9 5H3z" />
+          </svg>
+        </div>
+        <div>
+          <div class="brand-title">TABULARIUM</div>
+          <div class="brand-sub">DSH Memory Cloud · 云端记忆中枢档案馆</div>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <span id="hdr-health-pill" class="pill"><span class="pill-dot"></span><span>检测中…</span></span>
+        <span id="hdr-role-pill" class="pill gold" style="display:none;"></span>
+        <button class="btn sm" id="btn-refresh-all">刷新全殿</button>
+        <button class="btn sm" id="btn-switch-token">更换令牌</button>
+      </div>
+    </div>
+  </header>
+
+  <!-- Main Shell -->
+  <div class="shell">
+    <aside class="sidebar roman-frame">
+      <div class="nav-header">SENATVS · MEMORIA</div>
+      <button class="nav-item active" data-tab="overview">
+        <span class="nav-num">I</span>
+        <span>总览大殿<span class="nav-sub">FORUM</span></span>
+      </button>
+      <button class="nav-item" data-tab="search">
+        <span class="nav-num">II</span>
+        <span>记忆检索<span class="nav-sub">SCRUTINIUM</span></span>
+      </button>
+      <button class="nav-item" data-tab="codex">
+        <span class="nav-num">III</span>
+        <span>典籍阅览<span class="nav-sub">CODEX</span></span>
+      </button>
+      <button class="nav-item" data-tab="inbox">
+        <span class="nav-num">IV</span>
+        <span>云端收件箱<span class="nav-sub">TABULA INBOX</span></span>
+      </button>
+      <button class="nav-item" data-tab="bootstrap">
+        <span class="nav-num">V</span>
+        <span>稳定层铭文<span class="nav-sub">INSCRIPTIONES</span></span>
+      </button>
+      <button class="nav-item" data-tab="connect">
+        <span class="nav-num">VI</span>
+        <span>接入与自检<span class="nav-sub">CONEXIO</span></span>
+      </button>
+      <div class="sidebar-footer">
+        本地为主 · 云端为辅<br />v5.1.0 Tabularium
+      </div>
+    </aside>
+
+    <main class="main">
+      <!-- I. OVERVIEW -->
+      <section id="sec-overview" class="section active">
+        <div class="section-head">
+          <div>
+            <div class="section-kicker">SECTION I · FORUM MEMORIAE</div>
+            <h1 class="section-title">总览大殿</h1>
+          </div>
+          <span class="muted" id="ov-updated-at">上次同步：—</span>
+        </div>
+
+        <div class="kpi-grid">
+          <div class="roman-frame kpi-card">
+            <div class="kpi-label"><span>主库镜像体积</span><span class="kpi-roman">I</span></div>
+            <div class="kpi-value" id="kpi-mirror-mb">—</div>
+            <div class="kpi-meta" id="kpi-mirror-state">等待加载</div>
+          </div>
+          <div class="roman-frame kpi-card">
+            <div class="kpi-label"><span>典籍主题总数</span><span class="kpi-roman">II</span></div>
+            <div class="kpi-value" id="kpi-topics-total">—</div>
+            <div class="kpi-meta" id="kpi-topics-active">active —</div>
+          </div>
+          <div class="roman-frame kpi-card">
+            <div class="kpi-label"><span>累计句数 / 字数</span><span class="kpi-roman">III</span></div>
+            <div class="kpi-value" id="kpi-sentences">—</div>
+            <div class="kpi-meta" id="kpi-chars">— 字</div>
+          </div>
+          <div class="roman-frame kpi-card">
+            <div class="kpi-label"><span>云端收件箱</span><span class="kpi-roman">IV</span></div>
+            <div class="kpi-value" id="kpi-inbox-unsynced">—</div>
+            <div class="kpi-meta" id="kpi-inbox-total">待同步 / 累计 —</div>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="roman-frame card">
+            <div class="card-title">
+              <span>主题状态分布</span>
+              <span class="muted" id="ov-state-summary"></span>
+            </div>
+            <div class="state-bar" id="ov-state-bar"></div>
+            <div class="legend" id="ov-state-legend"></div>
+
+            <div class="card-title mt-12">
+              <span>最近更新典籍</span>
+              <button class="btn sm" onclick="switchTab('codex')">全部典籍 →</button>
+            </div>
+            <div id="ov-recent-topics" class="topic-list" style="max-height:280px;"></div>
+          </div>
+
+          <div class="roman-frame card">
+            <div class="card-title">
+              <span>云端检索增强（3 项）</span>
+              <span class="pill gold" id="ov-enhancer-count">0 / 3 已开</span>
+            </div>
+            <div class="enhancer-list" id="ov-enhancer-list"></div>
+
+            <div class="card-title mt-12">
+              <span>收件箱来源分布（origin=cloud）</span>
+              <button class="btn sm" onclick="switchTab('inbox')">管理收件箱 →</button>
+            </div>
+            <div id="ov-inbox-clients" class="muted">暂无云端写入记录</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- II. SEARCH -->
+      <section id="sec-search" class="section">
+        <div class="section-head">
+          <div>
+            <div class="section-kicker">SECTION II · SCRUTINIUM</div>
+            <h1 class="section-title">记忆检索</h1>
+          </div>
+          <span class="muted" id="search-latency">合并检索：mirror.db + cloud_inbox.db</span>
+        </div>
+
+        <div class="roman-frame card">
+          <div class="search-bar">
+            <input id="search-input" class="input" placeholder="输入 1–3 个具体关键词（如：机器管、107、记忆插件、信用分）…" />
+            <select id="search-mode" class="select" style="width:150px;">
+              <option value="brief">Brief 精简档</option>
+              <option value="detail">Detail 全量档</option>
+            </select>
+            <button id="btn-do-search" class="btn primary">检索记忆</button>
+          </div>
+          <div id="search-quick-topics" class="mb-12" style="display:flex;gap:6px;flex-wrap:wrap;"></div>
+          <div id="search-output" class="result-pre">输入关键词并点击「检索记忆」，即可同时检索云端镜像主库与未同步的云端收件箱笔记。</div>
+        </div>
+      </section>
+
+      <!-- III. CODEX -->
+      <section id="sec-codex" class="section">
+        <div class="section-head">
+          <div>
+            <div class="section-kicker">SECTION III · CODEX TOPICORUM</div>
+            <h1 class="section-title">典籍阅览</h1>
+          </div>
+          <span class="muted" id="codex-count">共 — 个主题</span>
+        </div>
+
+        <div class="codex-grid">
+          <div class="roman-frame card" style="padding:14px;">
+            <div class="search-bar" style="margin-bottom:10px;">
+              <input id="codex-filter" class="input" placeholder="按主题名 / ID / trigger 筛选…" />
+            </div>
+            <div class="row-between mb-12">
+              <select id="codex-state" class="select" style="width:160px;">
+                <option value="all">全部状态</option>
+                <option value="active">active（活跃）</option>
+                <option value="draft">draft（待转正）</option>
+                <option value="dormant">dormant（休眠）</option>
+                <option value="needs_review">needs_review（待裁决）</option>
+                <option value="archived">archived（已归档）</option>
+              </select>
+              <div style="display:flex;gap:6px;">
+                <button class="btn sm" id="codex-prev">上一页</button>
+                <button class="btn sm" id="codex-next">下一页</button>
+              </div>
+            </div>
+            <div id="codex-list" class="topic-list"></div>
+          </div>
+
+          <div class="roman-frame card" id="codex-reader">
+            <div class="muted" style="padding:40px 10px;text-align:center;">
+              请从左侧目录选择一部典籍主题，即可在此展开逐句精读。
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- IV. CLOUD INBOX -->
+      <section id="sec-inbox" class="section">
+        <div class="section-head">
+          <div>
+            <div class="section-kicker">SECTION IV · TABULA INBOX</div>
+            <h1 class="section-title">云端收件箱</h1>
+          </div>
+          <span class="muted">所有云端写入均自动打标 origin=cloud，待本机 cloud-sync 回流</span>
+        </div>
+
+        <div class="grid-2">
+          <div class="roman-frame card">
+            <div class="card-title">
+              <span>云端记录流水</span>
+              <div style="display:flex;gap:6px;">
+                <select id="inbox-status-filter" class="select" style="width:120px;padding:4px 8px;font-size:12px;">
+                  <option value="all">全部状态</option>
+                  <option value="unsynced">仅待同步</option>
+                  <option value="synced">仅已同步</option>
+                </select>
+                <button class="btn sm" id="btn-reload-inbox">刷新</button>
+              </div>
+            </div>
+            <div id="inbox-list" class="inbox-list"></div>
+          </div>
+
+          <div class="roman-frame card">
+            <div class="card-title">
+              <span>镌刻新记录（直写 cloud_inbox）</span>
+              <span class="pill crimson" id="inbox-write-badge">检查权限中</span>
+            </div>
+            <div class="tabs">
+              <button class="tab-btn active" data-inbox-form="note">记一笔笔记</button>
+              <button class="tab-btn" data-inbox-form="proposal">提修订/作废提案</button>
+            </div>
+
+            <form id="form-note">
+              <div class="mb-12">
+                <label class="muted">主题提示（可选）</label>
+                <input id="note-topic-hint" class="input" placeholder="如：插件解耦 / 机器管" />
+              </div>
+              <div class="mb-12">
+                <label class="muted">正文内容（单条上限 2000 字，自动附带 origin=cloud）</label>
+                <textarea id="note-text" class="textarea" placeholder="记下结论、用户原话、精确命令或待办…"></textarea>
+              </div>
+              <button type="submit" class="btn primary" id="btn-submit-note">镌刻入箱</button>
+            </form>
+
+            <form id="form-proposal" style="display:none;">
+              <div class="mb-12">
+                <label class="muted">提案类型</label>
+                <select id="prop-op" class="select">
+                  <option value="correct_proposal">纠错提案（correct_proposal）</option>
+                  <option value="forget_proposal">作废提案（forget_proposal）</option>
+                </select>
+              </div>
+              <div class="mb-12">
+                <label class="muted">关联主题 ID 或名称</label>
+                <input id="prop-topic" class="input" placeholder="如：T-0263 或 记忆插件" />
+              </div>
+              <div class="mb-12">
+                <label class="muted">修订内容 / 作废说明（回流本机后落入待 Dream 审核）</label>
+                <textarea id="prop-content" class="textarea" placeholder="说明新结论或需作废的旧句…"></textarea>
+              </div>
+              <button type="submit" class="btn primary" id="btn-submit-prop">提交提案</button>
+            </form>
+          </div>
+        </div>
+      </section>
+
+      <!-- V. BOOTSTRAP / STABLE LAYER -->
+      <section id="sec-bootstrap" class="section">
+        <div class="section-head">
+          <div>
+            <div class="section-kicker">SECTION V · INSCRIPTIONES STABILES</div>
+            <h1 class="section-title">稳定层铭文</h1>
+          </div>
+          <button class="btn sm" id="btn-copy-bootstrap">复制当前页全文</button>
+        </div>
+
+        <div class="roman-frame card">
+          <div class="tabs">
+            <button class="tab-btn active" data-bp="globalMd">global.md · 全局稳定记忆</button>
+            <button class="tab-btn" data-bp="indexMd">index.md · 记忆索引</button>
+            <button class="tab-btn" data-bp="registryText">主题注册表切片</button>
+          </div>
+          <div class="row-between">
+            <span class="muted" id="bp-budget-label">预算占用：—</span>
+          </div>
+          <div class="progress-wrap"><div class="progress-fill" id="bp-budget-bar" style="width:0%"></div></div>
+          <div id="bp-content" class="result-pre">加载中…</div>
+        </div>
+      </section>
+
+      <!-- VI. INTEGRATION & SELFCHECK -->
+      <section id="sec-connect" class="section">
+        <div class="section-head">
+          <div>
+            <div class="section-kicker">SECTION VI · CONEXIO &amp; PROBATIO</div>
+            <h1 class="section-title">接入典范与连通性自检</h1>
+          </div>
+          <button class="btn primary sm" id="btn-run-probe">运行连通性自检</button>
+        </div>
+
+        <div class="roman-frame card" id="probe-box" style="display:none;">
+          <div class="card-title"><span>端到端自检结果</span></div>
+          <div id="probe-results" class="enhancer-list"></div>
+        </div>
+
+        <div class="roman-frame card">
+          <div class="card-title">
+            <span>一、Gemini Web 任务模式（curl REST 直调）</span>
+            <button class="btn sm" onclick="copyCode('tpl-gemini')">复制模板</button>
+          </div>
+          <div class="code-box" id="tpl-gemini"></div>
+        </div>
+
+        <div class="roman-frame card">
+          <div class="card-title">
+            <span>二、远端 Streamable HTTP MCP 接入配置</span>
+            <button class="btn sm" onclick="copyCode('tpl-mcp')">复制模板</button>
+          </div>
+          <div class="code-box" id="tpl-mcp"></div>
+        </div>
+
+        <div class="roman-frame card">
+          <div class="card-title">
+            <span>三、本机 cloud-sync 同步命令</span>
+            <button class="btn sm" onclick="copyCode('tpl-sync')">复制模板</button>
+          </div>
+          <div class="code-box" id="tpl-sync"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Auth Gate Modal -->
+  <div id="auth-modal" class="modal-backdrop hidden">
+    <div class="roman-frame modal-card">
+      <div class="modal-crest">
+        <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7">
+          <path d="M12 2l3 5 5 1-3.5 4 1 5.5L12 15l-5.5 2.5 1-5.5L4 8l5-1 3-5z" />
+        </svg>
+      </div>
+      <h2 class="modal-title">TABULARIUM · 验印入殿</h2>
+      <p class="modal-desc">
+        请输入你的 Bearer Token（支持 <code>gemini-web</code> / <code>remote-mcp</code> / <code>viewer</code> 令牌）。令牌仅保存在当前浏览器本地。
+      </p>
+      <div class="mb-12">
+        <input id="auth-token-input" type="password" class="input" placeholder="粘贴 Bearer Token（如 dshm_gem_...）" />
+      </div>
+      <div id="auth-error" class="muted mb-12" style="color:var(--crimson);min-height:18px;"></div>
+      <button id="btn-auth-submit" class="btn primary" style="width:100%;padding:10px;">验证令牌并进入档案馆</button>
+    </div>
+  </div>
+
+  <div id="toast" class="toast"></div>
+
+  <script>
+    const STORAGE_KEY = "dsh_memory_cloud_token_v1";
+    const state = {
+      token: localStorage.getItem(STORAGE_KEY) || "",
+      overview: null,
+      codexOffset: 0,
+      codexLimit: 40,
+      codexTotal: 0,
+      selectedTopicId: null,
+      bootstrapData: null,
+      activeBpKey: "globalMd",
+    };
+
+    const $ = (sel) => document.querySelector(sel);
+    const $$ = (sel) => Array.from(document.querySelectorAll(sel));
+
+    function showToast(msg) {
+      const el = $("#toast");
+      el.textContent = msg;
+      el.classList.add("show");
+      clearTimeout(el._t);
+      el._t = setTimeout(() => el.classList.remove("show"), 2600);
+    }
+
+    function escHtml(s) {
+      return String(s == null ? "" : s)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    function fmtBytes(n) {
+      if (!n) return "0 B";
+      if (n >= 1024 * 1024) return (n / (1024 * 1024)).toFixed(2) + " MB";
+      if (n >= 1024) return (n / 1024).toFixed(1) + " KB";
+      return n + " B";
+    }
+
+    function fmtTime(val) {
+      if (!val) return "—";
+      const d = new Date(typeof val === "number" ? val : String(val));
+      if (Number.isNaN(d.getTime())) return String(val);
+      return d.toLocaleString("zh-CN", { hour12: false });
+    }
+
+    function fmtDate(val) {
+      if (!val) return "";
+      const d = new Date(typeof val === "number" ? val : String(val));
+      if (Number.isNaN(d.getTime())) return "";
+      const y = d.getFullYear();
+      const m = String(d.getMonth() + 1).padStart(2, "0");
+      const day = String(d.getDate()).padStart(2, "0");
+      return `${y}-${m}-${day}`;
+    }
+
+    async function apiFetch(url, opts = {}) {
+      const headers = { ...(opts.headers || {}) };
+      if (state.token) headers["Authorization"] = `Bearer ${state.token}`;
+      const resp = await fetch(url, { ...opts, headers });
+      if (resp.status === 401) {
+        openAuthModal("令牌无效或已过期，请重新输入。");
+        throw new Error("UNAUTHORIZED");
+      }
+      return resp;
+    }
+
+    function openAuthModal(errMsg = "") {
+      $("#auth-error").textContent = errMsg;
+      $("#auth-token-input").value = "";
+      $("#auth-modal").classList.remove("hidden");
+      setTimeout(() => $("#auth-token-input").focus(), 40);
+    }
+
+    function closeAuthModal() {
+      $("#auth-modal").classList.add("hidden");
+    }
+
+    window.switchTab = function switchTab(tabName) {
+      $$(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.tab === tabName));
+      $$(".section").forEach((s) => s.classList.toggle("active", s.id === `sec-${tabName}`));
+      if (tabName === "codex" && !$("#codex-list").children.length) loadCodexList();
+      if (tabName === "inbox") loadInbox();
+      if (tabName === "bootstrap" && !state.bootstrapData) loadBootstrap();
+      if (tabName === "connect") renderConnectTemplates();
+    };
+
+    $$(".nav-item").forEach((btn) => btn.addEventListener("click", () => switchTab(btn.dataset.tab)));
+
+    // ── Load Overview ──────────────────────────────────────────────────────
+    async function loadOverview() {
+      const resp = await apiFetch("/api/panel/overview");
+      const data = await resp.json();
+      if (!data.ok) throw new Error(data.message || "Overview failed");
+      state.overview = data;
+
+      // Header status
+      const hp = $("#hdr-health-pill");
+      hp.className = "pill ok";
+      hp.innerHTML = `<span class="pill-dot"></span><span>云端在线 · v${escHtml(data.version)}</span>`;
+      const rp = $("#hdr-role-pill");
+      rp.style.display = "inline-flex";
+      rp.textContent = `${data.identity.client} · ${data.identity.role}`;
+
+      $("#ov-updated-at").textContent = `镜像更新：${fmtTime(data.mirror.updatedAt)}`;
+      $("#kpi-mirror-mb").textContent = fmtBytes(data.mirror.bytes);
+      $("#kpi-mirror-state").textContent = data.mirror.hasMirror ? "只读镜像就绪" : "尚未推送首份镜像";
+      $("#kpi-topics-total").textContent = data.topics.total.toLocaleString();
+      $("#kpi-topics-active").textContent = `active ${data.topics.byState.active || 0} · draft ${data.topics.byState.draft || 0}`;
+      $("#kpi-sentences").textContent = data.topics.sentences.toLocaleString();
+      $("#kpi-chars").textContent = `${(data.topics.chars / 10000).toFixed(1)} 万字`;
+      $("#kpi-inbox-unsynced").textContent = String(data.inbox.unsynced || 0);
+      $("#kpi-inbox-total").textContent = `待同步 / 累计 ${data.inbox.total || 0} 条`;
+
+      // State distribution bar
+      const states = [
+        ["active", "活跃 active", "seg-active"],
+        ["draft", "待转正 draft", "seg-draft"],
+        ["dormant", "休眠 dormant", "seg-dormant"],
+        ["needs_review", "待裁决 review", "seg-needs_review"],
+        ["archived", "已归档 archived", "seg-archived"],
+      ];
+      const totalT = Math.max(1, data.topics.total);
+      $("#ov-state-bar").innerHTML = states
+        .map(([k, , cls]) => {
+          const pct = ((data.topics.byState[k] || 0) / totalT) * 100;
+          return pct > 0 ? `<div class="state-seg ${cls}" style="width:${pct.toFixed(2)}%" title="${k}: ${data.topics.byState[k]}"></div>` : "";
+        })
+        .join("");
+      $("#ov-state-legend").innerHTML = states
+        .map(([k, label, cls]) => `<span class="legend-item"><span class="legend-dot ${cls}"></span>${label}：<b>${data.topics.byState[k] || 0}</b></span>`)
+        .join("");
+
+      // Recent topics
+      $("#ov-recent-topics").innerHTML = (data.topics.recentTopics || [])
+        .map(
+          (t) => `
+        <div class="topic-row" onclick="openTopicInCodex('${escHtml(t.id)}')">
+          <div class="topic-row-top">
+            <span class="topic-id">${escHtml(t.id)}</span>
+            <span class="pill sm">${escHtml(t.state)}</span>
+          </div>
+          <div class="topic-name">${escHtml(t.name)}</div>
+          <div class="topic-meta">${t.sentences} 句 · ${t.chars} 字 · ${fmtDate(t.updatedAt)}</div>
+        </div>`
+        )
+        .join("") || '<div class="muted">暂无主题</div>';
+
+      // Enhancers
+      const enh = data.enhancers || {};
+      const enhItems = [
+        ["① 语义检索（Embedding）", "复用 mirror.db 主题向量做 RRF 语义召回", Boolean(enh.embedding)],
+        ["② 云端精排（Rerank）", "对候选主题重排序，最相关结果置顶", Boolean(enh.rerank)],
+        ["③ 零命中改写（Rewrite）", "0 命中时自动调用 LLM 改写关键词重搜", Boolean(enh.zeroHitRewrite)],
+      ];
+      const onCnt = enhItems.filter((x) => x[2]).length;
+      $("#ov-enhancer-count").textContent = `${onCnt} / 3 已开启`;
+      $("#ov-enhancer-list").innerHTML = enhItems
+        .map(
+          ([name, desc, on]) => `
+        <div class="enhancer-row">
+          <div>
+            <div class="enhancer-name">${name}</div>
+            <div class="enhancer-desc">${desc}</div>
+          </div>
+          <span class="pill ${on ? "ok" : ""}"><span class="pill-dot"></span>${on ? "已启用" : "未启用"}</span>
+        </div>`
+        )
+        .join("");
+
+      // Inbox clients
+      const clients = (data.inbox && data.inbox.byClient) || [];
+      $("#ov-inbox-clients").innerHTML = clients.length
+        ? clients
+            .map(
+              (c) => `<div class="enhancer-row" style="margin-bottom:6px;">
+                <span><b>cloud:${escHtml(c.client)}</b></span>
+                <span class="muted">待同步 ${c.unsynced} / 累计 ${c.total}</span>
+              </div>`
+            )
+            .join("")
+        : '<div class="muted">暂无云端写入记录，可在「IV · 云端收件箱」或 Gemini Web 中写入测试。</div>';
+
+      // Update write badge in Inbox
+      const canWrite = Boolean(data.identity.canWriteInbox);
+      const wb = $("#inbox-write-badge");
+      wb.textContent = canWrite ? `可写入 · cloud:${data.identity.client}` : `只读令牌（${data.identity.role}）`;
+      wb.className = canWrite ? "pill ok" : "pill";
+      $("#btn-submit-note").disabled = !canWrite;
+      $("#btn-submit-prop").disabled = !canWrite;
+    }
+
+    // ── Search ─────────────────────────────────────────────────────────────
+    async function doSearch() {
+      const q = $("#search-input").value.trim();
+      if (!q) return showToast("请输入关键词");
+      const mode = $("#search-mode").value;
+      const t0 = performance.now();
+      $("#search-output").textContent = "检索中…";
+      const resp = await apiFetch(`/api/search?q=${encodeURIComponent(q)}&detail=${mode === "detail" ? "1" : "0"}&format=text`);
+      const text = await resp.text();
+      const ms = Math.round(performance.now() - t0);
+      $("#search-latency").textContent = `耗时 ${ms} ms · 模式：${mode}`;
+      $("#search-output").textContent = text;
+
+      // Extract topic IDs for one-click jump to Codex
+      const ids = Array.from(new Set((text.match(/topic:(T-\d+)/g) || []).map((x) => x.slice(6))));
+      $("#search-quick-topics").innerHTML = ids
+        .slice(0, 10)
+        .map((id) => `<button class="btn sm" onclick="openTopicInCodex('${id}')">直读 ${id}</button>`)
+        .join("");
+    }
+    $("#btn-do-search").addEventListener("click", doSearch);
+    $("#search-input").addEventListener("keydown", (e) => { if (e.key === "Enter") doSearch(); });
+
+    // ── Codex (Topics & Reader) ────────────────────────────────────────────
+    async function loadCodexList() {
+      const q = $("#codex-filter").value.trim();
+      const st = $("#codex-state").value;
+      const resp = await apiFetch(
+        `/api/panel/topics?q=${encodeURIComponent(q)}&state=${encodeURIComponent(st)}&offset=${state.codexOffset}&limit=${state.codexLimit}`
+      );
+      const data = await resp.json();
+      state.codexTotal = data.total || 0;
+      $("#codex-count").textContent = `共 ${state.codexTotal} 个主题（当前第 ${state.codexOffset + 1}–${Math.min(state.codexTotal, state.codexOffset + (data.items || []).length)} 条）`;
+      $("#codex-prev").disabled = state.codexOffset <= 0;
+      $("#codex-next").disabled = state.codexOffset + state.codexLimit >= state.codexTotal;
+
+      $("#codex-list").innerHTML = (data.items || [])
+        .map(
+          (t) => `
+        <div class="topic-row ${state.selectedTopicId === t.id ? "selected" : ""}" onclick="readCodexTopic('${escHtml(t.id)}', 0)">
+          <div class="topic-row-top">
+            <span class="topic-id">${escHtml(t.id)}</span>
+            <span class="muted">${escHtml(t.state)}</span>
+          </div>
+          <div class="topic-name">${escHtml(t.name)}</div>
+          <div class="topic-meta">${t.sentences} 句 · ${t.chars} 字${t.triggers && t.triggers.length ? " · " + escHtml(t.triggers.slice(0, 3).join("/")) : ""}</div>
+        </div>`
+        )
+        .join("") || '<div class="muted" style="padding:12px;">没有匹配的主题</div>';
+    }
+
+    window.openTopicInCodex = async function openTopicInCodex(topicId) {
+      switchTab("codex");
+      await readCodexTopic(topicId, 0);
+    };
+
+    window.readCodexTopic = async function readCodexTopic(topicId, offset = 0) {
+      state.selectedTopicId = topicId;
+      $$("#codex-list .topic-row").forEach((el) => {
+        el.classList.toggle("selected", el.querySelector(".topic-id")?.textContent === topicId);
+      });
+      $("#codex-reader").innerHTML = '<div class="muted" style="padding:20px;">正在展开典籍…</div>';
+      const resp = await apiFetch(`/api/panel/topic/${encodeURIComponent(topicId)}?offset=${offset}&limit=100`);
+      const data = await resp.json();
+      if (!data.ok) {
+        $("#codex-reader").innerHTML = `<div class="muted">${escHtml(data.message || "读取失败")}</div>`;
+        return;
+      }
+      const t = data.topic;
+      const trigs = (t.triggers || []).map((x) => `<span class="pill gold">${escHtml(x)}</span>`).join(" ");
+      const sentsHtml = (data.sentences || [])
+        .map((s) => {
+          const dt = fmtDate(s.updatedAt || s.createdAt);
+          const sup = s.supersedeCount > 0 ? `<span class="pill crimson">取代旧版${s.supersedeCount > 1 ? "×" + s.supersedeCount : ""}</span>` : "";
+          return `
+          <div class="sentence-item">
+            <div class="sentence-head">
+              <span><b>#${s.id}</b>${dt ? " · [" + dt + "]" : ""} ${sup}</span>
+              <span>${s.src ? "⟪" + escHtml(s.src) + "⟫" : ""}</span>
+            </div>
+            <div class="sentence-text">${escHtml(s.text)}</div>
+          </div>`;
+        })
+        .join("");
+
+      const pager = `
+        <div class="row-between mt-12">
+          <span class="muted">显示第 ${offset + 1}–${offset + (data.sentences || []).length} 句 / 共 ${t.totalSentences} 句</span>
+          <div style="display:flex;gap:6px;">
+            ${offset > 0 ? `<button class="btn sm" onclick="readCodexTopic('${escHtml(t.id)}', ${Math.max(0, offset - 100)})">上一批</button>` : ""}
+            ${data.hasMore ? `<button class="btn sm" onclick="readCodexTopic('${escHtml(t.id)}', ${offset + 100})">续读下一批</button>` : ""}
+          </div>
+        </div>`;
+
+      $("#codex-reader").innerHTML = `
+        <div class="card-title">
+          <span><span class="topic-id">${escHtml(t.id)}</span> · ${escHtml(t.name)}</span>
+          <span class="pill">${escHtml(t.state)} · ${t.totalSentences} 句 / ${t.chars} 字</span>
+        </div>
+        ${trigs ? `<div class="mb-12" style="display:flex;gap:6px;flex-wrap:wrap;">${trigs}</div>` : ""}
+        <div class="sentence-list">${sentsHtml || '<div class="muted">该主题暂无正文句子</div>'}</div>
+        ${pager}
+      `;
+    };
+
+    let filterTimer = null;
+    $("#codex-filter").addEventListener("input", () => {
+      clearTimeout(filterTimer);
+      filterTimer = setTimeout(() => { state.codexOffset = 0; loadCodexList(); }, 220);
+    });
+    $("#codex-state").addEventListener("change", () => { state.codexOffset = 0; loadCodexList(); });
+    $("#codex-prev").addEventListener("click", () => { state.codexOffset = Math.max(0, state.codexOffset - state.codexLimit); loadCodexList(); });
+    $("#codex-next").addEventListener("click", () => { state.codexOffset += state.codexLimit; loadCodexList(); });
+
+    // ── Cloud Inbox ────────────────────────────────────────────────────────
+    async function loadInbox() {
+      const st = $("#inbox-status-filter").value;
+      const resp = await apiFetch(`/api/panel/inbox?status=${encodeURIComponent(st)}&limit=100`);
+      const data = await resp.json();
+      const items = data.items || [];
+      $("#inbox-list").innerHTML = items.length
+        ? items
+            .map(
+              (it) => `
+          <div class="inbox-item">
+            <div class="inbox-top">
+              <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+                <span class="pill crimson">origin=${escHtml(it.origin)}</span>
+                <span class="pill gold">client:${escHtml(it.client)}</span>
+                <span class="pill">${escHtml(it.op)}</span>
+              </div>
+              <span class="pill ${it.syncedAt ? "ok" : ""}">
+                <span class="pill-dot"></span>
+                ${it.syncedAt ? "已回流 " + escHtml(it.localTopicId || "") : "待本机同步"}
+              </span>
+            </div>
+            <div class="sentence-text">${escHtml(it.content)}</div>
+            <div class="topic-meta">${escHtml(it.id)} · ${fmtTime(it.createdAt)}${it.topicHint ? " · 提示：" + escHtml(it.topicHint) : ""}</div>
+          </div>`
+            )
+            .join("")
+        : '<div class="muted" style="padding:16px;text-align:center;">收件箱暂无记录</div>';
+    }
+    $("#inbox-status-filter").addEventListener("change", loadInbox);
+    $("#btn-reload-inbox").addEventListener("click", loadInbox);
+
+    $$("[data-inbox-form]").forEach((btn) =>
+      btn.addEventListener("click", () => {
+        $$("[data-inbox-form]").forEach((b) => b.classList.toggle("active", b === btn));
+        $("#form-note").style.display = btn.dataset.inboxForm === "note" ? "block" : "none";
+        $("#form-proposal").style.display = btn.dataset.inboxForm === "proposal" ? "block" : "none";
+      })
+    );
+
+    $("#form-note").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const text = $("#note-text").value.trim();
+      const topic_hint = $("#note-topic-hint").value.trim();
+      if (!text) return showToast("请填写笔记内容");
+      const resp = await apiFetch("/api/note", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text, topic_hint }),
+      });
+      const data = await resp.json();
+      if (data.ok) {
+        $("#note-text").value = "";
+        showToast(`已写入云端收件箱（${data.id}）`);
+        loadInbox();
+        loadOverview();
+      } else {
+        showToast(`写入失败：${data.message || data.code}`);
+      }
+    });
+
+    $("#form-proposal").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const op = $("#prop-op").value;
+      const topic = $("#prop-topic").value.trim();
+      const content = $("#prop-content").value.trim();
+      if (!topic || !content) return showToast("请填写关联主题与提案说明");
+      const resp = await apiFetch("/api/proposal", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ op, topic, content, newText: content, text: content }),
+      });
+      const data = await resp.json();
+      if (data.ok) {
+        $("#prop-content").value = "";
+        showToast(`提案已入箱（${data.id}），回流后交 Dream 审核`);
+        loadInbox();
+        loadOverview();
+      } else {
+        showToast(`提交失败：${data.message || data.code}`);
+      }
+    });
+
+    // ── Bootstrap / Stable Layer ───────────────────────────────────────────
+    async function loadBootstrap() {
+      const resp = await apiFetch("/api/panel/bootstrap");
+      state.bootstrapData = await resp.json();
+      renderBootstrapTab();
+    }
+
+    function renderBootstrapTab() {
+      const d = state.bootstrapData || {};
+      const key = state.activeBpKey;
+      const txt = d[key] || "（暂无内容）";
+      const budget = key === "globalMd" ? 3000 : key === "indexMd" ? 2000 : 1500;
+      const pct = Math.min(100, Math.round((txt.length / budget) * 100));
+      $("#bp-budget-label").textContent = `当前字数：${txt.length} / 预算 ${budget} 字（${pct}%）`;
+      $("#bp-budget-bar").style.width = `${pct}%`;
+      $("#bp-content").textContent = txt;
+    }
+
+    $$("[data-bp]").forEach((btn) =>
+      btn.addEventListener("click", () => {
+        $$("[data-bp]").forEach((b) => b.classList.toggle("active", b === btn));
+        state.activeBpKey = btn.dataset.bp;
+        renderBootstrapTab();
+      })
+    );
+    $("#btn-copy-bootstrap").addEventListener("click", async () => {
+      await navigator.clipboard.writeText($("#bp-content").textContent || "");
+      showToast("已复制到剪贴板");
+    });
+
+    // ── Integration Templates & Probe ──────────────────────────────────────
+    function renderConnectTemplates() {
+      const origin = location.origin;
+      $("#tpl-gemini").textContent =
+`# 1) 任务开始拉取全局稳定记忆
+curl -sS -H "Authorization: Bearer $GEMINI_WEB_TOKEN" \\
+  "${origin}/api/bootstrap?format=text"
+
+# 2) 按关键词检索（合并 mirror.db + cloud_inbox.db）
+curl -sS -H "Authorization: Bearer $GEMINI_WEB_TOKEN" \\
+  "${origin}/api/search?q=关键词&brief=1&format=text"
+
+# 3) 写入云端笔记（服务端自动打标 origin=cloud, client=gemini-web）
+curl -sS -X POST -H "Authorization: Bearer $GEMINI_WEB_TOKEN" \\
+  -H "Content-Type: application/json" \\
+  -d '{"text":"调研结论...","topic_hint":"项目名"}' \\
+  "${origin}/api/note"`;
+
+      $("#tpl-mcp").textContent = JSON.stringify(
+        {
+          mcpServers: {
+            "dsh-memory-cloud": {
+              transport: "streamable-http",
+              url: `${origin}/mcp`,
+              headers: { Authorization: "Bearer <REMOTE_MCP_TOKEN>" },
+            },
+          },
+        },
+        null,
+        2
+      );
+
+      $("#tpl-sync").textContent =
+`$env:MEMORY_CLOUD_URL="${origin}"
+$env:MEMORY_SYNC_TOKEN="<LOCAL_SYNC_TOKEN>"
+# 单次同步（Pull cloud_inbox -> 本机 笔记·cloud/<client> -> ACK -> Push mirror.db）
+node packages/cloud-sync/bin/sync.mjs run-once
+# 后台守护（每 15 分钟检查一次，无变更零流量跳过）
+node packages/cloud-sync/bin/sync.mjs watch --interval 900`;
+    }
+
+    window.copyCode = async function copyCode(id) {
+      await navigator.clipboard.writeText($("#" + id).textContent || "");
+      showToast("模板已复制到剪贴板");
+    };
+
+    $("#btn-run-probe").addEventListener("click", async () => {
+      $("#probe-box").style.display = "block";
+      $("#probe-results").innerHTML = '<div class="muted">正在逐项探测…</div>';
+      const checks = [
+        ["GET /api/health", "/api/health"],
+        ["GET /api/panel/overview", "/api/panel/overview"],
+        ["GET /api/bootstrap?format=text", "/api/bootstrap?format=text"],
+        ["GET /api/search?q=dsh-memory&format=text", "/api/search?q=dsh-memory&format=text"],
+      ];
+      const rows = [];
+      for (const [label, url] of checks) {
+        const t0 = performance.now();
+        try {
+          const r = await apiFetch(url);
+          const ms = Math.round(performance.now() - t0);
+          rows.push(`<div class="enhancer-row"><span><b>${escHtml(label)}</b></span><span class="pill ${r.ok ? "ok" : "crimson"}"><span class="pill-dot"></span>HTTP ${r.status} · ${ms} ms</span></div>`);
+        } catch (err) {
+          rows.push(`<div class="enhancer-row"><span><b>${escHtml(label)}</b></span><span class="pill crimson">${escHtml(err.message)}</span></div>`);
+        }
+      }
+      $("#probe-results").innerHTML = rows.join("");
+    });
+
+    // ── Auth & Boot ────────────────────────────────────────────────────────
+    async function verifyAndEnter(tok) {
+      state.token = String(tok || "").trim();
+      if (!state.token) {
+        $("#auth-error").textContent = "请输入有效令牌";
+        return;
+      }
+      try {
+        await loadOverview();
+        localStorage.setItem(STORAGE_KEY, state.token);
+        closeAuthModal();
+        showToast("验印通过，欢迎进入 Tabularium");
+      } catch (err) {
+        state.token = "";
+        localStorage.removeItem(STORAGE_KEY);
+        $("#auth-error").textContent = "令牌验证失败，请核对后重试";
+      }
+    }
+
+    $("#btn-auth-submit").addEventListener("click", () => verifyAndEnter($("#auth-token-input").value));
+    $("#auth-token-input").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") verifyAndEnter($("#auth-token-input").value);
+    });
+    $("#btn-switch-token").addEventListener("click", () => openAuthModal(""));
+    $("#btn-refresh-all").addEventListener("click", async () => {
+      await loadOverview();
+      state.bootstrapData = null;
+      showToast("数据已刷新");
+    });
+
+    (async function boot() {
+      renderConnectTemplates();
+      if (!state.token) {
+        openAuthModal("");
+        return;
+      }
+      try {
+        await loadOverview();
+      } catch {
+        openAuthModal("请重新输入令牌");
+      }
+    })();
+  </script>
+</body>
+</html>
