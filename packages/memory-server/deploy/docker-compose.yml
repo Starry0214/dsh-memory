@@ -5,6 +5,9 @@ services:
       dockerfile: packages/memory-server/deploy/Dockerfile
     container_name: dsh-memory-server
     restart: unless-stopped
+    env_file:
+      - path: ./.env
+        required: false
     environment:
       HOST: "0.0.0.0"
       PORT: "3847"

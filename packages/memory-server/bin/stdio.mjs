@@ -2,7 +2,7 @@
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
-import { createMemoryCore, createLocalStandardAuth } from "../../memory-core/src/index.mjs";
+import { createMemoryCore, createLocalStandardAuth, createEnvSearchEnhancers } from "../../memory-core/src/index.mjs";
 import { handleMcpRequest } from "../src/mcp-router.mjs";
 
 const home = os.homedir();
@@ -25,12 +25,17 @@ function sendFrame(obj) {
   }
 }
 
+const enhancers = createEnvSearchEnhancers(process.env, { memtopicDir });
+
 const core = createMemoryCore({
   dbPath,
   memoryRoot,
   memtopicDir,
   mode: "local",
   authAdapter: createLocalStandardAuth(),
+  semanticProvider: enhancers.semanticProvider,
+  rerankProvider: enhancers.rerankProvider,
+  zeroHitRewriteProvider: enhancers.zeroHitRewriteProvider,
   log: logErr,
 });
 

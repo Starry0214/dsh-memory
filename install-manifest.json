@@ -1,6 +1,6 @@
 {
   "version": "5.0.2",
-  "generatedAt": "2026-12-01T16:09:27.838Z",
+  "generatedAt": "2026-12-01T16:25:29.080Z",
   "files": [
     {
       "path": "AGENTS.template.md",
@@ -143,14 +143,19 @@
       "sha256": "b82525d401fb201a09d144738d39923a9eb4a43963a2c5b6b06187882006ead0"
     },
     {
+      "path": "packages/memory-core/src/cloud-enhance.mjs",
+      "bytes": 5292,
+      "sha256": "4e99174a84ff839ad522674708e274988aa34b67080fe256249dfa23e13edd98"
+    },
+    {
       "path": "packages/memory-core/src/guards.mjs",
       "bytes": 15620,
       "sha256": "452b5c1e2d19256361aa2309e2cf0240172d15bf0da0fc5de829a189eb034840"
     },
     {
       "path": "packages/memory-core/src/index.mjs",
-      "bytes": 1171,
-      "sha256": "e697575fd1f75a81ecddd2c59b5f93b3fc053dee0ba1e0c5ed1b3f4f01951e0f"
+      "bytes": 1264,
+      "sha256": "4c43aa756d6f02e8fed363aecefb4488263e80c04b1c26df0c8d217d8cffc986"
     },
     {
       "path": "packages/memory-core/src/p25-topics.mjs",
@@ -164,8 +169,8 @@
     },
     {
       "path": "packages/memory-core/src/search.mjs",
-      "bytes": 25870,
-      "sha256": "abec94b16a7e6d3563f33c0720a02947eca324d39551d0962efc49b5dbd419e4"
+      "bytes": 27827,
+      "sha256": "e3e7f516f2f455c12de048e5ec30c96d944ba68e840c81f23f5c91c38643208e"
     },
     {
       "path": "packages/memory-core/src/store.mjs",
@@ -174,8 +179,8 @@
     },
     {
       "path": "packages/memory-core/src/tools.mjs",
-      "bytes": 87228,
-      "sha256": "b6c6890348a6a7ead1247d9aadc68096c0059946aaf0cbfb7805e7e3ddb045bc"
+      "bytes": 87921,
+      "sha256": "bad1863cf5d37c4310dbd7db8440186d439c2b223090864800434f8a24ea4a2b"
     },
     {
       "path": "panel-snapshot.js",
@@ -231,7 +236,7 @@
   ],
   "zip": {
     "name": "dsh-memory-5.0.2.zip",
-    "bytes": 1861331,
-    "sha256": "7e0ec215bbcab8c6594d8765e5e8642d5f89d0641e7f8d2bdbfb3523eb579f0c"
+    "bytes": 1863847,
+    "sha256": "a1df698243abed53856fad36a5ddc98581d89f7a02cf532450d139b4db5a2b65"
   }
 }

@@ -45,9 +45,12 @@ export {
   topicDbSearchTopics,
   renderCloudInboxHitsBlock,
   topicDbRenderSearch,
+  topicDbRenderSearchAsync,
   topicDbRegistrySlice,
   latestCheckpointSlice,
 } from "./search.mjs";
+
+export { createEnvSearchEnhancers } from "./cloud-enhance.mjs";
 
 export * from "./guards.mjs";
 export * as p25Topics from "./p25-topics.mjs";

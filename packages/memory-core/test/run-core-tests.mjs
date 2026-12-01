@@ -324,6 +324,45 @@ try {
       roStore.close();
     }
   });
+
+  await runTest("T6: memory_search async pipeline supports ② rerankProvider & ③ zeroHitRewriteProvider", async () => {
+    const topicB = storeCtx.runWrite(() => {
+      const cr = storeCtx.store.createTopic({
+        name: "精排置顶测试目标",
+        triggers: ["memory-core"],
+        actor: "dream",
+      });
+      storeCtx.store.setState(cr.id, "active", { actor: "runtime", reason: "seed" });
+      storeCtx.store.appendSentence({
+        topic: cr.id,
+        text: "这里只有一句提到 memory-core，BM25 原分较低。",
+        src: "docs/rerank.md",
+        actor: "dream",
+      });
+      return cr.id;
+    });
+
+    const enhCore = createMemoryCore({
+      storeContext: storeCtx,
+      memoryRoot,
+      rerankProvider: async (_q, hits) => {
+        // Deliberately promote topicB to rank #1
+        const b = hits.find((h) => h.topic.id === topicB);
+        const rest = hits.filter((h) => h.topic.id !== topicB);
+        return b ? [{ ...b, score: 99.9, reranked: true }, ...rest] : hits;
+      },
+      zeroHitRewriteProvider: async (q) => (q === "完全不存在的口语提问" ? ["memory-core"] : []),
+    });
+
+    const rrRes = await enhCore.callTool("memory_search", { query: "memory-core", detail: true });
+    const posA = rrRes.text.indexOf(`【主题】topic:${topicA}`);
+    const posB = rrRes.text.indexOf(`【主题】topic:${topicB}`);
+    assert.ok(posB > 0 && posA > posB, `rerankProvider must promote topicB ahead of topicA (posB=${posB}, posA=${posA})`);
+
+    const rwRes = await enhCore.callTool("memory_search", { query: "完全不存在的口语提问" });
+    assert.match(rwRes.text, /已自动改写为「memory-core」重搜/);
+    assert.match(rwRes.text, /精排置顶测试目标/);
+  });
 } finally {
   storeCtx.close();
   fs.rmSync(tmpRoot, { recursive: true, force: true });

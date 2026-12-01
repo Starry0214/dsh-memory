@@ -32,6 +32,7 @@ import {
   noteUnrefinedStats,
   markTopicHits,
   topicDbRenderSearch,
+  topicDbRenderSearchAsync,
   TOPICDB_SEARCH_BUDGET,
   TOPICDB_SEARCH_BUDGET_BRIEF,
 } from "./search.mjs";
@@ -621,6 +622,8 @@ export function createMemoryCore(deps = {}) {
     getStableBundle = null,
     authAdapter = createLocalStandardAuth(),
     semanticProvider = null,
+    rerankProvider = null,
+    zeroHitRewriteProvider = null,
     cloudInboxSearcher = null,
     cloudSink = null,
     sessionSearchProvider = null,
@@ -744,13 +747,25 @@ export function createMemoryCore(deps = {}) {
           }
         }
 
-        const rendered = topicDbRenderSearch(ctx.store, q, {
-          brief: !detail,
-          budget: detail ? TOPICDB_SEARCH_BUDGET : TOPICDB_SEARCH_BUDGET_BRIEF,
-          runWrite: ctx.readonly || ctx.schemaMismatch ? null : ctx.runWrite,
-          semanticHits,
-          extraInboxHits,
-        });
+        const useAsyncEnhance =
+          typeof rerankProvider === "function" || typeof zeroHitRewriteProvider === "function";
+        const rendered = useAsyncEnhance
+          ? await topicDbRenderSearchAsync(ctx.store, q, {
+              brief: !detail,
+              budget: detail ? TOPICDB_SEARCH_BUDGET : TOPICDB_SEARCH_BUDGET_BRIEF,
+              runWrite: ctx.readonly || ctx.schemaMismatch ? null : ctx.runWrite,
+              semanticHits,
+              rerankHits: rerankProvider,
+              zeroHitExpand: zeroHitRewriteProvider,
+              extraInboxHits,
+            })
+          : topicDbRenderSearch(ctx.store, q, {
+              brief: !detail,
+              budget: detail ? TOPICDB_SEARCH_BUDGET : TOPICDB_SEARCH_BUDGET_BRIEF,
+              runWrite: ctx.readonly || ctx.schemaMismatch ? null : ctx.runWrite,
+              semanticHits,
+              extraInboxHits,
+            });
         const outText = String(rendered || "");
         const miss = /未找到匹配|0 命中/.test(outText) ? 1 : 0;
         onMetric("search", {

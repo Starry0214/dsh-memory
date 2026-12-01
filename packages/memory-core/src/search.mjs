@@ -474,10 +474,10 @@ export function renderCloudInboxHitsBlock(extraInboxHits) {
 export function topicDbRenderSearch(
   store,
   q,
-  { budget, brief = true, runWrite, semanticHits = null, extraInboxHits = [] } = {}
+  { budget, brief = true, runWrite, semanticHits = null, extraInboxHits = [], precomputed = null, noticeLine = "" } = {}
 ) {
   const effectiveBudget = budget || (brief ? TOPICDB_SEARCH_BUDGET_BRIEF : TOPICDB_SEARCH_BUDGET);
-  const { hits, conflicts } = topicDbSearchTopics(store, q, { maxTopics: 10, runWrite, semanticHits });
+  const { hits, conflicts } = precomputed || topicDbSearchTopics(store, q, { maxTopics: 10, runWrite, semanticHits });
   const inboxBlock = renderCloudInboxHitsBlock(extraInboxHits);
   if (!hits.length && !conflicts.length && !inboxBlock) {
     return (
@@ -489,10 +489,12 @@ export function topicDbRenderSearch(
     );
   }
   if (!hits.length && !conflicts.length && inboxBlock) {
-    return `主库镜像未命中「${q}」，但命中了云端待同步笔记：\n\n${inboxBlock}`;
+    return `${noticeLine ? noticeLine + "\n\n" : ""}主库镜像未命中「${q}」，但命中了云端待同步笔记：\n\n${inboxBlock}`;
   }
 
-  const headLine = `检索命中 ${hits.length} 个主题（主题账本；按相关度排序，同主题多块已合并）：\n\n`;
+  const headLine =
+    (noticeLine ? `${noticeLine}\n` : "") +
+    `检索命中 ${hits.length} 个主题（主题账本；按相关度排序，同主题多块已合并）：\n\n`;
   const conflictBlock = conflicts.length
     ? "【冲突·未自动择一】" +
       conflicts
@@ -572,6 +574,69 @@ export function topicDbRenderSearch(
   const hardCap = effectiveBudget + 600;
   if (out.length > hardCap) out = out.slice(0, hardCap) + "\n[注：输出超预算已硬截断]";
   return out;
+}
+
+/**
+ * Async search pipeline supporting ② Cloud Rerank and ③ Zero-hit Query Rewrite.
+ * Falls back cleanly to sync BM25(+Semantic RRF) whenever enhancers are disabled or fail.
+ */
+export async function topicDbRenderSearchAsync(
+  store,
+  q,
+  {
+    budget,
+    brief = true,
+    runWrite,
+    semanticHits = null,
+    rerankHits = null,
+    zeroHitExpand = null,
+    extraInboxHits = [],
+  } = {}
+) {
+  const maxFetch = typeof rerankHits === "function" ? 15 : 10;
+  let result = topicDbSearchTopics(store, q, { maxTopics: maxFetch, runWrite, semanticHits });
+  let noticeLine = "";
+
+  // ③ Zero-hit query rewrite
+  if (!result.hits.length && typeof zeroHitExpand === "function") {
+    try {
+      const expanded = await zeroHitExpand(q);
+      if (Array.isArray(expanded) && expanded.length) {
+        const rewrittenQ = expanded.join(" ");
+        const retry = topicDbSearchTopics(store, rewrittenQ, { maxTopics: maxFetch, runWrite, semanticHits: null });
+        if (retry.hits.length) {
+          result = retry;
+          noticeLine = `（原词「${q}」0 命中，已自动改写为「${rewrittenQ}」重搜）`;
+        }
+      }
+    } catch {
+      // fail-open
+    }
+  }
+
+  // ② Cloud rerank
+  if (result.hits.length >= 2 && typeof rerankHits === "function") {
+    try {
+      const reranked = await rerankHits(q, result.hits);
+      if (Array.isArray(reranked) && reranked.length) {
+        result = { ...result, hits: reranked.slice(0, 10) };
+      }
+    } catch {
+      // fail-open
+    }
+  } else if (result.hits.length > 10) {
+    result = { ...result, hits: result.hits.slice(0, 10) };
+  }
+
+  return topicDbRenderSearch(store, q, {
+    budget,
+    brief,
+    runWrite: null, // hits already marked above
+    semanticHits,
+    extraInboxHits,
+    precomputed: result,
+    noticeLine,
+  });
 }
 
 export function topicDbRegistrySlice(store, { maxChars = TOPICDB_REGISTRY_MAX_CHARS, limit = 12 } = {}) {

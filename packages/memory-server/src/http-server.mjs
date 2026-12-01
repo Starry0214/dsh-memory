@@ -1,6 +1,6 @@
 import http from "node:http";
 import path from "node:path";
-import { createMemoryCore, createCloudAuth } from "../../memory-core/src/index.mjs";
+import { createMemoryCore, createCloudAuth, createEnvSearchEnhancers } from "../../memory-core/src/index.mjs";
 import { CloudInboxStore } from "./cloud-inbox.mjs";
 import { loadTokenRegistry } from "./token-auth.mjs";
 import { MirrorManager } from "./mirror-mgr.mjs";
@@ -23,11 +23,16 @@ export function createHttpMemoryServer(opts = {}) {
   const inbox = new CloudInboxStore(path.join(dataDir, "cloud_inbox.db"));
   const mirror = new MirrorManager({ dataDir, memtopicDir });
 
+  const enhancers = createEnvSearchEnhancers(opts.env || process.env, { memtopicDir });
+
   const core = createMemoryCore({
     mode: "cloud",
     readonly: true,
     memtopicDir,
     getStableBundle: () => mirror.getStableBundle(),
+    semanticProvider: enhancers.semanticProvider,
+    rerankProvider: enhancers.rerankProvider,
+    zeroHitRewriteProvider: enhancers.zeroHitRewriteProvider,
     cloudInboxSearcher: (q) => inbox.searchUnsynced(q),
     cloudSink: {
       appendNote: (entry) => inbox.appendNote(entry),
@@ -56,6 +61,7 @@ export function createHttpMemoryServer(opts = {}) {
             updatedAt: mMeta.updatedAt,
           },
           inbox: iStats,
+          enhancers: enhancers.enabledFlags,
         });
       }
 
