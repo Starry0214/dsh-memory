@@ -858,7 +858,7 @@ const PS_BACKUP = BACKUP_ROOT.replace(/\//g, "\\");
 //   为什么是 3.0 而不是 2.9：本批改的是**语义与契约**（错误可见性、水位/候选口径、账本保护、单元写失败可归因），
 //   不是叠加特性；且事后证明最关键的修复（`archivePendingEntry`）**覆盖面比设计时以为的更宽**。
 //   历史：v2.8.4（T1）时版本号曾停在 2.5.6，导致"重启后无法据版本判断加载了哪份字节" ⇒ 三处版本落点必须同步。
-const PLUGIN_VERSION = "5.0.2";
+const PLUGIN_VERSION = "5.0.3";
 // v2.8.4（T1·**构建指纹**）：版本号是人写的常量，**不能**回答用户重启后最关心的那个问题——"这次重启到底加载了哪份字节？"
 //   事故背景（2026-09-18）：同步了新构建、重启后横幅仍打 `就绪 v2.5.6`，用户据此无法确认加载是否成功。
 //   ⇒ 加载时自读本文件，把 **字节数 + sha256 前 8 位** 打进就绪行；与磁盘副本一比即知新旧（只读自身，零副作用）。
@@ -15647,7 +15647,7 @@ function topicDbRegisterTools(toolSvc, deps = {}) {
       try {
         const a = (args && typeof args === "object") ? args : {};
         const sel = {};
-        if (a.sentenceId != null) sel.id = Number(a.sentenceId);
+        if (a.sentenceId != null) sel.sentenceId = Number(a.sentenceId);
         if (typeof a.text === "string" && a.text.trim()) sel.text = stripMemoryLineDecorations(a.text);
         const r = store.deleteSentence(a.topic, sel, { actor: "runtime", reason: typeof a.reason === "string" ? a.reason : "user-forget" });
         let exportScheduled = false;
@@ -16707,13 +16707,33 @@ export default {
                 applied.push("topic:" + v.topicRef + "(append)");
               } else if (v.action === "edit") {
                 const oldS = stripMemoryLineDecorations(v.old_string);
-                const newS = String(v.new_string == null ? "" : v.new_string);
+                const newS = String(v.new_string == null ? "" : v.new_string).trim();
                 const whole = live.filter((x) => x === oldS).length;
-                if (whole === 1 && newS.trim() && !live.includes(newS)) { store.replaceSentence({ topic: t.id, oldText: oldS, newText: newS, actor: "runtime" }); sentencesReplaced += 1; applied.push("topic:" + v.topicRef + "(edit→replaceSentence)"); }
-                else if (whole === 0) {
-                  if (newS.trim()) { doAppend(t.id, newS, "topic:" + v.topicRef); sentencesAdded += 1; }
-                  store.deleteSentence(t.id, { text: oldS }, { actor: "runtime" }); sentencesDeleted += 1; applied.push("topic:" + v.topicRef + "(edit→append+delete)");
-                } else throw Object.assign(new Error("edit 目标句不唯一或新句已存在（whole=" + whole + "）"), { code: "TEXT_NOT_UNIQUE" });
+                if (whole === 1) {
+                  if (!newS) {
+                    store.deleteSentence(t.id, { text: oldS }, { actor: "runtime" });
+                    sentencesDeleted += 1;
+                    applied.push("topic:" + v.topicRef + "(edit→delete)");
+                  } else if (oldS === newS) {
+                    skipped.push("topic:" + v.topicRef + "(edit内容无变化)");
+                  } else if (live.includes(newS)) {
+                    store.deleteSentence(t.id, { text: oldS }, { actor: "runtime" });
+                    sentencesDeleted += 1;
+                    applied.push("topic:" + v.topicRef + "(edit→dedup-delete-old)");
+                  } else {
+                    store.replaceSentence({ topic: t.id, oldText: oldS, newText: newS, actor: "runtime" });
+                    sentencesReplaced += 1;
+                    applied.push("topic:" + v.topicRef + "(edit→replaceSentence)");
+                  }
+                } else if (whole === 0) {
+                  const subHits = oldS ? ((store.readTopic(t.id) || {}).sentences || []).filter((s) => String(s.text || "").includes(oldS)) : [];
+                  const hint = subHits.length === 1
+                    ? ("；检测到该文本仅为 s#" + subHits[0].id + "（" + String(subHits[0].text || "").length + "字）的子串片段，请 memory_read 后传整句")
+                    : "";
+                  throw Object.assign(new Error("edit 目标句不在主题正文内（需传整句，零改动已拒写）" + hint), { code: "SENTENCE_NOT_FOUND" });
+                } else {
+                  throw Object.assign(new Error("edit 目标句在主题内不唯一（whole=" + whole + "），请用 memory_forget({topic, sentenceId}) 精确处理"), { code: "TEXT_NOT_UNIQUE" });
+                }
               } else if (v.action === "delete") {
                 const text = stripMemoryLineDecorations(v.content);
                 if (!text) { skipped.push("topic:" + v.topicRef + "(delete空)"); continue; }
@@ -16767,25 +16787,35 @@ export default {
               applied.push(v.rel + "(append)");
             } else if (v.action === "edit") {
               const oldS = stripMemoryLineDecorations(v.old_string);
-              const newS = String(v.new_string == null ? "" : v.new_string);
+              const newS = String(v.new_string == null ? "" : v.new_string).trim();
               const whole = live.filter((t) => t === oldS).length;
-              if (whole === 1 && newS.trim() && !live.includes(newS)) {
-                store.replaceSentence({ topic: tid, oldText: oldS, newText: newS, actor: "runtime" });
-                undo.push(() => { try { store.replaceSentence({ topic: tid, oldText: newS, newText: oldS, actor: "runtime" }); } catch (e) {} });
-                sentencesReplaced += 1;
-                applied.push(v.rel + "(edit→replaceSentence)");
+              if (whole === 1) {
+                if (!newS) {
+                  store.deleteSentence(tid, { text: oldS }, { actor: "runtime" });
+                  undo.push(() => { try { store.appendSentence({ topic: tid, text: oldS, src: v.rel, actor: "runtime" }); } catch (e) {} });
+                  sentencesDeleted += 1;
+                  applied.push(v.rel + "(edit→delete)");
+                } else if (oldS === newS) {
+                  skipped.push(v.rel + "(edit内容无变化)");
+                } else if (live.includes(newS)) {
+                  store.deleteSentence(tid, { text: oldS }, { actor: "runtime" });
+                  undo.push(() => { try { store.appendSentence({ topic: tid, text: oldS, src: v.rel, actor: "runtime" }); } catch (e) {} });
+                  sentencesDeleted += 1;
+                  applied.push(v.rel + "(edit→dedup-delete-old)");
+                } else {
+                  store.replaceSentence({ topic: tid, oldText: oldS, newText: newS, actor: "runtime" });
+                  undo.push(() => { try { store.replaceSentence({ topic: tid, oldText: newS, newText: oldS, actor: "runtime" }); } catch (e) {} });
+                  sentencesReplaced += 1;
+                  applied.push(v.rel + "(edit→replaceSentence)");
+                }
               } else if (whole === 0) {
-                // 非整句：按"append 新句 + delete 旧句"两步（旧句必须是**完整一句**，否则 delete 会 CAS 失败 ⇒ 冲突）
-                let addedId = null;
-                if (newS.trim()) { const r = doAppend(tid, newS, v.rel); addedId = r.sentenceId; undo.push(() => { try { store.deleteSentence(tid, { sentenceId: addedId }, { actor: "runtime" }); } catch (e) {} }); }
-                store.deleteSentence(tid, { text: oldS }, { actor: "runtime" });
-                undo.push(() => { try { store.appendSentence({ topic: tid, text: oldS, src: v.rel, actor: "runtime" }); } catch (e) {} });
-                if (addedId) sentencesAdded += 1;
-                sentencesDeleted += 1;
-                applied.push(v.rel + "(edit→append+delete)");
+                const subHits = oldS ? ((store.readTopic(tid) || {}).sentences || []).filter((s) => String(s.text || "").includes(oldS)) : [];
+                const hint = subHits.length === 1
+                  ? ("；检测到该文本仅为 s#" + subHits[0].id + "（" + String(subHits[0].text || "").length + "字）的子串片段，请 memory_read 后传整句")
+                  : "";
+                throw Object.assign(new Error("edit 目标句不在主题正文内（需传整句，零改动已拒写）" + hint), { code: "SENTENCE_NOT_FOUND" });
               } else {
-                // whole>1（重复句）或新句已存在 ⇒ 交 CAS 判冲突，零改动
-                throw Object.assign(new Error("edit 目标句不唯一或新句已存在（whole=" + whole + "）"), { code: "TEXT_NOT_UNIQUE" });
+                throw Object.assign(new Error("edit 目标句在主题内不唯一（whole=" + whole + "），请用 memory_forget({topic, sentenceId}) 精确处理"), { code: "TEXT_NOT_UNIQUE" });
               }
             } else if (v.action === "delete") {
               const text = stripMemoryLineDecorations(v.content);

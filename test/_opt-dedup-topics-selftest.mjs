@@ -1,4 +1,4 @@
-// test/_opt-dedup-topics-selftest.mjs —— [5.0.2 / Issue #5 P0+P1+P2] 时效索引无冲突建表 + 跨主题去重/回滚/合并建议自测
+// test/_opt-dedup-topics-selftest.mjs —— [5.0.3 / Issue #5 P0+P1+P2] 时效索引无冲突建表 + 跨主题去重/回滚/合并建议自测
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -113,13 +113,13 @@ async function run() {
     const md = formatReportMarkdown(report);
     ok(md.includes('记忆库跨主题重复检测报告') && md.includes('P2 主题合并建议'), 'T7 Markdown 报告格式完整');
 
-    // T8: 版本号三处同步 5.0.2
+    // T8: 版本号三处同步 5.0.3
     const pkgVer = JSON.parse(fs.readFileSync(path.resolve('package.json'), 'utf8')).version;
     const txtVer = fs.readFileSync(path.resolve('version.txt'), 'utf8').trim();
-    ok(idxSrc.includes('const PLUGIN_VERSION = "5.0.2";') && pkgVer === '5.0.2' && txtVer === '5.0.2',
-      'T8 版本号三处同步为 5.0.2', `pkg=${pkgVer} txt=${txtVer}`);
+    ok(idxSrc.includes('const PLUGIN_VERSION = "5.0.3";') && pkgVer === '5.0.3' && txtVer === '5.0.3',
+      'T8 版本号三处同步为 5.0.3', `pkg=${pkgVer} txt=${txtVer}`);
 
-    // T9 [5.0.2-fix]: Markdown 表格分隔线等纯格式残片不得进入去重候选
+    // T9 [5.0.3-fix]: Markdown 表格分隔线等纯格式残片不得进入去重候选
     //   真机现象：`|---|---|---|` 在本库出现 31 次、`|---|---|` 23 次，跨主题"完全重复"
     //   却不承载任何知识；若不排除会淹没真正重复项，使 --detect 报告不可读。
     const fragCases = [
@@ -132,7 +132,7 @@ async function run() {
       'T9 纯格式残片（表格分隔线/装饰线）被正确识别并排除，实义内容不受影响',
       fragBad.length ? JSON.stringify(fragBad) : `${fragCases.length}/${fragCases.length}`);
 
-    // T10 [5.0.2-fix]: 端到端 —— 含表格残片的主题在 detect 后不应产生残片类候选
+    // T10 [5.0.3-fix]: 端到端 —— 含表格残片的主题在 detect 后不应产生残片类候选
     const tFragA = fx.store.createTopic({ name: 'Markdown 表格渲染样例一', triggers: ['md表格'], actor: 'lead' });
     const tFragB = fx.store.createTopic({ name: '宽表列宽自适应记录', triggers: ['宽表'], actor: 'lead' });
     for (const tb of [tFragA, tFragB]) {
@@ -145,7 +145,7 @@ async function run() {
       'T10 端到端：表格残片不产生任何去重候选（实义重复仍正常检出）',
       `fragDrops=${fragDrops.length}`);
 
-    // T11 [5.0.2 / 信息量保护]: isSafeToDrop 四种安全判据 + 拒绝场景
+    // T11 [5.0.3 / 信息量保护]: isSafeToDrop 四种安全判据 + 拒绝场景
     const t11 = [
       // ① 逐字相同
       ['- 端口从 8080 改到 9090', '- 端口从 8080 改到 9090', true, '逐字相同'],
@@ -174,7 +174,7 @@ async function run() {
       'T11 isSafeToDrop 四种安全判据正确 + 三种危险场景全部拦下',
       t11bad.length ? JSON.stringify(t11bad) : `${t11.length}/${t11.length}`);
 
-    // T12 [5.0.2]: detectDuplicates 默认开启安全保护，危险候选进 unsafeSkips 而非 drops
+    // T12 [5.0.3]: detectDuplicates 默认开启安全保护，危险候选进 unsafeSkips 而非 drops
     const t12a = fx.store.createTopic({ name: '索引条目对照表', triggers: ['索引对照'], actor: 'lead' });
     const t12b = fx.store.createTopic({ name: '索引条目备查清单', triggers: ['索引备查'], actor: 'lead' });
     // 同一对象不同日期 —— 语义极高相似但内容不同，必须拦下
@@ -195,7 +195,7 @@ async function run() {
       'T12 默认开启保护：索引不同日期被拦入 unsafeSkips（不泄漏到 drops），真重复仍可去重',
       `blocked=${blocked.length} leaked=${leaked.length} allowed=${allowed.length} unsafe=${t12rep.summary.unsafeSkippedCount}`);
 
-    // T13 [5.0.2]: --no-safety 等价项（safetyGuard:false）应放行更多候选
+    // T13 [5.0.3]: --no-safety 等价项（safetyGuard:false）应放行更多候选
     const t13rep = await detectDuplicates(fx.store, { scope: 'all', minJaccard: 0.35, safetyGuard: false });
     ok(t13rep.summary.safetyGuardEnabled === false && t13rep.drops.length >= t12rep.drops.length && t13rep.unsafeSkips.length === 0,
       'T13 safetyGuard:false 关闭保护时 unsafeSkips 为空、候选数不减少',

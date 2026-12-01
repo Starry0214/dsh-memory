@@ -1766,9 +1766,10 @@ export class MemoryStore {
     const t = this.resolveTopic(topicRef, { create: false });
     const rows = this._liveSentences(t.id);
     let target = null;
-    if (selector.sentenceId != null) {
-      target = rows.find((r) => r.id === selector.sentenceId) || null;
-      if (!target) throw new MemError('SENTENCE_NOT_FOUND', `主题「${t.name}」里没有句子 ${selector.sentenceId}`, { topicId: t.id, sentenceId: selector.sentenceId });
+    const reqSid = selector.sentenceId != null ? Number(selector.sentenceId) : (selector.id != null ? Number(selector.id) : null);
+    if (reqSid != null) {
+      target = rows.find((r) => r.id === reqSid) || null;
+      if (!target) throw new MemError('SENTENCE_NOT_FOUND', `主题「${t.name}」里没有句子 ${reqSid}`, { topicId: t.id, sentenceId: reqSid });
     } else if (selector.sha != null) {
       target = rows.find((r) => r.sha === selector.sha) || null;
       if (!target) throw new MemError('SENTENCE_NOT_FOUND', `主题「${t.name}」里没有 sha=${selector.sha} 的句子`, { topicId: t.id, sha: selector.sha });
