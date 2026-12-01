@@ -148,6 +148,46 @@ try {
     assert.equal(hist.items.length, 1);
     assert.equal(hist.items[0].ok, true);
   });
+
+  await runTest("T4: GET /api/local/stats aggregates .monitor.json, .integrate.json, and mem.db", async () => {
+    fs.writeFileSync(
+      path.join(localMemRoot, ".monitor.json"),
+      JSON.stringify({
+        updatedAt: Date.now(),
+        hints: { A: 12, B: 5, C: 2, D: 1, E: 0, W: 20, BRK: 0 },
+        followed: 8,
+        ignored: 12,
+        capped: 3,
+        queries: 25,
+        byDomain: { "插件解耦": 9 },
+        cost: {
+          totals: {
+            dream: { n: 2, ok: 2, inTokens: 10000, outTokens: 500, cacheReadTokens: 8000 },
+            memorySearch: { n: 20, miss: 2, durMs: 2400 },
+            checkpointWrite: { n: 4, fail: 0 },
+          },
+          daily: { "2026-12-01": { memorySearch: { n: 5 }, checkpointWrite: { n: 1 }, dream: { n: 1 } } },
+        },
+        events: [{ t: Date.now(), type: "tool", detail: { name: "memory_search" } }],
+      }),
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(localMemRoot, ".integrate.json"),
+      JSON.stringify({ integrateCount: 7, lastSuccessAt: Date.now() }),
+      "utf8"
+    );
+
+    const st = await fetch(`${localUrl}/api/local/stats`).then((r) => r.json());
+    assert.equal(st.ok, true);
+    assert.equal(st.reminders.A, 12);
+    assert.equal(st.reminders.followRatePct, 40);
+    assert.equal(st.dream.integrateCount, 7);
+    assert.equal(st.dream.cacheHitPct, 80);
+    assert.equal(st.dream.searchHitPct, 90);
+    assert.equal(st.topDomains[0].name, "插件解耦");
+    assert.equal(st.recentEvents.length, 1);
+  });
 } finally {
   await localApp.close();
   await cloudApp.close();

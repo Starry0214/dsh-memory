@@ -454,9 +454,10 @@
       <button class="nav-item active" data-tab="overview"><span class="nav-num">I</span><span>总览</span></button>
       <button class="nav-item" data-tab="search"><span class="nav-num">II</span><span>记忆检索</span></button>
       <button class="nav-item" data-tab="topics"><span class="nav-num">III</span><span>主题浏览</span></button>
-      <button class="nav-item" data-tab="sync"><span class="nav-num">IV</span><span>云端同步</span></button>
-      <button class="nav-item" data-tab="enhancers"><span class="nav-num">V</span><span>检索增强</span></button>
-      <button class="nav-item" data-tab="connect"><span class="nav-num">VI</span><span>稳定层与接入</span></button>
+      <button class="nav-item" data-tab="stats"><span class="nav-num">IV</span><span>运行统计与监控</span></button>
+      <button class="nav-item" data-tab="sync"><span class="nav-num">V</span><span>云端同步</span></button>
+      <button class="nav-item" data-tab="enhancers"><span class="nav-num">VI</span><span>检索增强</span></button>
+      <button class="nav-item" data-tab="connect"><span class="nav-num">VII</span><span>稳定层与接入</span></button>
       <div class="sidebar-footer">
         仅监听 127.0.0.1<br />独立于 DSH 运行
       </div>
@@ -578,7 +579,74 @@
         </div>
       </section>
 
-      <!-- IV. CLOUD SYNC -->
+      <!-- IV. RUNTIME STATS & MONITOR (parity with /dsh-memory/stats) -->
+      <section id="sec-stats" class="section">
+        <div class="section-head">
+          <h1 class="section-title">运行统计与监控</h1>
+          <div style="display:flex;gap:8px;align-items:center;">
+            <span class="muted" id="stats-updated">数据来源：mem.db + .monitor.json + .integrate.json</span>
+            <button class="btn sm" id="btn-reload-stats">刷新统计</button>
+          </div>
+        </div>
+
+        <div class="kpi-grid">
+          <div class="roman-frame kpi-card">
+            <div class="kpi-label"><span>提醒后回查率</span><span class="kpi-roman">I</span></div>
+            <div class="kpi-value" id="st-follow-rate">—</div>
+            <div class="kpi-meta" id="st-follow-meta">回查 — / 忽略 —</div>
+          </div>
+          <div class="roman-frame kpi-card">
+            <div class="kpi-label"><span>Dream 整合与缓存命中</span><span class="kpi-roman">II</span></div>
+            <div class="kpi-value" id="st-dream-count">—</div>
+            <div class="kpi-meta" id="st-dream-cache">缓存命中率 —</div>
+          </div>
+          <div class="roman-frame kpi-card">
+            <div class="kpi-label"><span>检索命中率 / 均耗</span><span class="kpi-roman">III</span></div>
+            <div class="kpi-value" id="st-search-hit">—</div>
+            <div class="kpi-meta" id="st-search-ms">累计 — 次 · 均耗 — ms</div>
+          </div>
+          <div class="roman-frame kpi-card">
+            <div class="kpi-label"><span>待治理事项</span><span class="kpi-roman">IV</span></div>
+            <div class="kpi-value" id="st-overlimit-cnt">—</div>
+            <div class="kpi-meta" id="st-unrefined-cnt">超限主题 / 待提炼笔记</div>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="roman-frame card">
+            <div class="card-title"><span>提醒分类统计（A/B/C/D/E/W/熔断）</span></div>
+            <div id="st-hints-grid" class="enhancer-list"></div>
+
+            <div class="card-title mt-12"><span>高频命中领域 Top 10</span></div>
+            <div id="st-domains" class="enhancer-list"></div>
+          </div>
+
+          <div class="roman-frame card">
+            <div class="card-title"><span>Token 消耗与维护概况</span></div>
+            <div id="st-cost-summary" class="enhancer-list"></div>
+
+            <div class="card-title mt-12"><span>近 14 天检索与检查点趋势</span></div>
+            <div id="st-daily14" class="enhancer-list" style="max-height:240px;overflow-y:auto;"></div>
+          </div>
+        </div>
+
+        <div class="grid-3">
+          <div class="roman-frame card">
+            <div class="card-title"><span>超限主题清单</span></div>
+            <div id="st-overlimit-list" class="topic-list" style="max-height:300px;"></div>
+          </div>
+          <div class="roman-frame card">
+            <div class="card-title"><span>待提炼会话笔记</span></div>
+            <div id="st-notes-list" class="topic-list" style="max-height:300px;"></div>
+          </div>
+          <div class="roman-frame card">
+            <div class="card-title"><span>最近监控事件（近 20 条）</span></div>
+            <div id="st-events-list" class="enhancer-list" style="max-height:300px;overflow-y:auto;"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- V. CLOUD SYNC -->
       <section id="sec-sync" class="section">
         <div class="section-head">
           <h1 class="section-title">云端同步</h1>
@@ -787,6 +855,7 @@
       $$(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
       $$(".section").forEach((s) => s.classList.toggle("active", s.id === `sec-${tab}`));
       if (tab === "topics" && !$("#topics-list").children.length) loadTopics();
+      if (tab === "stats") loadStats();
       if (tab === "sync" || tab === "enhancers") loadConfig();
       if (tab === "sync") loadSyncHistory();
       if (tab === "connect" && !state.bpData) loadBootstrap();
@@ -1120,6 +1189,103 @@
       await navigator.clipboard.writeText($("#" + id).textContent || "");
       showToast("配置已复制");
     };
+    async function loadStats() {
+      const d = await fetch("/api/local/stats").then((r) => r.json());
+      if (!d.ok) return;
+      $("#stats-updated").textContent = `更新时间：${fmtTime(d.updatedAt)}`;
+
+      const r = d.reminders || {};
+      $("#st-follow-rate").textContent = r.followRatePct != null ? `${r.followRatePct}%` : "暂无";
+      $("#st-follow-meta").textContent = `回查 ${r.followed} · 忽略 ${r.ignored} · 超窗 ${r.capped}`;
+
+      const dm = d.dream || {};
+      $("#st-dream-count").textContent = `${dm.integrateCount} 次`;
+      $("#st-dream-cache").textContent = `缓存命中 ${dm.cacheHitPct != null ? dm.cacheHitPct + "%" : "—"} · 成功 ${dm.okRuns}/${dm.runs}`;
+
+      $("#st-search-hit").textContent = dm.searchHitPct != null ? `${dm.searchHitPct}%` : "—";
+      $("#st-search-ms").textContent = `累计 ${dm.searchCount} 次 · 均耗 ${dm.searchAvgMs} ms`;
+
+      $("#st-overlimit-cnt").textContent = `${(d.overLimit || []).length} / ${(d.unrefinedNotes || []).length}`;
+      $("#st-unrefined-cnt").textContent = `超限主题 ${(d.overLimit || []).length} 个 · 待提炼笔记 ${(d.unrefinedNotes || []).length} 个`;
+
+      $("#st-hints-grid").innerHTML = [
+        ["A · 关键词命中提醒", r.A],
+        ["B · 重复错误提醒", r.B],
+        ["C · 连续失败提醒", r.C],
+        ["D · 循环空转提醒", r.D],
+        ["E · 成功同质提醒", r.E],
+        ["W · 无介入观察", r.W],
+        ["BRK · 熔断动作", r.BRK],
+      ]
+        .map(([label, val]) => `<div class="enhancer-row"><span>${label}</span><b>${Number(val || 0).toLocaleString()}</b></div>`)
+        .join("");
+
+      $("#st-domains").innerHTML = (d.topDomains || []).length
+        ? d.topDomains
+            .map((x) => `<div class="enhancer-row"><span>${esc(x.name)}</span><span class="pill gold">${x.count}</span></div>`)
+            .join("")
+        : '<div class="muted">暂无高频领域统计</div>';
+
+      const fmtTok = (n) => (n >= 10000 ? `${(n / 10000).toFixed(1)} 万` : String(n || 0));
+      $("#st-cost-summary").innerHTML = [
+        ["Dream 输入 Token", fmtTok(dm.inTokens)],
+        ["Dream 缓存命中 Token", fmtTok(dm.cacheReadTokens)],
+        ["Dream 输出 Token", fmtTok(dm.outTokens)],
+        ["检查点写入次数 / 失败", `${dm.checkpointWrites} / ${dm.checkpointFails}`],
+        ["上次 Dream 成功时间", fmtTime(dm.lastSuccessAt)],
+      ]
+        .map(([k, v]) => `<div class="enhancer-row"><span>${k}</span><b>${esc(v)}</b></div>`)
+        .join("");
+
+      $("#st-daily14").innerHTML = (d.daily14 || []).length
+        ? d.daily14
+            .slice()
+            .reverse()
+            .map(
+              (x) => `<div class="enhancer-row">
+                <span><b>${esc(x.day)}</b></span>
+                <span class="muted">检索 ${x.search} · 检查点 ${x.checkpoints} · 提醒 ${x.reminders} · Dream ${x.dream}</span>
+              </div>`
+            )
+            .join("")
+        : '<div class="muted">暂无每日趋势记录</div>';
+
+      $("#st-overlimit-list").innerHTML = (d.overLimit || []).length
+        ? d.overLimit
+            .map(
+              (t) => `<div class="topic-row" onclick="openTopic('${esc(t.id)}')">
+                <div class="topic-row-top"><span class="topic-id">${esc(t.id)}</span><span class="pill crimson">${t.ratioPct}%</span></div>
+                <div class="topic-name">${esc(t.name)}</div>
+                <div class="topic-meta">${t.chars} / ${t.limit} 字（${esc(t.tier)}）</div>
+              </div>`
+            )
+            .join("")
+        : '<div class="muted">当前无超限主题</div>';
+
+      $("#st-notes-list").innerHTML = (d.unrefinedNotes || []).length
+        ? d.unrefinedNotes
+            .map(
+              (n) => `<div class="topic-row" onclick="openTopic('${esc(n.id)}')">
+                <div class="topic-row-top"><span class="topic-id">${esc(n.id)}</span><span class="pill gold">${n.unrefined} 句待提炼</span></div>
+                <div class="topic-name">${esc(n.name)}</div>
+                <div class="topic-meta">${n.chars} 字 · ${fmtDate(n.updatedAt)}</div>
+              </div>`
+            )
+            .join("")
+        : '<div class="muted">当前无待提炼会话笔记</div>';
+
+      $("#st-events-list").innerHTML = (d.recentEvents || []).length
+        ? d.recentEvents
+            .map(
+              (e) => `<div class="enhancer-row">
+                <div><b>${esc(e.type)}</b> · <span class="muted">${fmtTime(e.t)}</span><br/><span class="muted">${esc(e.detail)}</span></div>
+              </div>`
+            )
+            .join("")
+        : '<div class="muted">暂无最近监控事件</div>';
+    }
+    $("#btn-reload-stats").addEventListener("click", () => { loadStats(); showToast("统计已刷新"); });
+
     $("#btn-refresh").addEventListener("click", () => { loadOverview(); showToast("已刷新"); });
 
     loadOverview();

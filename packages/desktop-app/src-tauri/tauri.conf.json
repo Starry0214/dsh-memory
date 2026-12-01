@@ -1,0 +1,42 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "DSH Memory",
+  "version": "5.1.0",
+  "identifier": "one.starry0214.dsh-memory",
+  "build": {
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "DSH Memory · 本地记忆控制面板",
+        "width": 1280,
+        "height": 840,
+        "minWidth": 960,
+        "minHeight": 640,
+        "resizable": true,
+        "center": true
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "icon": [
+      "icons/icon.png",
+      "icons/icon.ico"
+    ],
+    "resources": {
+      "../../../memtopic/src/**/*": "runtime/memtopic/src/",
+      "../../memory-core/src/**/*": "runtime/packages/memory-core/src/",
+      "../../cloud-sync/src/**/*": "runtime/packages/cloud-sync/src/",
+      "../../local-console/src/**/*": "runtime/packages/local-console/src/",
+      "../../local-console/bin/**/*": "runtime/packages/local-console/bin/",
+      "../../local-console/ui/**/*": "runtime/packages/local-console/ui/"
+    }
+  }
+}

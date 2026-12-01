@@ -20,6 +20,7 @@ import {
   configToEnhancerEnv,
   importEnhancersFromDsh,
 } from "./local-config.mjs";
+import { collectLocalStats } from "./stats-collector.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const UI_INDEX_PATH = path.resolve(__dirname, "..", "ui", "index.html");
@@ -226,6 +227,12 @@ export function createLocalConsoleServer(opts = {}) {
           },
           enhancers: enhancers.enabledFlags,
         });
+      }
+
+      if (method === "GET" && pathname === "/api/local/stats") {
+        const ctx = await ensureStore();
+        const stats = collectLocalStats({ store: ctx.store, memoryRoot: paths.memoryRoot });
+        return sendJson(res, 200, stats);
       }
 
       if (method === "GET" && pathname === "/api/local/search") {
