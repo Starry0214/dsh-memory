@@ -122,7 +122,8 @@ async function run() {
 
     // T7: index.js 集成检查（HOST_AI_DEPS 透传 + warmQuery 预热 + stats.json retrieval + 定时 sync + 5.0.1）
     const idxSrc = fs.readFileSync(path.resolve('index.js'), 'utf8');
-    const okIdx = idxSrc.includes('const PLUGIN_VERSION = "5.0.1";')
+    const ver = fs.readFileSync(path.resolve('version.txt'), 'utf8').trim();
+    const okIdx = idxSrc.includes(`const PLUGIN_VERSION = "${ver}";`)
       && idxSrc.includes('_SEMANTIC_SCORER.warmQuery(q)')
       && idxSrc.includes('base.retrieval = { semantic:')
       && idxSrc.includes('_SEMANTIC_SCORER.index.syncTopics(TOPICDB.store.topics()');

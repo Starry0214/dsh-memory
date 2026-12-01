@@ -858,7 +858,7 @@ const PS_BACKUP = BACKUP_ROOT.replace(/\//g, "\\");
 //   为什么是 3.0 而不是 2.9：本批改的是**语义与契约**（错误可见性、水位/候选口径、账本保护、单元写失败可归因），
 //   不是叠加特性；且事后证明最关键的修复（`archivePendingEntry`）**覆盖面比设计时以为的更宽**。
 //   历史：v2.8.4（T1）时版本号曾停在 2.5.6，导致"重启后无法据版本判断加载了哪份字节" ⇒ 三处版本落点必须同步。
-const PLUGIN_VERSION = "5.0.1";
+const PLUGIN_VERSION = "5.0.2";
 // v2.8.4（T1·**构建指纹**）：版本号是人写的常量，**不能**回答用户重启后最关心的那个问题——"这次重启到底加载了哪份字节？"
 //   事故背景（2026-09-18）：同步了新构建、重启后横幅仍打 `就绪 v2.5.6`，用户据此无法确认加载是否成功。
 //   ⇒ 加载时自读本文件，把 **字节数 + sha256 前 8 位** 打进就绪行；与磁盘副本一比即知新旧（只读自身，零副作用）。
@@ -5135,7 +5135,7 @@ function renderReviewQueueForPrompt(qr) {
 //   它也只有手工维护的 MEMORY-知识库修正历史.md，没有自动机制；我们这一步是把断掉的链接回库模式）。
 //   标记词表与原 md 脚本 `_mem-sink/audit-conflict-2.mjs` 的 MARKER 对齐（少一个词就会漏一整类更正，
 //   自测实证：漏 `先前判断有误` 会让「先前判断有误，实测为 302」这类句完全不被统计）。
-const CONFLICT_MARK_RE = /作废|已失效|不再成立|被推翻|推翻|证伪|改判|更正|订正|旧结论|已过时|废弃|不再适用|老结论|先前判断有误|原判断|误判已纠正|已被取代/i;
+const CONFLICT_MARK_RE = /作废|已失效|不再成立|被推翻|推翻|证伪|改判|更正|订正|旧结论|已过时|废弃|不再适用|老结论|先前判断有误|原判断|误判已纠正|已被取代|改版|已迁移|已切换|现改用|新接口|新版/i;
 const CONFLICT_SELF_RE = /结论时效表|主题时效链|时效索引|时效冲突指针索引/;   // 自身产出不入统计（否则每轮自我复读、越滚越大）
 // [4.5.57 / Issue #5 P0 + Issue #3] 原名「结论时效表·自动索引」与既有 T-0224「结论时效表」触发 contains 禁建区，导致每轮 create.reject 静默失败；改为独立无冲突名。
 const CONFLICT_INDEX_TOPIC = "时效冲突指针索引";
@@ -10098,6 +10098,43 @@ let _SEMANTIC_SCORER = null;
 /** [opt-p0/p2] 可插拔第二路语义召回钩子：(q, liveTopics) => Array<{ topicId: string, score: number }> */
 function registerSemanticScorer(fn) { _SEMANTIC_SCORER = (typeof fn === "function") ? fn : null; }
 
+// [5.0.2 / Issue #7] 句级时间与取代关系格式化（让 memory_search / memory_read 显式展示新旧口径）
+function topicDbSupersedeMap(store) {
+  const counts = new Map();
+  const byTopicSuperseded = new Map();
+  try {
+    const raw = (store && typeof store._jsonMeta === "function") ? store._jsonMeta("supersedes.index", []) : [];
+    if (Array.isArray(raw)) {
+      for (const rec of raw) {
+        if (!rec || rec.newId == null) continue;
+        const nid = Number(rec.newId);
+        counts.set(nid, (counts.get(nid) || 0) + 1);
+        if (rec.topicId) {
+          const tid = String(rec.topicId);
+          byTopicSuperseded.set(tid, (byTopicSuperseded.get(tid) || 0) + 1);
+        }
+      }
+    }
+  } catch { /* 无 supersedes.index 时静默返回空 */ }
+  return { counts, byTopicSuperseded };
+}
+function formatSentenceTimeTag(s, supCounts) {
+  const ts = Number((s && (s.updatedAt || s.createdAt)) || 0);
+  let tag = "";
+  if (ts > 0 && Number.isFinite(ts)) {
+    try { tag += "[" + dayStrLocal(new Date(ts)) + "] "; } catch {}
+  }
+  const nSup = (supCounts && s && s.id != null) ? (supCounts.get(Number(s.id)) || 0) : 0;
+  if (nSup > 0) tag += (nSup > 1 ? "[已取代旧版×" + nSup + "] " : "[已取代旧版] ");
+  return tag;
+}
+function formatTopicDateTag(t) {
+  const ts = Number((t && t.updatedAt) || 0);
+  if (ts > 0 && Number.isFinite(ts)) {
+    try { return " · 更新 " + dayStrLocal(new Date(ts)); } catch {}
+  }
+  return "";
+}
 function topicDbSearchTopics(store, q, { maxTopics = 6, semanticHits = null, nowMs = null } = {}) {
   const tokens = topicDbTokens(q);
   if (!tokens.length) return { hits: [], conflicts: [] };
@@ -10269,22 +10306,36 @@ function topicDbRenderSearch(store, q, { budget = TOPICDB_SEARCH_BUDGET, brief =
     return "【主题】topic:" + t.id + " @ " + (TOPIC_STATE_LABEL[t.state] || t.state) + "「" + t.name + "」"
       + (trig.length ? " triggers:" + trig.slice(0, 6).join("/") : "")
       + topicDbGenericTag(t)
-      + "（" + t.sentences + " 句 / " + t.chars + " 字" + (t.aliases && t.aliases.length ? " / 别名 " + t.aliases.length : "") + "，相关度 " + score + "）";
+      + "（" + t.sentences + " 句 / " + t.chars + " 字" + (t.aliases && t.aliases.length ? " / 别名 " + t.aliases.length : "") + formatTopicDateTag(t) + "，相关度 " + score + "）";
   };
   // [溯源纪律 2026-11-04 对齐 MiMo-Code] 命中行带 `⟪src⟫` 来源（原文件/知识档相对路径）——
   //   MiMo 的纪律是「记忆=工作索引，原始轨迹=真源，怀疑冲突时拿 session_id 回查」；我们句子表本就有 src 列，
   //   但检索结果一直不显示 ⇒ 模型看到一句话无法判断出处、更无从回查。现在直接给出来源，可 grep/read 原文核对。
-  const hitLineOf = (x, lineCap) => {
+  const _supMapSync = topicDbSupersedeMap(store);
+  const _sentLookupSync = (tid) => {
+    const m = new Map();
+    try {
+      const rt = store && typeof store.readTopic === "function" ? store.readTopic(tid) : null;
+      for (const s of (rt && Array.isArray(rt.sentences) ? rt.sentences : [])) {
+        if (s && s.text != null && !m.has(s.text)) m.set(s.text, s);
+      }
+    } catch {}
+    return m;
+  };
+  const hitLineOf = (x, lineCap, sentMap) => {
     const txt = String(x.text == null ? "" : x.text);
     const shown = (lineCap > 0 && txt.length > lineCap) ? (txt.slice(0, lineCap) + "…") : txt;
-    return "  - " + shown + (x.src ? " ⟪" + String(x.src).slice(0, 40) + "⟫" : "");
+    const sMeta = (x && x.id != null) ? x : (sentMap && sentMap.get(txt));
+    const metaTag = formatSentenceTimeTag(sMeta || x, _supMapSync.counts);
+    return "  - " + metaTag + shown + (x.src ? " ⟪" + String(x.src).slice(0, 40) + "⟫" : "");
   };
   if (!brief) {
     // detail 路径 = 4.5.16 原行为：每主题全部命中行（检索层每主题 ≤3 条）+ budget 硬截断。
     const blocks = [];
     if (conflictBlock) blocks.push(conflictBlock);
     for (const { topic: t, score, hits: hs } of hits) {
-      const body = hs.length ? hs.map((x) => hitLineOf(x, 0)).join("\n") : "  - （主题名/triggers 命中，无正文行摘录）";
+      const _sMapD = hs.length ? _sentLookupSync(t.id) : null;
+      const body = hs.length ? hs.map((x) => hitLineOf(x, 0, _sMapD)).join("\n") : "  - （主题名/triggers 命中，无正文行摘录）";
       blocks.push(topicHeadOf(t, score) + "\n" + body);
     }
     let out = headLine + blocks.join("\n\n");
@@ -10301,10 +10352,11 @@ function topicDbRenderSearch(store, q, { budget = TOPICDB_SEARCH_BUDGET, brief =
   const restTopics = [];
   const briefHeadOf = (t, score) => {
     const stLbl = TOPIC_STATE_LABEL[t.state] || t.state;
-    return "[" + t.id + "] " + t.name + "（" + stLbl + "·" + t.sentences + "句·相关度" + score + "）";
+    return "[" + t.id + "] " + t.name + "（" + stLbl + "·" + t.sentences + "句" + formatTopicDateTag(t) + "·相关度" + score + "）";
   };
   for (const { topic: t, score, hits: hs } of hits) {
-    const body = hs.length ? hitLineOf(hs[0], BRIEF_LINE_CAP) : "  - （主题名/triggers 命中，无正文行摘录）";
+    const _sMapBr = hs.length ? _sentLookupSync(t.id) : null;
+    const body = hs.length ? hitLineOf(hs[0], BRIEF_LINE_CAP, _sMapBr) : "  - （主题名/triggers 命中，无正文行摘录）";
     const block = briefHeadOf(t, score) + "\n" + body;
     if (used + block.length + 2 <= budget) { fullBlocks.push(block); used += block.length + 2; }
     else restTopics.push("- topic:" + t.id + "「" + String(t.name).slice(0, 18) + "」相关度 " + score);
@@ -10609,16 +10661,23 @@ async function topicDbRenderSearchAsync(store, q, { budget = TOPICDB_SEARCH_BUDG
   // 复用同步渲染格式：若未发生扩写/精排直接走同步渲染；否则按重排后顺序渲染
   if (!wantRerank && effectiveQ === q) return topicDbRenderSearch(store, q, { budget, brief });
   const headLine = "检索命中 " + res.hits.length + " 个主题（主题账本" + (wantRerank ? "·云端精排" : "") + (effectiveQ !== q ? "·关键词扩写:" + effectiveQ : "") + "）：\n\n";
-  const hitLineOf = (x, cap) => {
+  const _supMapAsync = topicDbSupersedeMap(store);
+  const hitLineOf = (x, cap, sentMap) => {
     const txt = String(x.text == null ? "" : x.text);
     const shown = (cap > 0 && txt.length > cap) ? (txt.slice(0, cap) + "…") : txt;
-    return "  - " + shown + (x.src ? " ⟪" + String(x.src).slice(0, 40) + "⟫" : "");
+    const sMeta = (x && x.id != null) ? x : (sentMap && sentMap.get(txt));
+    const metaTag = formatSentenceTimeTag(sMeta || x, _supMapAsync.counts);
+    return "  - " + metaTag + shown + (x.src ? " ⟪" + String(x.src).slice(0, 40) + "⟫" : "");
   };
   const blocks = [];
   for (const { topic: t, score, hits: hs } of res.hits) {
     const stLbl = TOPIC_STATE_LABEL[t.state] || t.state;
-    const hd = "[" + t.id + "] " + t.name + "（" + stLbl + "·" + t.sentences + "句·相关度" + score + "）";
-    const body = hs.length ? (brief ? hitLineOf(hs[0], 160) : hs.map((x) => hitLineOf(x, 0)).join("\n")) : "  - （主题名/triggers 命中）";
+    const hd = "[" + t.id + "] " + t.name + "（" + stLbl + "·" + t.sentences + "句" + formatTopicDateTag(t) + "·相关度" + score + "）";
+    const _sMapA = new Map();
+    if (hs.length && store && typeof store.readTopic === "function") {
+      try { for (const s of (store.readTopic(t.id).sentences || [])) { if (s && s.text != null && !_sMapA.has(s.text)) _sMapA.set(s.text, s); } } catch {}
+    }
+    const body = hs.length ? (brief ? hitLineOf(hs[0], 160, _sMapA) : hs.map((x) => hitLineOf(x, 0, _sMapA)).join("\n")) : "  - （主题名/triggers 命中）";
     blocks.push(hd + "\n" + body);
   }
   let out = headLine + blocks.join("\n\n");
@@ -15306,7 +15365,12 @@ function topicDbRegisterTools(toolSvc, deps = {}) {
         } catch (eSidR) { _showSentenceId = false; }
         // ── [5.0.1] 三层降级渲染（对标 mimocode budgeted-read.ts 的 readBudgetedSectionAware）──
         //   实现见模块级 renderBudgetedTopic()：① 全量 ② 按整句填充+分页把手 ③ 单句超长截断。
-        const header = "topic:" + t.id + " @ " + (TOPIC_STATE_LABEL[t.state] || t.state) + "「" + t.name + "」（" + t.sentences.length + " 句 / " + t.chars + " 字）"
+        const _supMapRead = topicDbSupersedeMap(TOPICDB.store);
+        const _supInTopic = _supMapRead.byTopicSuperseded.get(String(t.id)) || 0;
+        const _maxSentTs = t.sentences.reduce((mx, s) => Math.max(mx, Number((s && (s.updatedAt || s.createdAt)) || 0)), 0);
+        const _topicDateTag = _maxSentTs > 0 ? (" · 最近更新 " + dayStrLocal(new Date(_maxSentTs))) : "";
+        const _supTopicTag = _supInTopic > 0 ? (" · 含 " + _supInTopic + " 条旧句已被取代") : "";
+        const header = "topic:" + t.id + " @ " + (TOPIC_STATE_LABEL[t.state] || t.state) + "「" + t.name + "」（" + t.sentences.length + " 句 / " + t.chars + " 字" + _topicDateTag + _supTopicTag + "）"
           + "\n  triggers: " + (eff.length ? eff.join("/") : "-")
           + "\n  generic(ignored): " + (gen.length ? gen.join("/") : "-")
           + (_showSentenceId ? "\n  [寻址] 行首 [#id] 可直接传给 memory_split_topic / memory_move_sentences 的 sentence_ids（**不要抄写原文**）" : "")
@@ -15315,6 +15379,7 @@ function topicDbRegisterTools(toolSvc, deps = {}) {
           ;
         const rowOf = (s) =>
           "- " + (_showSentenceId ? ("[#" + s.id + "] ") : "")
+          + formatSentenceTimeTag(s, _supMapRead.counts)
           + s.text
           + (s.src ? " ⟪" + String(s.src).slice(0, 40) + "⟫" : "");
         const rows = t.sentences.map(rowOf);
@@ -15695,7 +15760,7 @@ export { topicDbAutoExport as __topicdbAutoExport, topicDbMarkMd as __topicdbMar
 export { COMPAT as __compat, compatSelfCheck as __compatSelfCheck, compatFinalize as __compatFinalize,
   compatSkillsList as __compatSkillsList, compatDshPkg as __compatDshPkg,
   SCHEMASTERY_MODE as __schemasteryMode, compatSchemaStub as __compatSchemaStub,
-  ensureStandardSchema as __ensureStandardSchema,
+  ensureStandardSchema as __ensureStandardSchema, formatSentenceTimeTag as __formatSentenceTimeTag, topicDbRenderSearch as __topicDbRenderSearch, CONFLICT_MARK_RE as __conflictMarkRe,
   // [4.5.61] 凭据解析测试钩子：验证「服务未就绪/缺失」时文件回退是否可用
   HOST_AI_DEPS as __hostAiDeps, readCredentialRefFromFile as __readCredentialRefFromFile,
   // [4.5.63] 稳定层注入头测试钩子：验证 end-seed 重注时附带「以本段为准」提示
