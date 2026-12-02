@@ -173,6 +173,15 @@ async function run() {
       const pbDone = q.renderPendingInstructionsPromptBlock(fx.store);
       ok(pbDone.block.includes('已完成') && pbDone.block.includes('不要重复执行'),
         'T12 5.1.1：任务书含「已完成则直接 ack done、不要重复执行」指引');
+
+      // T13 (5.1.2 / Issue #10 二次回归): ack 注册不得引用未定义变量 out
+      //   （否则对象字面量求值抛 ReferenceError → 整个 try 中断，ack 与 review_topic 都注册失败；现网 DI-0001 三轮未 ack 即此因）
+      const ackStart = idxSrc.indexOf('name: "memory_dream_ack"');
+      const revStart = idxSrc.indexOf('name: "memory_review_topic"');
+      const ackSeg = ackStart >= 0 ? idxSrc.slice(ackStart, revStart > ackStart ? revStart : ackStart + 3000) : '';
+      ok(ackSeg.length > 0 && ackSeg.includes('output: { schema') && !ackSeg.includes('output: out,')
+          && revStart > ackStart,
+        'T13 5.1.2：ack 注册使用字面量 output（不引用未定义 out），且 review_topic 紧随其后注册');
     }
   } finally {
       fxCap.cleanup();

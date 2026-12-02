@@ -866,7 +866,7 @@ const PS_BACKUP = BACKUP_ROOT.replace(/\//g, "\\");
 //   为什么是 3.0 而不是 2.9：本批改的是**语义与契约**（错误可见性、水位/候选口径、账本保护、单元写失败可归因），
 //   不是叠加特性；且事后证明最关键的修复（`archivePendingEntry`）**覆盖面比设计时以为的更宽**。
 //   历史：v2.8.4（T1）时版本号曾停在 2.5.6，导致"重启后无法据版本判断加载了哪份字节" ⇒ 三处版本落点必须同步。
-const PLUGIN_VERSION = "5.1.1";
+const PLUGIN_VERSION = "5.1.2";
 // v2.8.4（T1·**构建指纹**）：版本号是人写的常量，**不能**回答用户重启后最关心的那个问题——"这次重启到底加载了哪份字节？"
 //   事故背景（2026-09-18）：同步了新构建、重启后横幅仍打 `就绪 v2.5.6`，用户据此无法确认加载是否成功。
 //   ⇒ 加载时自读本文件，把 **字节数 + sha256 前 8 位** 打进就绪行；与磁盘副本一比即知新旧（只读自身，零副作用）。
@@ -23122,7 +23122,11 @@ compatOn(ctx, "session/event", (session, event) => {
              },
              required: ["id", "status", "receipt"],
            },
-           output: out,
+           // [5.1.2 / Issue #10] 原为 `output: out`——但本注册块所在作用域**没有 out 变量**
+           //   （out 定义在 ~L15182 的另一函数作用域），对象字面量求值即抛 ReferenceError，
+           //   被外层 catch 吞掉 ⇒ memory_dream_ack 从未注册成功（现网实证：dream 两轮都拿不到 ack 工具），
+           //   且同一 try 内紧随其后的 memory_review_topic 也被一并跳过。改为与其他 dream 工具一致的字面量 output。
+           output: { schema: { type: "string" }, render(_a, v) { return [{ type: "text", text: String(v) }] } },
            async execute(args, exec) {
              try {
                const store = TOPICDB.store;
