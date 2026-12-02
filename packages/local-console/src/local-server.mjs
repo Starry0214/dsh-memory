@@ -47,6 +47,45 @@ async function readJson(req) {
   return raw ? JSON.parse(raw) : {};
 }
 
+function normalizeChatUrl(rawUrl) {
+  const u = String(rawUrl || "https://api.deepseek.com/v1/chat/completions").trim().replace(/\/+$/, "");
+  if (u.endsWith("/chat/completions")) return u;
+  if (u.endsWith("/v1")) return `${u}/chat/completions`;
+  return `${u}/v1/chat/completions`;
+}
+
+async function callOpenAiCompatibleLlm({ url, model, apiKey, messages, timeoutMs = 30000 }, fetchImpl = fetch) {
+  const endpoint = normalizeChatUrl(url);
+  const headers = { "Content-Type": "application/json" };
+  if (apiKey) headers["Authorization"] = `Bearer ${apiKey}`;
+
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), timeoutMs);
+  try {
+    const resp = await fetchImpl(endpoint, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        model: String(model || "deepseek-chat"),
+        messages,
+        temperature: 0.2,
+        max_tokens: 1400,
+      }),
+      signal: ac.signal,
+    });
+    const rawText = await resp.text();
+    if (!resp.ok) {
+      throw new Error(`LLM HTTP ${resp.status}: ${rawText.slice(0, 240)}`);
+    }
+    const data = JSON.parse(rawText);
+    const content = data?.choices?.[0]?.message?.content;
+    if (!content) throw new Error("LLM 返回内容为空");
+    return String(content).trim();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export function createLocalConsoleServer(opts = {}) {
   const paths = resolveLocalPaths(opts);
   const host = opts.host || "127.0.0.1";
@@ -235,7 +274,10 @@ export function createLocalConsoleServer(opts = {}) {
             lastState: syncState,
             lastRun: syncHistory[0] || null,
           },
-          enhancers: enhancers.enabledFlags,
+          enhancers: {
+            ...enhancers.enabledFlags,
+            assistantLlm: Boolean(config.enhancers?.assistantLlm?.enabled),
+          },
         });
       }
 
@@ -253,6 +295,122 @@ export function createLocalConsoleServer(opts = {}) {
         core.swapStoreContext(ctx);
         const out = await core.callTool("memory_search", { query: q, detail });
         return sendJson(res, 200, { ok: true, text: out.text });
+      }
+
+      if (method === "POST" && pathname === "/api/local/ask") {
+        const body = await readJson(req);
+        const q = String(body.query || "").trim();
+        if (!q) return sendJson(res, 400, { ok: false, message: "请输入问题或检索关键词" });
+        const llmCfg = config.enhancers?.assistantLlm || {};
+        if (!llmCfg.enabled || !llmCfg.url || !llmCfg.model) {
+          return sendJson(res, 400, {
+            ok: false,
+            code: "LLM_NOT_CONFIGURED",
+            message: "请先在「VI · 模型与检索增强」启用并配置「通用问答 LLM 接口」。",
+          });
+        }
+
+        const t0 = Date.now();
+        const ctx = await ensureStore();
+        core.swapStoreContext(ctx);
+        const searchOut = await core.callTool("memory_search", { query: q, detail: true });
+        const searchText = String(searchOut?.text || "");
+
+        // Extract top cited topic IDs and load up to 12,000 chars of raw sentences as RAG context
+        const topicIds = Array.from(new Set((searchText.match(/topic:(T-\d+)/g) || []).map((x) => x.slice(6))));
+        const maxTopics = Math.max(1, Math.min(8, Number(body.maxTopics || llmCfg.maxTopics) || 5));
+        const citations = [];
+        const contextBlocks = [];
+        let totalCtxChars = 0;
+
+        for (const tid of topicIds.slice(0, maxTopics)) {
+          if (totalCtxChars >= 12000) break;
+          try {
+            const t = ctx.store.readTopic(tid);
+            const sents = Array.isArray(t.sentences) ? t.sentences : [];
+            const lines = [];
+            let blockChars = 0;
+            for (const s of sents) {
+              const line = `- ${String(s.text || "")}`;
+              if (blockChars + line.length > 3500 || totalCtxChars + blockChars + line.length > 12000) break;
+              lines.push(line);
+              blockChars += line.length + 1;
+            }
+            if (lines.length) {
+              contextBlocks.push(`【${t.id} · ${t.name}】\n${lines.join("\n")}`);
+              totalCtxChars += blockChars;
+              citations.push({ id: t.id, name: t.name, state: t.state, usedSentences: lines.length, totalSentences: sents.length });
+            }
+          } catch {}
+        }
+
+        if (!contextBlocks.length && /未找到匹配|0 命中/.test(searchText)) {
+          return sendJson(res, 200, {
+            ok: true,
+            answer: `本地记忆库中未检索到与「${q}」直接相关的记录，请尝试更换更具体的关键词。`,
+            citations: [],
+            searchText,
+            model: llmCfg.model,
+            durMs: Date.now() - t0,
+          });
+        }
+
+        const userPrompt = [
+          `用户问题：${q}`,
+          "",
+          "以下是本地记忆库检索到的真实记录（严禁编造未出现的路径、命令、ID 或人名；引用结论时请用 [T-xxxx] 标注来源）：",
+          "",
+          contextBlocks.length ? contextBlocks.join("\n\n") : searchText.slice(0, 6000),
+        ].join("\n");
+
+        const answer = await callOpenAiCompatibleLlm(
+          {
+            url: llmCfg.url,
+            model: llmCfg.model,
+            apiKey: llmCfg.apiKey,
+            messages: [
+              {
+                role: "system",
+                content:
+                  "你是用户的个人记忆库智能检索助手。请严格基于提供的记忆片段回答问题，条理清晰、直击结论，使用中文回复，并用 [T-xxxx] 标注每条结论对应的主题 ID。",
+              },
+              { role: "user", content: userPrompt },
+            ],
+          },
+          opts.fetchImpl || fetch
+        );
+
+        return sendJson(res, 200, {
+          ok: true,
+          answer,
+          citations,
+          searchText,
+          model: llmCfg.model,
+          durMs: Date.now() - t0,
+        });
+      }
+
+      if (method === "POST" && pathname === "/api/local/llm/test") {
+        const body = await readJson(req);
+        const saved = config.enhancers?.assistantLlm || {};
+        const url = String(body.url || saved.url || "").trim();
+        const model = String(body.model || saved.model || "").trim();
+        const apiKey = String(body.apiKey || saved.apiKey || "").trim();
+        if (!url || !model) {
+          return sendJson(res, 400, { ok: false, message: "请填写服务地址和模型名" });
+        }
+        const t0 = Date.now();
+        const reply = await callOpenAiCompatibleLlm(
+          {
+            url,
+            model,
+            apiKey,
+            timeoutMs: 15000,
+            messages: [{ role: "user", content: "请只回复：OK" }],
+          },
+          opts.fetchImpl || fetch
+        );
+        return sendJson(res, 200, { ok: true, reply: reply.slice(0, 80), durMs: Date.now() - t0 });
       }
 
       if (method === "GET" && pathname === "/api/local/topics") {

@@ -30,6 +30,13 @@ export function defaultLocalConfig() {
         model: "deepseek-chat",
         apiKey: "",
       },
+      assistantLlm: {
+        enabled: false,
+        url: "https://api.deepseek.com/v1/chat/completions",
+        model: "deepseek-chat",
+        apiKey: "",
+        maxTopics: 5,
+      },
     },
   };
 }
@@ -67,7 +74,7 @@ function deepMergeConfig(base, patch) {
   out.sync.intervalSec = Math.max(60, Number(out.sync.intervalSec) || 900);
   out.sync.autoSyncEnabled = Boolean(out.sync.autoSyncEnabled);
 
-  for (const key of ["embedding", "rerank", "zeroHitRewrite"]) {
+  for (const key of ["embedding", "rerank", "zeroHitRewrite", "assistantLlm"]) {
     const bSub = (b.enhancers && b.enhancers[key]) || {};
     const pSub = (p.enhancers && p.enhancers[key]) || {};
     out.enhancers[key] = {
@@ -80,6 +87,9 @@ function deepMergeConfig(base, patch) {
     if (pSub.apiKey === "") {
       out.enhancers[key].apiKey = bSub.apiKey || "";
     }
+  }
+  if (out.enhancers.assistantLlm) {
+    out.enhancers.assistantLlm.maxTopics = Math.max(1, Math.min(10, Number(out.enhancers.assistantLlm.maxTopics) || 5));
   }
   return out;
 }
@@ -140,6 +150,13 @@ export function maskConfigForUi(cfg) {
         url: c.enhancers.zeroHitRewrite.url || "https://api.deepseek.com/v1/chat/completions",
         model: c.enhancers.zeroHitRewrite.model || "deepseek-chat",
         apiKey: maskSecret(c.enhancers.zeroHitRewrite.apiKey),
+      },
+      assistantLlm: {
+        enabled: Boolean(c.enhancers.assistantLlm?.enabled),
+        url: c.enhancers.assistantLlm?.url || "https://api.deepseek.com/v1/chat/completions",
+        model: c.enhancers.assistantLlm?.model || "deepseek-chat",
+        apiKey: maskSecret(c.enhancers.assistantLlm?.apiKey),
+        maxTopics: Number(c.enhancers.assistantLlm?.maxTopics) || 5,
       },
     },
   };
@@ -230,6 +247,13 @@ export function importEnhancersFromDsh(dshHome) {
         url: qeUrl,
         model: qe.model || "deepseek-chat",
         apiKey: readCred(qe.credentialRef || qe.apiKeyEnv || "DEEPSEEK_API_KEY"),
+      },
+      assistantLlm: {
+        enabled: Boolean(qe.enabled),
+        url: qeUrl,
+        model: qe.model || "deepseek-chat",
+        apiKey: readCred(qe.credentialRef || qe.apiKeyEnv || "DEEPSEEK_API_KEY"),
+        maxTopics: 5,
       },
     },
   };

@@ -49,6 +49,17 @@ const localApp = createLocalConsoleServer({
   syncStatePath,
   host: "127.0.0.1",
   port: 0,
+  fetchImpl: async (url, init) => {
+    if (String(url).includes("/chat/completions")) {
+      return new Response(
+        JSON.stringify({
+          choices: [{ message: { content: `归纳回答：[${tid}] 本地控制台完全解耦 DSH 运行。` } }],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
+    return fetch(url, init);
+  },
   log: () => {},
 });
 const localAddr = await localApp.start();
@@ -189,6 +200,42 @@ try {
     assert.equal(st.dream.searchHitPct, 90);
     assert.equal(st.topDomains[0].name, "插件解耦");
     assert.equal(st.recentEvents.length, 1);
+  });
+
+  await runTest("T5: Universal LLM config + /api/local/llm/test + /api/local/ask RAG synthesis", async () => {
+    const saveRes = await fetch(`${localUrl}/api/local/config`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        enhancers: {
+          assistantLlm: {
+            enabled: true,
+            url: "https://mock-llm.local/v1/chat/completions",
+            model: "deepseek-chat",
+            apiKey: "sk-llm-secret-123456",
+          },
+        },
+      }),
+    }).then((r) => r.json());
+    assert.equal(saveRes.ok, true);
+    assert.equal(saveRes.config.enhancers.assistantLlm.enabled, true);
+
+    const testRes = await fetch(`${localUrl}/api/local/llm/test`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    }).then((r) => r.json());
+    assert.equal(testRes.ok, true);
+
+    const askRes = await fetch(`${localUrl}/api/local/ask`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ query: "本地控制台" }),
+    }).then((r) => r.json());
+    assert.equal(askRes.ok, true);
+    assert.match(askRes.answer, /本地控制台完全解耦/);
+    assert.equal(askRes.citations.length, 1);
+    assert.equal(askRes.citations[0].id, tid);
   });
 } finally {
   await localApp.close();
