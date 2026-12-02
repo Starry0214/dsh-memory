@@ -25,6 +25,13 @@ export function createEnvSearchEnhancers(env = process.env, { memtopicDir = "" }
     }
   })();
 
+  const credentials = {
+    resolve: async (name) => {
+      const val = env && env[name];
+      return typeof val === "string" && val.trim() ? { value: val.trim() } : null;
+    },
+  };
+
   // ① Embedding semantic provider (reuses vectors already stored in mem.db / mirror.db)
   let scorerPromise = null;
   let lastBackend = null;
@@ -47,9 +54,10 @@ export function createEnvSearchEnhancers(env = process.env, { memtopicDir = "" }
                 provider: env.MEMORY_EMBEDDING_PROVIDER || "openai",
                 endpoint: env.MEMORY_EMBEDDING_URL || "",
                 model: env.MEMORY_EMBEDDING_MODEL || "",
+                apiKey: env.MEMORY_EMBEDDING_API_KEY || "",
                 apiKeyEnv: "MEMORY_EMBEDDING_API_KEY",
               };
-              return mod.createOllamaSemanticScorer(ctx.backend, cfg, { env });
+              return mod.createOllamaSemanticScorer(ctx.backend, cfg, { env, credentials });
             })();
           }
           const scorer = await scorerPromise;
@@ -86,7 +94,7 @@ export function createEnvSearchEnhancers(env = process.env, { memtopicDir = "" }
             apiKeyEnv: "MEMORY_RERANK_API_KEY",
             timeoutMs: Number(env.MEMORY_RERANK_TIMEOUT_MS) || 2500,
           };
-          return await mod.rerankSearchHits(q, hits, cfg, { env });
+          return await mod.rerankSearchHits(q, hits, cfg, { env, credentials });
         } catch {
           return hits;
         }

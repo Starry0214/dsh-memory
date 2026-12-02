@@ -24,7 +24,18 @@ import { collectLocalStats } from "./stats-collector.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const UI_INDEX_PATH = path.resolve(__dirname, "..", "ui", "index.html");
+const BUNDLED_MEMTOPIC_DIR = path.resolve(__dirname, "..", "..", "..", "memtopic");
 const MAX_JSON_BYTES = 512 * 1024;
+
+function resolveEnhancerMemtopicDir(dataMemtopicDir, overrideDir = "") {
+  const candidates = [overrideDir, BUNDLED_MEMTOPIC_DIR, dataMemtopicDir].filter(Boolean);
+  for (const dir of candidates) {
+    if (fs.existsSync(path.join(dir, "src", "semantic-ollama.mjs")) || fs.existsSync(path.join(dir, "src", "cloud-rerank.mjs"))) {
+      return dir;
+    }
+  }
+  return dataMemtopicDir;
+}
 
 function sendJson(res, status, payload) {
   const body = JSON.stringify(payload);
@@ -113,7 +124,7 @@ export function createLocalConsoleServer(opts = {}) {
 
   function rebuildCore() {
     enhancers = createEnvSearchEnhancers(configToEnhancerEnv(config), {
-      memtopicDir: paths.memtopicDir,
+      memtopicDir: resolveEnhancerMemtopicDir(paths.memtopicDir, opts.enhancerMemtopicDir),
     });
     core = createMemoryCore({
       dbPath: paths.dbPath,

@@ -237,6 +237,59 @@ try {
     assert.equal(askRes.citations.length, 1);
     assert.equal(askRes.citations[0].id, tid);
   });
+
+  await runTest("T6: Resolves bundled memtopic/src enhancers even when data .memtopic/src is absent", async () => {
+    const seed2 = await openMemoryStore({ dbPath: localDbPath, createIfMissing: false });
+    seed2.runWrite(() => {
+      const cr2 = seed2.store.createTopic({ name: "本地控制台增强检索测试", triggers: ["本地控制台"], actor: "dream" });
+      seed2.store.setState(cr2.id, "active", { actor: "runtime", reason: "seed2" });
+      seed2.store.appendSentence({ topic: cr2.id, text: "第二条关于本地控制台的记忆，用于触发精排。", src: "test.md", actor: "dream" });
+    });
+    seed2.close();
+
+    let rerankCalled = 0;
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      if (String(url).includes("/mock-rerank")) {
+        const auth = init?.headers?.authorization || init?.headers?.Authorization || "";
+        assert.equal(auth, "Bearer sk-rerank-mock", "expected rerank API key via credentials adapter");
+        rerankCalled += 1;
+        return new Response(
+          JSON.stringify({
+            results: [
+              { index: 1, relevance_score: 0.99 },
+              { index: 0, relevance_score: 0.5 },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      return origFetch(url, init);
+    };
+
+    try {
+      await origFetch(`${localUrl}/api/local/config`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          enhancers: {
+            rerank: {
+              enabled: true,
+              url: "https://mock-rerank.local/v1/rerank",
+              model: "bge-reranker-v2-m3",
+              apiKey: "sk-rerank-mock",
+            },
+          },
+        }),
+      });
+
+      const srch = await origFetch(`${localUrl}/api/local/search?q=${encodeURIComponent("本地控制台")}`).then((r) => r.json());
+      assert.equal(srch.ok, true);
+      assert.equal(rerankCalled >= 1, true, "expected bundled cloud-rerank.mjs to be loaded and called");
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 } finally {
   await localApp.close();
   await cloudApp.close();
