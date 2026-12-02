@@ -73,7 +73,7 @@ async function run() {
         && reEnqueueDone.ok && reEnqueueDone.idempotent === true && reEnqueueDone.status === 'done',
       'T5 Issue #10 案例 B：ack 后状态永久 done，再次 ack 或同指令重新入队均幂等跳过不重跑');
 
-    // T6: index.js 集成挂点与版本号 5.0.4 检查
+    // T6: index.js 集成挂点与版本号三处同步检查
     const idxSrc = fs.readFileSync(path.resolve('index.js'), 'utf8');
     const pkgVer = JSON.parse(fs.readFileSync(path.resolve('package.json'), 'utf8')).version;
     const txtVer = fs.readFileSync(path.resolve('version.txt'), 'utf8').trim();
@@ -81,9 +81,9 @@ async function run() {
         && idxSrc.includes('name: "memory_dream_ack"')
         && idxSrc.includes('dreamPendingInstr.promoteInstructionsBeforeCompact(')
         && idxSrc.includes('dreamPendingInstr.settlePendingInstructions(')
-        && idxSrc.includes('const PLUGIN_VERSION = "5.0.4";')
-        && pkgVer === '5.0.4' && txtVer === '5.0.4',
-      'T6 index.js 完整接入待执行指令队列/防回收/回执工具/结算核对且版本号同步 5.0.4');
+        && Boolean(txtVer) && idxSrc.includes(`const PLUGIN_VERSION = "${txtVer}";`)
+        && pkgVer === txtVer,
+      `T6 index.js 完整接入待执行指令队列/防回收/回执工具/结算核对且版本号三处同步 (${txtVer})`);
     // T7 (P1-b): 正文中间引用【待 dream 执行】的反例绝不误判为指令
     const falsePositive = '[22:20](future) 复盘：#10 的问题是【待 dream 执行】标记会被当普通笔记回收';
     const trueAtCmd = '[22:20](future) @dream: 对 T-0794 执行旧口径整句替换';

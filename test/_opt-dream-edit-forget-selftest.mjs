@@ -61,11 +61,11 @@ async function run() {
     ok(!hasUnsafeHalfWrite && hasSafeReject,
       'T5 Issue #8：index.js topic:/rel: 两条 edit 分支均已移除先 append 后 delete 半写逻辑并接入子串提示与幂等删旧');
 
-    // T6: 版本号三处同步 5.0.4
+    // T6: 版本号三处同步
     const pkgVer = JSON.parse(fs.readFileSync(path.resolve('package.json'), 'utf8')).version;
     const txtVer = fs.readFileSync(path.resolve('version.txt'), 'utf8').trim();
-    ok(idxSrc.includes('const PLUGIN_VERSION = "5.0.4";') && pkgVer === '5.0.4' && txtVer === '5.0.4',
-      'T6 版本号三处同步 5.0.4', `pkg=${pkgVer} txt=${txtVer}`);
+    ok(Boolean(txtVer) && idxSrc.includes(`const PLUGIN_VERSION = "${txtVer}";`) && pkgVer === txtVer,
+      `T6 版本号三处同步 (${txtVer})`, `pkg=${pkgVer} txt=${txtVer}`);
   } finally {
     fx.cleanup();
   }

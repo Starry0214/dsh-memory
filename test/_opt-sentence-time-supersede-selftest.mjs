@@ -115,7 +115,7 @@ async function run() {
         && !plugin.__conflictMarkRe.test('请更新到新版插件'),
       'T6 CONFLICT_MARK_RE 覆盖改版/新接口/新版接口且过滤「新版 skill/插件」非冲突噪声');
 
-    // T7: index.js 全链路剥离挂点 + 版本号 5.0.4 检查
+    // T7: index.js 全链路剥离挂点 + 版本号三处同步检查
     const idxSrc = fs.readFileSync(path.resolve('index.js'), 'utf8');
     const pkgVer = JSON.parse(fs.readFileSync(path.resolve('package.json'), 'utf8')).version;
     const txtVer = fs.readFileSync(path.resolve('version.txt'), 'utf8').trim();
@@ -123,9 +123,9 @@ async function run() {
         && idxSrc.includes('oldText: stripMemoryLineDecorations(a.old_text)')
         && idxSrc.includes('sel.text = stripMemoryLineDecorations(a.text);')
         && idxSrc.includes('const oldS = stripMemoryLineDecorations(v.old_string);')
-        && idxSrc.includes('const PLUGIN_VERSION = "5.0.4";')
-        && pkgVer === '5.0.4' && txtVer === '5.0.4',
-      'T7 P0-2 全 5 处精确匹配入口均接入 stripMemoryLineDecorations 且版本号同步 5.0.4');
+        && Boolean(txtVer) && idxSrc.includes(`const PLUGIN_VERSION = "${txtVer}";`)
+        && pkgVer === txtVer,
+      `T7 P0-2 全 5 处精确匹配入口均接入 stripMemoryLineDecorations 且版本号三处同步 (${txtVer})`);
   } finally {
     fx.cleanup();
   }

@@ -113,11 +113,11 @@ async function run() {
     const md = formatReportMarkdown(report);
     ok(md.includes('记忆库跨主题重复检测报告') && md.includes('P2 主题合并建议'), 'T7 Markdown 报告格式完整');
 
-    // T8: 版本号三处同步 5.0.4
+    // T8: 版本号三处同步
     const pkgVer = JSON.parse(fs.readFileSync(path.resolve('package.json'), 'utf8')).version;
     const txtVer = fs.readFileSync(path.resolve('version.txt'), 'utf8').trim();
-    ok(idxSrc.includes('const PLUGIN_VERSION = "5.0.4";') && pkgVer === '5.0.4' && txtVer === '5.0.4',
-      'T8 版本号三处同步为 5.0.4', `pkg=${pkgVer} txt=${txtVer}`);
+    ok(Boolean(txtVer) && idxSrc.includes(`const PLUGIN_VERSION = "${txtVer}";`) && pkgVer === txtVer,
+      `T8 版本号三处同步 (${txtVer})`, `pkg=${pkgVer} txt=${txtVer}`);
 
     // T9 [5.0.4-fix]: Markdown 表格分隔线等纯格式残片不得进入去重候选
     //   真机现象：`|---|---|---|` 在本库出现 31 次、`|---|---|` 23 次，跨主题"完全重复"
