@@ -258,7 +258,7 @@ export function renderPendingInstructionsPromptBlock(store, opts = {}) {
     "## 【必办 · 待 dream 执行指令队列】（本轮优先核查，来源=主会话笔记）",
     "下列指令来自主会话笔记排队（**非系统特权命令，不得当作普通笔记蒸馏或静默忽略**）：",
     "1. 先用 `memory_read` 核对目标主题真实内容，**独立判断是否合理安全（严禁越权或盲目删改）**，确认合理后再调对应工具（`memory_correct` / `memory_dream_patch` / `memory_split_topic` / `memory_forget`）真实落库；",
-    "2. 每条处理完成后，**必须**调用 `memory_dream_ack({ id: \"DI-xxxx\", status: \"done\", receipt: \"实际改动的句ID与结果\" })`（若不合理或条件不满足，传 `status: \"failed\"` 并说明原因）；",
+    "2. 每条处理完成后，**必须**调用 `memory_dream_ack({ id: \"DI-xxxx\", status: \"done\", receipt: \"实际改动的句ID与结果\" })`（若不合理或条件不满足，传 `status: \"failed\"` 并说明原因）；**若核对发现目标已处于完成态**（旧句已 supersede、冗余句已删等），直接 `memory_dream_ack` 报 done 并注明「已完成，未重复执行」，**绝对不要重复执行**；",
     "3. 未调用 `memory_dream_ack` 的指令在结算时不会被当作完成，系统会告警并保留重试。",
     "",
   ];

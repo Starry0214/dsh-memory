@@ -162,6 +162,17 @@ async function run() {
       } finally {
         fxLong.cleanup();
       }
+
+      // T11 (5.1.1 / Issue #10 现网回归): dream 子代理 allow 白名单必须包含 ack/correct/forget，否则回执工具不可调用
+      const allowLine = (idxSrc.split('\n').find((l) => l.includes('toolFilter: { allow:') && l.includes('memory_dream_patch')) || '');
+      ok(allowLine.includes('"memory_dream_ack"') && allowLine.includes('"memory_correct"') && allowLine.includes('"memory_forget"'),
+        'T11 5.1.1：dream toolFilter.allow 含 memory_dream_ack / memory_correct / memory_forget');
+
+      // T12: 任务书要求「目标已处于完成态时直接 ack done、不要重复执行」
+      q.enqueuePendingInstruction(fx.store, { text: '@dream: 对 T-0700 执行只读核对（不修改内容）', noteTopicId: 'T-0700' });
+      const pbDone = q.renderPendingInstructionsPromptBlock(fx.store);
+      ok(pbDone.block.includes('已完成') && pbDone.block.includes('不要重复执行'),
+        'T12 5.1.1：任务书含「已完成则直接 ack done、不要重复执行」指引');
     }
   } finally {
       fxCap.cleanup();

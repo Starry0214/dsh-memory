@@ -866,7 +866,7 @@ const PS_BACKUP = BACKUP_ROOT.replace(/\//g, "\\");
 //   为什么是 3.0 而不是 2.9：本批改的是**语义与契约**（错误可见性、水位/候选口径、账本保护、单元写失败可归因），
 //   不是叠加特性；且事后证明最关键的修复（`archivePendingEntry`）**覆盖面比设计时以为的更宽**。
 //   历史：v2.8.4（T1）时版本号曾停在 2.5.6，导致"重启后无法据版本判断加载了哪份字节" ⇒ 三处版本落点必须同步。
-const PLUGIN_VERSION = "5.1.0";
+const PLUGIN_VERSION = "5.1.1";
 // v2.8.4（T1·**构建指纹**）：版本号是人写的常量，**不能**回答用户重启后最关心的那个问题——"这次重启到底加载了哪份字节？"
 //   事故背景（2026-09-18）：同步了新构建、重启后横幅仍打 `就绪 v2.5.6`，用户据此无法确认加载是否成功。
 //   ⇒ 加载时自读本文件，把 **字节数 + sha256 前 8 位** 打进就绪行；与磁盘副本一比即知新旧（只读自身，零副作用）。
@@ -25092,7 +25092,9 @@ lessonFeedText + "\n" +
           //          deny 只移除 write/edit，run_code 保留传输默认在工具集（宿主源码 dsh-tools/lib/index.js restrict() 实证）。
           // v2.3.2(dream-patch): 检查点模式后子代理零写需求 → 纯只读 allow 白名单（物理无 write/edit/pwsh），
           //          避免再出现 run_code/pwsh 绕行不确定性；run_code 为保留传输不可点名，此处亦无需它。
-          toolFilter: { allow: ["read", "grep", "glob", "memory_search", "memory_size_preview", "dsh_spiral_thresh", "dsh_maint_thresh", "memory_dream_patch", "memory_split_topic", "memory_move_sentences", "memory_review_topic"] },
+          // [5.1.1 / Issue #10] 补 memory_dream_ack（回执）+ memory_correct / memory_forget（任务书里明确要求 dream 调用）；
+          //          缺 ack 会导致「指令执行完成却永远无法回执 → 结算 unhandled → 3 轮后误标 failed」（现网 DI-0001 实证）。
+          toolFilter: { allow: ["read", "grep", "glob", "memory_search", "memory_size_preview", "dsh_spiral_thresh", "dsh_maint_thresh", "memory_dream_patch", "memory_dream_ack", "memory_correct", "memory_forget", "memory_split_topic", "memory_move_sentences", "memory_review_topic"] },
         });
         if (!run || !run.id) {   // [4.5.18 A-G8] 空 run.id ⇒ fail-closed（登记 no-op 会让插件子代理被当普通子代理）
           cwarn("[dsh-memory] 自动整合启动失败：空 run.id，按失败处理");
