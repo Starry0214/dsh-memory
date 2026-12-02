@@ -1,4 +1,4 @@
-// test/_opt-dream-edit-forget-selftest.mjs —— [5.0.3 / Issue #8 & #9] dream edit 半写阻断 + memory_forget({sentenceId}) 精确删重复句自测
+// test/_opt-dream-edit-forget-selftest.mjs —— [5.0.4 / Issue #8 & #9] dream edit 半写阻断 + memory_forget({sentenceId}) 精确删重复句自测
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -61,11 +61,11 @@ async function run() {
     ok(!hasUnsafeHalfWrite && hasSafeReject,
       'T5 Issue #8：index.js topic:/rel: 两条 edit 分支均已移除先 append 后 delete 半写逻辑并接入子串提示与幂等删旧');
 
-    // T6: 版本号三处同步 5.0.3
+    // T6: 版本号三处同步 5.0.4
     const pkgVer = JSON.parse(fs.readFileSync(path.resolve('package.json'), 'utf8')).version;
     const txtVer = fs.readFileSync(path.resolve('version.txt'), 'utf8').trim();
-    ok(idxSrc.includes('const PLUGIN_VERSION = "5.0.3";') && pkgVer === '5.0.3' && txtVer === '5.0.3',
-      'T6 版本号三处同步 5.0.3', `pkg=${pkgVer} txt=${txtVer}`);
+    ok(idxSrc.includes('const PLUGIN_VERSION = "5.0.4";') && pkgVer === '5.0.4' && txtVer === '5.0.4',
+      'T6 版本号三处同步 5.0.4', `pkg=${pkgVer} txt=${txtVer}`);
   } finally {
     fx.cleanup();
   }

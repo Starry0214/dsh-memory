@@ -1,4 +1,4 @@
-// test/_opt-sentence-time-supersede-selftest.mjs —— [5.0.3 / Issue #7] memory_search / memory_read 句级时间、取代关系、零读库性能与全路径装饰剥离自测
+// test/_opt-sentence-time-supersede-selftest.mjs —— [5.0.4 / Issue #7] memory_search / memory_read 句级时间、取代关系、零读库性能与全路径装饰剥离自测
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -115,7 +115,7 @@ async function run() {
         && !plugin.__conflictMarkRe.test('请更新到新版插件'),
       'T6 CONFLICT_MARK_RE 覆盖改版/新接口/新版接口且过滤「新版 skill/插件」非冲突噪声');
 
-    // T7: index.js 全链路剥离挂点 + 版本号 5.0.3 检查
+    // T7: index.js 全链路剥离挂点 + 版本号 5.0.4 检查
     const idxSrc = fs.readFileSync(path.resolve('index.js'), 'utf8');
     const pkgVer = JSON.parse(fs.readFileSync(path.resolve('package.json'), 'utf8')).version;
     const txtVer = fs.readFileSync(path.resolve('version.txt'), 'utf8').trim();
@@ -123,9 +123,9 @@ async function run() {
         && idxSrc.includes('oldText: stripMemoryLineDecorations(a.old_text)')
         && idxSrc.includes('sel.text = stripMemoryLineDecorations(a.text);')
         && idxSrc.includes('const oldS = stripMemoryLineDecorations(v.old_string);')
-        && idxSrc.includes('const PLUGIN_VERSION = "5.0.3";')
-        && pkgVer === '5.0.3' && txtVer === '5.0.3',
-      'T7 P0-2 全 5 处精确匹配入口均接入 stripMemoryLineDecorations 且版本号同步 5.0.3');
+        && idxSrc.includes('const PLUGIN_VERSION = "5.0.4";')
+        && pkgVer === '5.0.4' && txtVer === '5.0.4',
+      'T7 P0-2 全 5 处精确匹配入口均接入 stripMemoryLineDecorations 且版本号同步 5.0.4');
   } finally {
     fx.cleanup();
   }

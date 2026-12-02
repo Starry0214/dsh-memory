@@ -328,6 +328,7 @@ import * as p3Readside from "./p3-readside.js";
 import * as searchHelpers from "./src/search-helpers.js";
 import * as dbMaint from "./src/db-maintenance.js";
 import * as dreamCapGuard from "./src/dream-capacity-guard.js";
+import * as dreamPendingInstr from "./src/dream-pending-instructions.js";
 import * as semanticMod from "./memtopic/src/semantic-ollama.mjs";
 import * as cloudRerank from "./memtopic/src/cloud-rerank.mjs";
 import * as cloudLlm from "./memtopic/src/cloud-llm-assist.mjs";
@@ -858,7 +859,7 @@ const PS_BACKUP = BACKUP_ROOT.replace(/\//g, "\\");
 //   为什么是 3.0 而不是 2.9：本批改的是**语义与契约**（错误可见性、水位/候选口径、账本保护、单元写失败可归因），
 //   不是叠加特性；且事后证明最关键的修复（`archivePendingEntry`）**覆盖面比设计时以为的更宽**。
 //   历史：v2.8.4（T1）时版本号曾停在 2.5.6，导致"重启后无法据版本判断加载了哪份字节" ⇒ 三处版本落点必须同步。
-const PLUGIN_VERSION = "5.0.3";
+const PLUGIN_VERSION = "5.0.4";
 // v2.8.4（T1·**构建指纹**）：版本号是人写的常量，**不能**回答用户重启后最关心的那个问题——"这次重启到底加载了哪份字节？"
 //   事故背景（2026-09-18）：同步了新构建、重启后横幅仍打 `就绪 v2.5.6`，用户据此无法确认加载是否成功。
 //   ⇒ 加载时自读本文件，把 **字节数 + sha256 前 8 位** 打进就绪行；与磁盘副本一比即知新旧（只读自身，零副作用）。
@@ -5576,6 +5577,11 @@ function noteTopicCompact(store, topicId, opts) {
       const wr = store.appendSentence({ topic: tid, text: pointerText, src: "note-compact", actor: "runtime" });
       pointerSentenceId = (wr && wr.sentenceId) || null;
     }
+    // [5.0.4 / Issue #10] 收敛删除快照句前，先把命中「待 dream 执行」的指令升格到持久化队列，绝不随快照静默回收
+    try {
+      const _snapSents = live.filter((s) => s && Number.isFinite(Number(s.id)) && Number(s.id) <= Number(snap.maxId));
+      dreamPendingInstr.promoteInstructionsBeforeCompact(store, _snapSents, tid);
+    } catch (eProm) { /* 升格失败不阻断，但队列已有记录 */ }
     // 快照外句子基线（③ 断言：未被本流程删除/改写）
     const outside = new Map();
     for (const s of live) { const sid = Number(s && s.id); if (Number.isFinite(sid) && sid > Number(snap.maxId)) outside.set(String(sid), String((s && s.sha) || "")); }
@@ -6270,6 +6276,13 @@ function buildDreamPromptLibrary(extras) {
     + "## Capacity / Prune\n" + cap + "\n"
     + reviewBlock + "\n"
     + (noteBlock ? noteBlock + "\n" : "")
+    + (() => {
+      try {
+        const _pi = dreamPendingInstr.renderPendingInstructionsPromptBlock(store);
+        DREAM_PENDING_INSTR_ROUND = _pi.fedIds || [];
+        return _pi.block ? (_pi.block + "\n") : "";
+      } catch { DREAM_PENDING_INSTR_ROUND = []; return ""; }
+    })()
     + _PS_PH
     + lessons + "\n\n"
     + "## Self-Calibration\n- D: " + String(p.calibStats || "数据不足") + "\n- E: " + String(p.eCalibStats || "数据不足") + "\n"
@@ -8247,6 +8260,7 @@ let DREAM_ROUND_WROTE = null;
 let DREAM_WRITTEN_RELS = null;   // v2.4.20：本轮 memory_dream_patch 成功落盘 rel 集合（settle 清）——「本轮已写」文件级判定 + 提取一致性核对
 let DREAM_WRITTEN_TOPICS = null;  // [task-54] 库模式：本轮写库成功的 topicId 集合（体检按主题算「本轮已写」）
 let DREAM_ROUND_SUPERSEDE_COUNT = 0;  // [4.5.55] 本轮 dream 自动 supersede 句数统计
+let DREAM_PENDING_INSTR_ROUND = [];    // [5.0.4 / Issue #10] 本轮投喂给 dream 的待执行指令 id 列表
 // v2.0.1: 按会话 id 分桶——原全局单例 TURN_CUR/SPIRAL_WIN 在多主会话并发时互相腰斩周期/清空滑窗（08-24 阈值标定实证）
 const SPIRAL_BUCKETS = new Map();  // sid -> { cur: 任务周期画像|null, win: 滑窗[], ws: 工作空间尾段, lastUserAt, stepsSinceUser }
 function spiralBucket(sid) {
@@ -23128,6 +23142,35 @@ compatOn(ctx, "session/event", (session, event) => {
      if (toolSvc !== undefined && typeof toolSvc.register === "function") {
        try {
          compatTool(toolSvc, {
+           name: "memory_dream_ack",
+           description: "【仅 dream 整合子代理】回执「待 dream 执行指令队列」里的指令执行结果（done 或 failed），写持久化回执与审计并防重复执行。",
+           parameters: {
+             type: "object",
+             properties: {
+               id: { type: "string", description: "指令 ID（如 DI-0001）" },
+               status: { type: "string", enum: ["done", "failed"], description: "执行结果：done=已完成落库，failed=无法执行" },
+               receipt: { type: "string", description: "简述实际执行的动作、改动的主题/句子 ID 或失败原因" },
+             },
+             required: ["id", "status", "receipt"],
+           },
+           output: out,
+           async execute(args, exec) {
+             try {
+               const store = TOPICDB.store;
+               if (!store) return topicDbUnavailable();
+               const _sid = String((exec && exec.agent && exec.agent.session && exec.agent.session.id) || "");
+               const _g = _sid ? SUBAGENT_GUARDS.get(_sid) : null;
+               if (!_g || String(_g.kind) !== "dream") {
+                 return JSON.stringify({ ok: false, code: "DREAM_ONLY", message: "memory_dream_ack 仅 dream 整合子代理可用" });
+               }
+               const a = (args && typeof args === "object") ? args : {};
+               return JSON.stringify(dreamPendingInstr.ackPendingInstruction(store, {
+                 id: a.id, status: a.status, receipt: a.receipt, actor: "dream",
+               }));
+             } catch (e) { return JSON.stringify(topicDbMemErr(e)); }
+           },
+         });
+         compatTool(toolSvc, {
            name: "memory_review_topic",
            description: "【仅 dream 整合子代理】裁决 needs_review 待审主题（导入期按名字判出的「疑似近重复」）。"
              + "先 memory_read <topic> 读正文，再与候选主题对比内容：内容独特 ⇒ verdict:\"keep\"（转 active）；"
@@ -23343,6 +23386,12 @@ compatOn(ctx, "session/event", (session, event) => {
                let cur = [];
                try { cur = (store.readTopic(t.id).sentences || []); } catch (eR) { cur = []; }
                // [4.5.2 C1'] 指针行不参与后缀判等（否则新 note 文本碰巧以指针结尾会被误判重复）
+               if (dreamPendingInstr.isPendingDreamInstruction(text)) {
+                 const _qPre = dreamPendingInstr.listPendingInstructions(store).find((r) => r && r.key === dreamPendingInstr.normalizeInstructionKey(text));
+                 if (_qPre && (_qPre.status === "done" || _qPre.status === "pending")) {
+                   return JSON.stringify({ ok: true, duplicate: true, idempotent: true, topicId: String(t.id), topicName: name, queuedInstruction: { id: _qPre.id, status: _qPre.status, targetTopicId: _qPre.targetTopicId, receipt: _qPre.receipt || null }, note: _qPre.status === "done" ? "该「待 dream 执行」指令此前已执行完成（幂等跳过，不会重复执行）" : "该「待 dream 执行」指令已在待执行队列中（幂等跳过）" });
+                 }
+               }
                const dup = cur.find((s) => { const tx = String((s && s.text) || ""); return !isNotePointerText(tx) && tx.trim().endsWith(text); });
                if (dup) return JSON.stringify({ ok: true, duplicate: true, topicId: String(t.id), topicName: name, sentenceId: dup.id, note: "同内容已存在，未重复追加。可直接复用该句；想找相关旧结论时用 memory_search(\"<关键词>\")" });
                // [4.5.6 ③] archived 主题：**写路径先复活再 append**（方案 B；读/搜不复活）。
@@ -23366,8 +23415,15 @@ compatOn(ctx, "session/event", (session, event) => {
                const stamp = pad(d.getHours()) + ":" + pad(d.getMinutes());
                const body = "[" + stamp + "]" + (a.kind ? "(" + String(a.kind) + ") " : " ") + text;
                const wr = store.appendSentence({ topic: t.id, text: body, src: "note:" + sid8, actor: "runtime" });
+               let _queuedInstr = null;
+               try {
+                 if (dreamPendingInstr.isPendingDreamInstruction(body)) {
+                   const _eq = dreamPendingInstr.enqueuePendingInstruction(store, { text: body, noteTopicId: String(t.id), noteSentenceId: wr && wr.sentenceId, source: "memory_note" });
+                   if (_eq && _eq.ok && _eq.record) _queuedInstr = { id: _eq.record.id, status: _eq.record.status, targetTopicId: _eq.record.targetTopicId };
+                 }
+               } catch (eEq) { /* 入队异常不阻断笔记落盘 */ }
                try { monitorEvent("note", "append " + String(t.id) + " " + body.length + "字"); } catch (eM) { /* 监控失败不影响结果 */ }
-               return JSON.stringify({ ok: true, topicId: String(t.id), topicName: name, sentenceId: wr && wr.sentenceId, created: created, chars: body.length, total: cur.length + 1, note: "已追加到本会话笔记；dream 整合时会提炼。若这条与既有结论相关，先 memory_search(\"<关键词>\") 查是否已有——避免重复记录或漏掉更早结论" });
+               return JSON.stringify({ ok: true, topicId: String(t.id), topicName: name, sentenceId: wr && wr.sentenceId, created: created, chars: body.length, total: cur.length + 1, queuedInstruction: _queuedInstr, note: _queuedInstr ? ("已入队待 dream 执行指令 " + _queuedInstr.id + "（持久化队列，不会被 note-compact 静默删除）") : "已追加到本会话笔记；dream 整合时会提炼。若这条与既有结论相关，先 memory_search(\"<关键词>\") 查是否已有——避免重复记录或漏掉更早结论" });
              } catch (e) { return JSON.stringify(topicDbMemErr(e)); }
            }
          });
@@ -24986,7 +25042,9 @@ lessonFeedText + "\n" +
           } catch (eOP) { _overPossible = true; }   // 档位判定失败 ⇒ 按"可能有活"，绝不误跳
           try { _preNoteStats = noteUnrefinedStats(TOPICDB.store, _preRows); } catch (eNP0) { _preNoteStats = { topics: 0, sentences: 0, total: 0, items: [] }; }
           const _noteWorkPre = Number(_preNoteStats.topics) > 0 || Number(_preNoteStats.sentences) > 0;
-          if (!_overPossible && !_noteWorkPre && Number(lessonPickN) === 0) {
+          let _hasPendingInstr = false;
+          try { _hasPendingInstr = dreamPendingInstr.listPendingInstructions(TOPICDB.store, { status: "pending" }).length > 0; } catch {}
+          if (!_overPossible && !_noteWorkPre && Number(lessonPickN) === 0 && !_hasPendingInstr) {
             return _dreamEmptyRound("库模式预信号全空：无本档超限主题（main>9000 / detail>40000 / index>200000）/无待提炼笔记/无待沉淀 lesson");
           }
         }
@@ -25520,6 +25578,17 @@ lessonFeedText + "\n" +
                   } catch (e) {}
                 }, 0);
               };
+              // [5.0.4 / Issue #10] 结算核对待 dream 执行指令队列（未 ack 一律告警并保留重试，绝不假成功）
+              try {
+                if (TOPICDB.enabled && TOPICDB.store && Array.isArray(DREAM_PENDING_INSTR_ROUND) && DREAM_PENDING_INSTR_ROUND.length) {
+                  const _piSettle = dreamPendingInstr.settlePendingInstructions(TOPICDB.store, { fedIds: DREAM_PENDING_INSTR_ROUND });
+                  if (_piSettle.unhandled.length) {
+                    const _uTxt = _piSettle.unhandled.map((x) => x.id + "(" + x.attempts + "/" + x.maxAttempts + ")").join(",");
+                    health.push("待 dream 执行指令未回执（未完成，已保留重试）：" + _uTxt);
+                    cwarn("[dsh-memory] [pending-instr] 本轮未回执指令：" + _uTxt);
+                  }
+                }
+              } catch (ePiS) { cwarn("[dsh-memory] 待执行指令结算异常（跳过）: " + ((ePiS && ePiS.message) || String(ePiS))); }
               // [4.5.55 硬约束④] 结算兜底自动分片 + 真实 capacity_incomplete 判定 + 本轮 supersede 统计
               let _capSummary = "";
               let _capVerdict = "ok";
@@ -25588,6 +25657,7 @@ DREAM_ROUND_WROTE = null;   // v2.4.15(lesson-settle-hard): 证据缓冲同步�
             DREAM_WRITTEN_RELS = null;   // v2.4.20: 同步清
             DREAM_WRITTEN_TOPICS = null;   // [task-54] 库模式主题级「本轮已写」同步清
             DREAM_ROUND_SUPERSEDE_COUNT = 0;
+            DREAM_PENDING_INSTR_ROUND = [];
             // v3.1.0（A 次挂点）：dream 结算后顺带刷新检索索引（异步、不 await、异常不外泄）；
             //   此刻 settleListener 仍在作用域 ⇒ 真建了才播报一行（自动/定期轮恒静默）。
             try { void refreshSearchIndex({ reason: "dream-settle", listener: settleListener }); } catch (e) {}
@@ -25602,6 +25672,7 @@ DREAM_ROUND_WROTE = null;   // v2.4.15(lesson-settle-hard): 证据缓冲同步�
             DREAM_WRITTEN_RELS = null;   // v2.4.20: 同步清
             DREAM_WRITTEN_TOPICS = null;   // [task-54] 库模式主题级「本轮已写」同步清
             DREAM_ROUND_SUPERSEDE_COUNT = 0;
+            DREAM_PENDING_INSTR_ROUND = [];
             try { guardClear(String(run.id || "")); } catch (eG) {}   // v2.4.28（D4）：结算异常清看护
           }
         };
@@ -25617,6 +25688,7 @@ DREAM_ROUND_WROTE = null;   // v2.4.15(lesson-settle-hard): 证据缓冲同步�
             DREAM_WRITTEN_RELS = null;   // v2.4.20: 同步清
             DREAM_WRITTEN_TOPICS = null;   // [task-54] 库模式主题级「本轮已写」同步清
             DREAM_ROUND_SUPERSEDE_COUNT = 0;
+            DREAM_PENDING_INSTR_ROUND = [];
             try { guardClear(String(run.id || "")); } catch (eG) {}   // v2.4.28（D4）：失败路径清看护
         }).finally(() => { try { void refreshSearchIndex({ reason: "dream-settle-fallback" }); } catch (e) {} });        // v2.2.4: DREAM_TRACK 占位已上移至 runDreamPipeline 入口（同步段），此处不再重设（避免刷新心跳基准）
         dreamProgressPatch({ status: "running", reason: reason, startedAt: Date.now(), steps: 0, lastTool: "-" });
