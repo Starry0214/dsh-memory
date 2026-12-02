@@ -81,7 +81,7 @@ jobs:
       - name: Create or update GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          name: "${{ github.ref_name }} — 独立桌面端控制台 + 解耦与云端中枢预览"
+          name: "${{ github.ref_name }} — 半自动微 Agent Dream + 思考模式 + 独立桌面端"
           prerelease: true
           generate_release_notes: true
           body: |
@@ -94,8 +94,8 @@ jobs:
             - **Linux**：下载 `.AppImage` 或 `.deb`。
 
             ### 本版核心亮点
-            1. **唯一核心解耦（`@dsh-memory/core`）**：统一 17 个工具、检索渲染与装饰剥离，消除多端实现漂移；支持通过 `stdio` MCP 接入 Claude Code / Cursor / Codex / Antigravity。
-            2. **独立桌面端（罗马风控制台）**：整合原 `/dsh-memory/stats` 全量运行统计（提醒回查率、Dream Token 消耗、超限主题、待提炼笔记、14 天趋势与事件流水）、云端同步中心、以及**通用 OpenAI 兼容 LLM 智能归纳检索**。
-            3. **本地为主 + 云端为辅（Docker 一键自部署）**：提供 `mirror.db` + `cloud_inbox.db` 零冲突云端中枢，支持 Streamable HTTP MCP、REST API（`?format=text` 适配 Gemini Web `curl`）与云端 Web 控制面板。
+            1. **半自动手动触发 Dream（VIII · Dream 整合）**：本地 0-LLM 预扫描 + 预检索候选 → 只读 Micro-Agent 实时流式探索（支持查看思考过程、工具调用与返回值）→ 可勾选预览 Diff 并事务级落盘（与 DSH `.integrate.json` / AGY `.dream.lock` 互斥锁对齐，未应用提案支持草稿持久化恢复）；单轮默认预算 200 万 tokens（最高可配 5000 万），工具响应截断自动重传防 0 项空方案。
+            2. **通用 LLM 思考模式 & 70% 上下文自动压缩**：支持开启/关闭思考模式及思考强度（`low` / `medium` / `high` / `auto`），支持自定义模型上下文窗口并在超 70% 时自动折叠较早工具返回。
+            3. **唯一核心解耦（`@dsh-memory/core`）与独立检索增强**：本地控制台直接加载随包内置的 `memtopic/src` 语义检索与精排模块；完整集成 `/dsh-memory/stats` 全量监控统计与云端同步中心。
           files: |
             release-assets/*

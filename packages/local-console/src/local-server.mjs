@@ -21,6 +21,15 @@ import {
   importEnhancersFromDsh,
 } from "./local-config.mjs";
 import { collectLocalStats } from "./stats-collector.mjs";
+import { callChatCompletion } from "./llm-client.mjs";
+import {
+  scanDreamCandidates,
+  DreamSessionManager,
+  applyDreamPlan,
+  readDreamLockStatus,
+  loadLastDreamPlan,
+  clearLastDreamPlan,
+} from "./dream-runner.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const UI_INDEX_PATH = path.resolve(__dirname, "..", "ui", "index.html");
@@ -58,45 +67,6 @@ async function readJson(req) {
   return raw ? JSON.parse(raw) : {};
 }
 
-function normalizeChatUrl(rawUrl) {
-  const u = String(rawUrl || "https://api.deepseek.com/v1/chat/completions").trim().replace(/\/+$/, "");
-  if (u.endsWith("/chat/completions")) return u;
-  if (u.endsWith("/v1")) return `${u}/chat/completions`;
-  return `${u}/v1/chat/completions`;
-}
-
-async function callOpenAiCompatibleLlm({ url, model, apiKey, messages, timeoutMs = 30000 }, fetchImpl = fetch) {
-  const endpoint = normalizeChatUrl(url);
-  const headers = { "Content-Type": "application/json" };
-  if (apiKey) headers["Authorization"] = `Bearer ${apiKey}`;
-
-  const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(), timeoutMs);
-  try {
-    const resp = await fetchImpl(endpoint, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({
-        model: String(model || "deepseek-chat"),
-        messages,
-        temperature: 0.2,
-        max_tokens: 1400,
-      }),
-      signal: ac.signal,
-    });
-    const rawText = await resp.text();
-    if (!resp.ok) {
-      throw new Error(`LLM HTTP ${resp.status}: ${rawText.slice(0, 240)}`);
-    }
-    const data = JSON.parse(rawText);
-    const content = data?.choices?.[0]?.message?.content;
-    if (!content) throw new Error("LLM 返回内容为空");
-    return String(content).trim();
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
 export function createLocalConsoleServer(opts = {}) {
   const paths = resolveLocalPaths(opts);
   const host = opts.host || "127.0.0.1";
@@ -105,20 +75,53 @@ export function createLocalConsoleServer(opts = {}) {
 
   let config = loadLocalConfig(paths.configPath);
   let storeCtx = null;
+  let lastDbSig = "";
   let core = null;
   let enhancers = null;
   let syncTimer = null;
   let syncRunning = false;
   const syncHistory = [];
+  const dreamManager = new DreamSessionManager();
+
+  function getDbSignature() {
+    try {
+      const s1 = fs.existsSync(paths.dbPath) ? fs.statSync(paths.dbPath) : null;
+      const wal = `${paths.dbPath}-wal`;
+      const s2 = fs.existsSync(wal) ? fs.statSync(wal) : null;
+      return `${s1 ? `${s1.mtimeMs}:${s1.size}` : "0"}|${s2 ? `${s2.mtimeMs}:${s2.size}` : "0"}`;
+    } catch {
+      return "";
+    }
+  }
+
+  function resetStore() {
+    if (storeCtx) {
+      try {
+        storeCtx.close();
+      } catch {}
+      storeCtx = null;
+      lastDbSig = "";
+    }
+  }
 
   async function ensureStore() {
-    if (storeCtx) return storeCtx;
+    const sig = getDbSignature();
+    if (storeCtx) {
+      if (sig && sig !== lastDbSig) {
+        try {
+          storeCtx.store._invalidateReadCache?.();
+        } catch {}
+        lastDbSig = sig;
+      }
+      return storeCtx;
+    }
     storeCtx = await openMemoryStore({
       dbPath: paths.dbPath,
       memtopicDir: paths.memtopicDir,
       readonly: false,
       createIfMissing: Boolean(opts.createIfMissing),
     });
+    lastDbSig = getDbSignature();
     return storeCtx;
   }
 
@@ -374,11 +377,14 @@ export function createLocalConsoleServer(opts = {}) {
           contextBlocks.length ? contextBlocks.join("\n\n") : searchText.slice(0, 6000),
         ].join("\n");
 
-        const answer = await callOpenAiCompatibleLlm(
+        const llmResult = await callChatCompletion(
           {
             url: llmCfg.url,
             model: llmCfg.model,
             apiKey: llmCfg.apiKey,
+            maxTokens: llmCfg.thinkingEnabled ? 2800 : 1400,
+            thinkingEnabled: Boolean(llmCfg.thinkingEnabled),
+            reasoningEffort: llmCfg.reasoningEffort || "medium",
             messages: [
               {
                 role: "system",
@@ -390,13 +396,16 @@ export function createLocalConsoleServer(opts = {}) {
           },
           opts.fetchImpl || fetch
         );
+        if (!llmResult.content) throw new Error("LLM 返回内容为空");
 
         return sendJson(res, 200, {
           ok: true,
-          answer,
+          answer: llmResult.content,
+          reasoning: llmResult.reasoning || "",
           citations,
           searchText,
-          model: llmCfg.model,
+          model: llmResult.model || llmCfg.model,
+          usage: llmResult.usage,
           durMs: Date.now() - t0,
         });
       }
@@ -407,21 +416,203 @@ export function createLocalConsoleServer(opts = {}) {
         const url = String(body.url || saved.url || "").trim();
         const model = String(body.model || saved.model || "").trim();
         const apiKey = String(body.apiKey || saved.apiKey || "").trim();
+        const thinkingEnabled =
+          body.thinkingEnabled !== undefined ? Boolean(body.thinkingEnabled) : Boolean(saved.thinkingEnabled);
+        const reasoningEffort = body.reasoningEffort || saved.reasoningEffort || "medium";
         if (!url || !model) {
           return sendJson(res, 400, { ok: false, message: "请填写服务地址和模型名" });
         }
         const t0 = Date.now();
-        const reply = await callOpenAiCompatibleLlm(
+        const llmRes = await callChatCompletion(
           {
             url,
             model,
             apiKey,
-            timeoutMs: 15000,
+            maxTokens: thinkingEnabled ? 512 : 64,
+            thinkingEnabled,
+            reasoningEffort,
+            timeoutMs: 25000,
             messages: [{ role: "user", content: "请只回复：OK" }],
           },
           opts.fetchImpl || fetch
         );
-        return sendJson(res, 200, { ok: true, reply: reply.slice(0, 80), durMs: Date.now() - t0 });
+        const reply = llmRes.content || llmRes.reasoning || "OK";
+        return sendJson(res, 200, {
+          ok: true,
+          reply: reply.slice(0, 80),
+          thinkingEnabled,
+          reasoningEffort,
+          hasReasoning: Boolean(llmRes.reasoning),
+          durMs: Date.now() - t0,
+        });
+      }
+
+      if (method === "GET" && pathname === "/api/local/dream/lock") {
+        return sendJson(res, 200, { ok: true, lockStatus: readDreamLockStatus(paths) });
+      }
+
+      if (method === "GET" && pathname === "/api/local/dream/scan") {
+        const ctx = await ensureStore();
+        core.swapStoreContext(ctx);
+        const maxNotes = Math.max(1, Math.min(30, Number(urlObj.searchParams.get("maxNotes") || 12) || 12));
+        const preSearch = urlObj.searchParams.get("preSearch") !== "0";
+        const out = await scanDreamCandidates({ ctx, core, paths, maxNotes, preSearch });
+        return sendJson(res, 200, out);
+      }
+
+      if (method === "POST" && pathname === "/api/local/dream/plan") {
+        const body = await readJson(req);
+        const llmCfg = config.enhancers?.assistantLlm || {};
+        if (!llmCfg.enabled || !llmCfg.url || !llmCfg.model) {
+          return sendJson(res, 400, {
+            ok: false,
+            code: "LLM_NOT_CONFIGURED",
+            message: "请先在「VI · 模型与增强」启用并配置「通用问答 LLM 接口」。",
+          });
+        }
+        const ctx = await ensureStore();
+        core.swapStoreContext(ctx);
+        const scanned = await scanDreamCandidates({
+          ctx,
+          core,
+          paths,
+          maxNotes: 20,
+          preSearch: body.preSearch !== false,
+        });
+
+        const pickIds = (arr, ids) => {
+          if (!Array.isArray(ids)) return arr;
+          const set = new Set(ids.map((x) => String(x)));
+          return arr.filter((x) => set.has(String(x.id)));
+        };
+
+        const selection = {
+          notes: pickIds(scanned.pendingNotes, body.noteIds),
+          instructions: pickIds(scanned.pendingInstructions, body.instructionIds),
+          overlimit: pickIds(scanned.overlimitTopics, body.overlimitIds),
+          drafts: pickIds(scanned.draftTopics, body.draftIds),
+        };
+        if (
+          !selection.notes.length &&
+          !selection.instructions.length &&
+          !selection.overlimit.length &&
+          !selection.drafts.length &&
+          !String(body.extraPrompt || "").trim()
+        ) {
+          return sendJson(res, 400, { ok: false, message: "请至少勾选一类待整理素材，或填写补充整理指令。" });
+        }
+
+        const nextMaxTokens = body.maxTokens ?? config.dream?.maxTokens ?? 2_000_000;
+        const nextMaxSteps = body.maxSteps ?? config.dream?.maxSteps ?? 24;
+        if (body.maxTokens !== undefined || body.maxSteps !== undefined) {
+          config = saveLocalConfig(paths.configPath, config, {
+            dream: { maxTokens: nextMaxTokens, maxSteps: nextMaxSteps },
+          });
+        }
+
+        const session = await dreamManager.startPlanSession({
+          ensureStore,
+          core,
+          paths,
+          llmCfg,
+          selection,
+          extraPrompt: String(body.extraPrompt || ""),
+          maxTokens: config.dream?.maxTokens ?? nextMaxTokens,
+          maxSteps: config.dream?.maxSteps ?? nextMaxSteps,
+          fetchImpl: opts.fetchImpl || fetch,
+        });
+        return sendJson(res, 200, { ok: true, sessionId: session.id, maxTokens: session.maxTokens });
+      }
+
+      if (method === "GET" && pathname === "/api/local/dream/stream") {
+        const sid = String(urlObj.searchParams.get("id") || "").trim();
+        const session = dreamManager.getSession(sid);
+        if (!session) return sendJson(res, 404, { ok: false, message: "Dream 会话不存在" });
+
+        res.writeHead(200, {
+          "Content-Type": "text/event-stream; charset=utf-8",
+          "Cache-Control": "no-cache, no-transform",
+          Connection: "keep-alive",
+        });
+
+        const sendEv = (ev) => {
+          res.write(`data: ${JSON.stringify(ev)}\n\n`);
+        };
+
+        for (const oldEv of session.events) {
+          sendEv(oldEv);
+        }
+        if (session.status !== "running") {
+          res.end();
+          return;
+        }
+
+        const unsub = dreamManager.subscribe(sid, (ev) => {
+          sendEv(ev);
+          if (ev.type === "plan_ready" || ev.type === "error" || ev.type === "cancelled") {
+            unsub();
+            res.end();
+          }
+        });
+        req.on("close", () => unsub());
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/local/dream/session") {
+        const sid = String(urlObj.searchParams.get("id") || dreamManager.activeSessionId || "").trim();
+        const session = dreamManager.getSession(sid);
+        if (!session) return sendJson(res, 404, { ok: false, message: "Dream 会话不存在" });
+        return sendJson(res, 200, {
+          ok: true,
+          session: {
+            id: session.id,
+            status: session.status,
+            step: session.step,
+            maxSteps: session.maxSteps,
+            maxTokens: session.maxTokens,
+            usage: session.usage,
+            events: session.events,
+            plan: session.plan,
+            error: session.error,
+          },
+        });
+      }
+
+      if (method === "POST" && pathname === "/api/local/dream/cancel") {
+        const body = await readJson(req);
+        const sid = String(body.sessionId || dreamManager.activeSessionId || "").trim();
+        const ok = dreamManager.cancelSession(sid);
+        return sendJson(res, ok ? 200 : 404, { ok, message: ok ? "已发送中止信号" : "未找到运行中的 Dream 会话" });
+      }
+
+      if (method === "GET" && pathname === "/api/local/dream/last-plan") {
+        const saved = loadLastDreamPlan(paths);
+        return sendJson(res, 200, { ok: true, saved });
+      }
+
+      if (method === "POST" && pathname === "/api/local/dream/last-plan/discard") {
+        clearLastDreamPlan(paths);
+        return sendJson(res, 200, { ok: true });
+      }
+
+      if (method === "POST" && pathname === "/api/local/dream/apply") {
+        const body = await readJson(req);
+        const session = body.sessionId ? dreamManager.getSession(String(body.sessionId)) : null;
+        const operations = Array.isArray(body.operations) ? body.operations : session?.plan?.operations || [];
+        const sourceNoteIds = Array.isArray(body.sourceNoteIds)
+          ? body.sourceNoteIds
+          : session?.sourceNoteIds || [];
+        const result = await applyDreamPlan({
+          paths,
+          enhancerMemtopicDir: resolveEnhancerMemtopicDir(paths.memtopicDir, opts.enhancerMemtopicDir),
+          operations,
+          sourceNoteIds,
+          summary: String(body.summary || session?.plan?.summary || ""),
+        });
+        if (result.ok) {
+          resetStore();
+        }
+        return sendJson(res, result.ok ? 200 : 400, result);
       }
 
       if (method === "GET" && pathname === "/api/local/topics") {

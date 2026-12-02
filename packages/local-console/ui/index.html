@@ -262,7 +262,8 @@
     .kpi-meta { margin-top: 6px; font-size: 12px; color: var(--ink-secondary); }
 
     .grid-2 { display: grid; grid-template-columns: 1.2fr 1fr; gap: 16px; margin-bottom: 18px; align-items: start; }
-    .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; margin-bottom: 16px; }
+    .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; margin-bottom: 16px; align-items: start; }
+    .grid-3 .field > label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .card { padding: 18px 20px; margin-bottom: 16px; }
     .card-title {
       margin: 0 0 12px;
@@ -432,6 +433,64 @@
       .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       .grid-2, .grid-3, .codex-grid { grid-template-columns: 1fr; }
     }
+    .dream-stream {
+      max-height: 360px;
+      overflow-y: auto;
+      background: rgba(255, 250, 240, 0.92);
+      border: 1px solid var(--stone-border);
+      border-radius: 4px;
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      font-size: 13px;
+    }
+    .dream-ev {
+      border-left: 3px solid var(--gold);
+      background: rgba(255, 253, 248, 0.96);
+      border-radius: 3px;
+      padding: 8px 10px;
+      border: 1px solid rgba(169, 124, 43, 0.22);
+      border-left-width: 3px;
+    }
+    .dream-ev.tool { border-left-color: #2f5d3a; }
+    .dream-ev.err { border-left-color: var(--crimson); background: #fff4f2; }
+    .dream-ev-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+      color: var(--ink-muted);
+      margin-bottom: 4px;
+    }
+    .dream-think {
+      margin-top: 4px;
+      padding: 6px 8px;
+      background: rgba(169, 124, 43, 0.08);
+      border-radius: 3px;
+      font-size: 12px;
+      white-space: pre-wrap;
+      color: var(--ink-secondary);
+      max-height: 160px;
+      overflow-y: auto;
+    }
+    .dream-op-card {
+      border: 1px solid var(--stone-border);
+      background: rgba(255, 252, 245, 0.95);
+      border-radius: 4px;
+      padding: 10px 12px;
+      margin-bottom: 8px;
+    }
+    .dream-op-diff {
+      margin-top: 6px;
+      font-size: 12.5px;
+      padding: 6px 8px;
+      background: #faf4e8;
+      border-radius: 3px;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
   </style>
 </head>
 <body>
@@ -467,6 +526,7 @@
       <button class="nav-item" data-tab="sync"><span class="nav-num">V</span><span>云端同步</span></button>
       <button class="nav-item" data-tab="enhancers"><span class="nav-num">VI</span><span>模型与增强</span></button>
       <button class="nav-item" data-tab="connect"><span class="nav-num">VII</span><span>稳定层与接入</span></button>
+      <button class="nav-item" data-tab="dream"><span class="nav-num">VIII</span><span>Dream 整合</span></button>
       <div class="sidebar-footer">
         仅监听 127.0.0.1<br />独立于 DSH 运行
       </div>
@@ -738,9 +798,9 @@
               <label style="font-size:12px;"><input type="checkbox" id="enh-llm-on" /> 启用</label>
             </div>
           </div>
-          <div class="grid-3" style="margin-bottom:0;">
+          <div class="grid-3" style="margin-bottom:10px;">
             <div class="field" style="margin-bottom:0;">
-              <label>Chat Completions 接口地址（支持 DeepSeek / Ollama / 任意兼容中转）</label>
+              <label title="Chat Completions 接口地址（支持 DeepSeek / Ollama / 任意兼容中转）">接口地址（兼容 OpenAI）</label>
               <input id="enh-llm-url" class="input" placeholder="https://api.deepseek.com/v1/chat/completions" />
             </div>
             <div class="field" style="margin-bottom:0;">
@@ -748,9 +808,28 @@
               <input id="enh-llm-model" class="input" placeholder="deepseek-chat" />
             </div>
             <div class="field" style="margin-bottom:0;">
-              <label>API Key（留空保持原值）</label>
-              <input id="enh-llm-key" type="password" class="input" placeholder="粘贴 API Key" />
-              <div class="muted" id="enh-llm-key-status"></div>
+              <label>API Key <span class="muted" id="enh-llm-key-status"></span></label>
+              <input id="enh-llm-key" type="password" class="input" placeholder="粘贴 API Key（留空保持原值）" />
+            </div>
+          </div>
+          <div style="display:flex;gap:18px;align-items:center;flex-wrap:wrap;padding-top:10px;border-top:1px dashed var(--stone-border);">
+            <label style="font-size:13px;display:flex;align-items:center;gap:6px;cursor:pointer;">
+              <input type="checkbox" id="enh-llm-thinking" />
+              <span>开启思考模式（Thinking / Reasoning）</span>
+            </label>
+            <div style="display:flex;align-items:center;gap:8px;">
+              <span class="muted">思考模式强度：</span>
+              <select id="enh-llm-effort" class="select" style="width:140px;">
+                <option value="low">低（low）</option>
+                <option value="medium">中（medium）</option>
+                <option value="high">高（high）</option>
+                <option value="auto">模型默认（auto）</option>
+              </select>
+            </div>
+            <div style="display:flex;align-items:center;gap:8px;">
+              <span class="muted">模型上下文（tokens）：</span>
+              <input id="enh-llm-ctx" type="number" min="8192" max="2000000" step="1024" class="input" style="width:120px;" placeholder="128000" />
+              <span class="muted">超 70% 自动压缩</span>
             </div>
           </div>
         </div>
@@ -844,6 +923,80 @@
           <div class="code-box" id="tpl-stdio"></div>
         </div>
       </section>
+
+      <!-- VIII. DREAM (SEMI-AUTO) -->
+      <section id="sec-dream" class="section">
+        <div class="section-head">
+          <h1 class="section-title">Dream 记忆整合（半自动确认模式）</h1>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+            <span class="pill" id="drm-lock-badge">锁状态：未检测</span>
+            <button class="btn" id="btn-dream-scan">扫描待整理素材</button>
+          </div>
+        </div>
+
+        <div class="roman-frame card">
+          <div class="card-title">
+            <span>I. 控制参数与启动（只读微 Agent 探索 → 人工勾选预览 → 事务落盘）</span>
+            <span class="muted" id="drm-llm-summary">使用「VI · 模型与增强」中配置的通用 LLM</span>
+          </div>
+          <div class="grid-3" style="margin-bottom:10px;">
+            <div class="field" style="margin-bottom:0;">
+              <label>单轮 Token 预算上限（默认 2,000,000）</label>
+              <input id="drm-max-tokens" type="number" min="50000" max="50000000" step="50000" value="2000000" class="input" />
+            </div>
+            <div class="field" style="margin-bottom:0;">
+              <label>最大工具轮次（默认 24 步）</label>
+              <input id="drm-max-steps" type="number" min="4" max="60" value="24" class="input" />
+            </div>
+            <div class="field" style="margin-bottom:0;">
+              <label>补充整理指令（可选）</label>
+              <input id="drm-extra-prompt" class="input" placeholder="例如：优先把 T-0817 笔记归并到对应项目主题" />
+            </div>
+          </div>
+          <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+            <button class="btn primary" id="btn-dream-plan">启动微 Agent 生成整理方案</button>
+            <button class="btn" id="btn-dream-cancel" disabled>中止规划</button>
+            <span class="muted" id="drm-scan-summary">点击「扫描待整理素材」查看待整合笔记、@dream 指令与超限主题</span>
+          </div>
+        </div>
+
+        <div class="roman-frame card">
+          <div class="card-title">
+            <span>II. 待整理素材范围（0 Token 本地预扫描 + 预检索候选）</span>
+            <div style="display:flex;gap:8px;">
+              <button class="btn sm" id="btn-dream-check-all">全选</button>
+              <button class="btn sm" id="btn-dream-uncheck-all">全不选</button>
+            </div>
+          </div>
+          <div id="drm-scan-list" class="muted">尚未扫描，点击上方「扫描待整理素材」加载…</div>
+        </div>
+
+        <div class="roman-frame card">
+          <div class="card-title">
+            <span>III. 实时对话与探索过程（Micro-Agent 只读工具流）</span>
+            <span class="pill" id="drm-progress-badge">未开始 · 0 / 2,000,000 tokens</span>
+          </div>
+          <div class="progress-wrap" style="margin-bottom:10px;">
+            <div class="progress-fill" id="drm-token-bar" style="width:0%"></div>
+          </div>
+          <div id="drm-stream-log" class="dream-stream">
+            <div class="muted">启动后，这里将实时滚动显示模型的思考过程、每次检索/读取工具调用、返回摘要及 Token 消耗。</div>
+          </div>
+        </div>
+
+        <div class="roman-frame card" id="drm-plan-card">
+          <div class="card-title">
+            <span>IV. 拟执行变更方案（勾选确认后才落盘）</span>
+            <div style="display:flex;gap:8px;align-items:center;flex-shrink:0;">
+              <button class="btn sm" id="btn-dream-discard" style="display:none;">丢弃待确认方案</button>
+              <button class="btn primary" id="btn-dream-apply" disabled>确认应用已勾选项</button>
+            </div>
+          </div>
+          <div class="muted mb-12" id="drm-plan-summary" style="line-height:1.55;">等待生成方案…</div>
+          <div id="drm-plan-list" class="muted">暂无待确认方案。</div>
+          <div id="drm-apply-result" class="mt-12"></div>
+        </div>
+      </section>
     </main>
   </div>
 
@@ -905,9 +1058,17 @@
       $$(".section").forEach((s) => s.classList.toggle("active", s.id === `sec-${tab}`));
       if (tab === "topics" && !$("#topics-list").children.length) loadTopics();
       if (tab === "stats") loadStats();
-      if (tab === "sync" || tab === "enhancers") loadConfig();
+      if (tab === "sync" || tab === "enhancers" || tab === "dream") loadConfig();
       if (tab === "sync") loadSyncHistory();
       if (tab === "connect" && !state.bpData) loadBootstrap();
+      if (tab === "dream") {
+        refreshDreamLock();
+        if (!state.dreamScan) scanDream();
+        if (!state.dreamPlan) loadLastDreamPlan();
+        startDreamLockPoll();
+      } else {
+        stopDreamLockPoll();
+      }
     };
     $$(".nav-item").forEach((b) => b.addEventListener("click", () => switchTab(b.dataset.tab)));
 
@@ -1041,7 +1202,12 @@
           return;
         }
         $("#ask-model-badge").textContent = `${data.model || "LLM"} · ${(data.durMs / 1000).toFixed(1)}s`;
-        $("#ask-answer-body").textContent = data.answer || "";
+        const ansBody = $("#ask-answer-body");
+        if (data.reasoning) {
+          ansBody.innerHTML = `<details class="dream-think" style="margin-bottom:8px;"><summary style="cursor:pointer;font-weight:600;">查看思考过程</summary><div style="margin-top:6px;white-space:pre-wrap;">${esc(data.reasoning)}</div></details><div style="white-space:pre-wrap;">${esc(data.answer || "")}</div>`;
+        } else {
+          ansBody.textContent = data.answer || "";
+        }
         $("#ask-citations").innerHTML = (data.citations || [])
           .map((c) => `<button class="btn sm" onclick="openTopic('${esc(c.id)}')">参考 ${esc(c.id)} · ${esc(c.name.slice(0, 20))}</button>`)
           .join("");
@@ -1159,7 +1325,22 @@
       $("#enh-llm-url").value = llm.url || "";
       $("#enh-llm-model").value = llm.model || "";
       $("#enh-llm-key").value = "";
-      $("#enh-llm-key-status").textContent = llm.apiKey?.hasSecret ? `已保存 Key：${llm.apiKey.preview}` : "未设置";
+      $("#enh-llm-key-status").textContent = llm.apiKey?.hasSecret ? `（已保存 ${llm.apiKey.preview}）` : "（未设置）";
+      $("#enh-llm-thinking").checked = Boolean(llm.thinkingEnabled);
+      $("#enh-llm-effort").value = llm.reasoningEffort || "medium";
+      $("#enh-llm-ctx").value = Number(llm.contextWindow) || 128000;
+      if ($("#drm-max-tokens") && document.activeElement !== $("#drm-max-tokens")) {
+        $("#drm-max-tokens").value = Number(c.dream?.maxTokens) || 2000000;
+      }
+      if ($("#drm-max-steps") && document.activeElement !== $("#drm-max-steps")) {
+        $("#drm-max-steps").value = Number(c.dream?.maxSteps) || 24;
+      }
+      if ($("#drm-llm-summary")) {
+        const ctxVal = Number(llm.contextWindow) || 128000;
+        $("#drm-llm-summary").textContent = llm.enabled
+          ? `模型：${llm.model || "—"} · 上下文 ${Math.round(ctxVal / 1000)}k（70% 压缩）· 思考：${llm.thinkingEnabled ? `开启 (${llm.reasoningEffort || "medium"})` : "关闭"}`
+          : "提示：请先在「VI · 模型与增强」启用并保存通用 LLM 接口";
+      }
     }
 
     $("#form-sync-cfg").addEventListener("submit", async (e) => {
@@ -1212,6 +1393,9 @@
               url: $("#enh-llm-url").value.trim(),
               model: $("#enh-llm-model").value.trim(),
               apiKey: $("#enh-llm-key").value.trim(),
+              thinkingEnabled: $("#enh-llm-thinking").checked,
+              reasoningEffort: $("#enh-llm-effort").value || "medium",
+              contextWindow: Number($("#enh-llm-ctx").value) || 128000,
             },
           },
         }),
@@ -1235,10 +1419,12 @@
             url: $("#enh-llm-url").value.trim(),
             model: $("#enh-llm-model").value.trim(),
             apiKey: $("#enh-llm-key").value.trim(),
+            thinkingEnabled: $("#enh-llm-thinking").checked,
+            reasoningEffort: $("#enh-llm-effort").value || "medium",
           }),
         }).then((r) => r.json());
         if (res.ok) {
-          showToast(`LLM 连通成功（${res.durMs} ms）：${res.reply}`);
+          showToast(`LLM 连通成功（${res.durMs} ms${res.hasReasoning ? " · 含思考流" : ""}）：${res.reply}`);
         } else {
           showToast(`连通失败：${res.message || "未知错误"}`);
         }
@@ -1498,6 +1684,369 @@
     $("#btn-reload-stats").addEventListener("click", () => { loadStats(); showToast("统计已刷新"); });
 
     $("#btn-refresh").addEventListener("click", () => { loadOverview(); showToast("已刷新"); });
+
+    // ---------- VIII. SEMI-AUTO DREAM ----------
+    let dreamEventSource = null;
+    let dreamLockTimer = null;
+
+    function renderDreamLockStatus(lockStatus) {
+      const lockEl = $("#drm-lock-badge");
+      if (!lockEl) return;
+      if (lockStatus?.locked) {
+        lockEl.className = "pill crimson";
+        const extra =
+          lockStatus.source === "dsh-integrate"
+            ? `第 ${lockStatus.steps || 0} 步 · ${lockStatus.lastTool || "运行中"}`
+            : `PID ${lockStatus.pid || "?"}`;
+        lockEl.textContent = `锁占用：${lockStatus.holder || "其他进程"}（${extra}）`;
+      } else {
+        lockEl.className = "pill ok";
+        lockEl.textContent = "锁状态：空闲可用";
+      }
+    }
+
+    async function refreshDreamLock() {
+      try {
+        const res = await fetch("/api/local/dream/lock").then((r) => r.json());
+        if (res.ok) renderDreamLockStatus(res.lockStatus);
+      } catch {}
+    }
+
+    function startDreamLockPoll() {
+      stopDreamLockPoll();
+      dreamLockTimer = setInterval(refreshDreamLock, 5000);
+    }
+
+    function stopDreamLockPoll() {
+      if (dreamLockTimer) {
+        clearInterval(dreamLockTimer);
+        dreamLockTimer = null;
+      }
+    }
+
+    async function scanDream() {
+      const btn = $("#btn-dream-scan");
+      btn.disabled = true;
+      btn.textContent = "扫描中…";
+      try {
+        const data = await fetch("/api/local/dream/scan").then((r) => r.json());
+        state.dreamScan = data;
+        renderDreamLockStatus(data.lockStatus);
+        const st = data.stats || {};
+        $("#drm-scan-summary").textContent =
+          `待整理笔记 ${st.pendingNotesTotal || 0} 个（已跳过 ${st.refinedNotesSkipped || 0} 个已提炼指针笔记）· @dream 指令 ${st.pendingInstructionsTotal || 0} 条 · 超限 ${st.overlimitTotal || 0} 个 · draft ${st.draftTopics || 0} 个`;
+
+        const sections = [];
+        if ((data.pendingNotes || []).length) {
+          sections.push(`<div class="mb-12"><b>① 未整合会话笔记（展示前 ${data.pendingNotes.length} 个）</b></div>` +
+            data.pendingNotes.map((n) => `
+              <label class="dream-op-card" style="display:block;cursor:pointer;">
+                <div class="row-between">
+                  <span><input type="checkbox" class="drm-pick-note" value="${esc(n.id)}" checked /> <b>${esc(n.id)}</b> · ${esc(n.name)}</span>
+                  <span class="muted">${n.sentenceCount} 句 · ${n.charCount} 字 · ${fmtDate(n.updatedAt)}</span>
+                </div>
+                ${(n.candidateMatches || []).length ? `<div class="muted" style="margin-top:4px;">本地预检索候选：${n.candidateMatches.map((m) => `${esc(m.id)}「${esc(m.name)}」`).join(" / ")}</div>` : ""}
+              </label>
+            `).join(""));
+        }
+        if ((data.pendingInstructions || []).length) {
+          sections.push(`<div class="mb-12 mt-12"><b>② 待执行 @dream 指令（${data.pendingInstructions.length} 条）</b></div>` +
+            data.pendingInstructions.map((r) => `
+              <label class="dream-op-card" style="display:block;cursor:pointer;">
+                <input type="checkbox" class="drm-pick-instr" value="${esc(r.id)}" checked /> <b>${esc(r.id)}</b>
+                <span class="muted">（目标 ${esc(r.targetTopicId || "未指定")}）</span>：${esc(r.text)}
+              </label>
+            `).join(""));
+        }
+        if ((data.overlimitTopics || []).length) {
+          sections.push(`<div class="mb-12 mt-12"><b>③ 超限待拆分主题（${data.overlimitTopics.length} 个）</b></div>` +
+            data.overlimitTopics.map((o) => `
+              <label class="dream-op-card" style="display:block;cursor:pointer;">
+                <input type="checkbox" class="drm-pick-over" value="${esc(o.id)}" checked /> <b>${esc(o.id)}</b> · ${esc(o.name)}
+                <span class="pill crimson" style="margin-left:6px;">${o.chars} / ${o.limit} 字</span>
+              </label>
+            `).join(""));
+        }
+        if ((data.draftTopics || []).length) {
+          sections.push(`<div class="mb-12 mt-12"><b>④ 待转正 draft 主题（展示前 ${data.draftTopics.length} 个）</b></div>` +
+            data.draftTopics.map((d) => `
+              <label class="dream-op-card" style="display:block;cursor:pointer;">
+                <input type="checkbox" class="drm-pick-draft" value="${esc(d.id)}" /> <b>${esc(d.id)}</b> · ${esc(d.name)}
+                <span class="muted">（${d.sentenceCount} 句 · ${d.charCount} 字）</span>
+              </label>
+            `).join(""));
+        }
+        $("#drm-scan-list").innerHTML = sections.length
+          ? sections.join("")
+          : '<div class="muted">当前记忆库非常整洁，没有发现待整理笔记、待办指令或超限主题（仍可在上方填写「补充整理指令」发起定点整理）。</div>';
+      } catch (err) {
+        showToast(`扫描失败：${err?.message || err}`);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "扫描待整理素材";
+      }
+    }
+
+    function appendDreamLog(html, cls = "") {
+      const box = $("#drm-stream-log");
+      const div = document.createElement("div");
+      div.className = `dream-ev ${cls}`;
+      div.innerHTML = html;
+      box.appendChild(div);
+      box.scrollTop = box.scrollHeight;
+    }
+
+    function renderDreamPlan(plan, restoredAt = null) {
+      state.dreamPlan = plan;
+      const ops = Array.isArray(plan?.operations) ? plan.operations : [];
+      const prefix = restoredAt ? `[已恢复 ${fmtTime(restoredAt)} 未应用草稿] ` : "";
+      $("#drm-plan-summary").textContent = `${prefix}${plan?.summary || "已生成整理方案"}（共 ${ops.length} 项）`;
+      $("#btn-dream-apply").disabled = ops.length === 0;
+      $("#btn-dream-discard").style.display = plan ? "inline-flex" : "none";
+      if (!ops.length) {
+        $("#drm-plan-list").innerHTML = '<div class="muted">本轮微 Agent 判定无需对正式记忆库做修改。</div>';
+        return;
+      }
+      $("#drm-plan-list").innerHTML = ops
+        .map((op, i) => {
+          const valid = op.validation || { ok: true, message: "" };
+          const badgeCls = valid.ok ? "ok" : "crimson";
+          const badgeTxt = valid.ok ? "预检通过" : `需核对：${valid.message || "存在风险"}`;
+          let detailHtml = "";
+          if (op.type === "replace") {
+            detailHtml = `<div class="dream-op-diff"><b>原句：</b>${esc(op.oldText || "")}<br/><b>新句：</b>${esc(op.newText || "")}</div>`;
+          } else if (op.type === "create" || op.type === "append" || op.type === "forget") {
+            detailHtml = `<div class="dream-op-diff">${esc(op.text || "")}</div>`;
+          } else if (op.type === "split" || op.type === "rename") {
+            detailHtml = `<div class="dream-op-diff">新主题名：<b>${esc(op.newName || op.name || "")}</b>${Array.isArray(op.sentenceIds) && op.sentenceIds.length ? `（拆出句 ID：${esc(op.sentenceIds.join(", "))}）` : ""}</div>`;
+          } else if (op.type === "review") {
+            detailHtml = `<div class="dream-op-diff">目标状态：<b>${esc(op.targetState || "active")}</b></div>`;
+          } else if (op.type === "ack_instruction") {
+            detailHtml = `<div class="dream-op-diff">指令 ${esc(op.instructionId || op.id)} → ${esc(op.receipt || "done")}</div>`;
+          }
+          return `<label class="dream-op-card" style="display:block;cursor:pointer;">
+            <div class="row-between">
+              <span>
+                <input type="checkbox" class="drm-pick-op" data-idx="${i}" ${op.checked !== false ? "checked" : ""} />
+                <span class="pill gold" style="margin:0 6px;">${esc(String(op.type || "").toUpperCase())}</span>
+                <b>${esc(op.topicId || op.name || op.instructionId || "")}</b>
+                ${op.topicName ? `<span class="muted">「${esc(op.topicName)}」</span>` : ""}
+              </span>
+              <span class="pill ${badgeCls}">${esc(badgeTxt)}</span>
+            </div>
+            <div class="muted" style="margin-top:4px;">依据：${esc(op.reason || "—")}</div>
+            ${detailHtml}
+          </label>`;
+        })
+        .join("");
+    }
+
+    function updateDreamProgress(step, maxSteps, usage, tokenLimit) {
+      const total = Number(usage?.totalTokens || 0);
+      const limit = Math.max(1, Number(tokenLimit || 2000000));
+      const pct = Math.min(100, (total / limit) * 100);
+      $("#drm-token-bar").style.width = `${pct.toFixed(1)}%`;
+      $("#drm-progress-badge").textContent = `步数 ${step}/${maxSteps} · ${total.toLocaleString()} / ${limit.toLocaleString()} tokens (${pct.toFixed(1)}%)`;
+    }
+
+    $("#btn-dream-scan").addEventListener("click", scanDream);
+    async function saveDreamParams(silent = false) {
+      const maxTokens = Number($("#drm-max-tokens").value) || 2000000;
+      const maxSteps = Number($("#drm-max-steps").value) || 24;
+      try {
+        const res = await fetch("/api/local/config", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ dream: { maxTokens, maxSteps } }),
+        }).then((r) => r.json());
+        if (res.ok && !silent) showToast("Dream 预算与步数已持久化保存");
+      } catch {}
+    }
+    $("#drm-max-tokens").addEventListener("change", () => saveDreamParams(false));
+    $("#drm-max-steps").addEventListener("change", () => saveDreamParams(false));
+    $("#btn-dream-check-all").addEventListener("click", () => {
+      $$("#drm-scan-list input[type='checkbox']").forEach((c) => { c.checked = true; });
+    });
+    $("#btn-dream-uncheck-all").addEventListener("click", () => {
+      $$("#drm-scan-list input[type='checkbox']").forEach((c) => { c.checked = false; });
+    });
+
+    $("#btn-dream-plan").addEventListener("click", async () => {
+      const noteIds = $$(".drm-pick-note:checked").map((x) => x.value);
+      const instructionIds = $$(".drm-pick-instr:checked").map((x) => x.value);
+      const overlimitIds = $$(".drm-pick-over:checked").map((x) => x.value);
+      const draftIds = $$(".drm-pick-draft:checked").map((x) => x.value);
+      const extraPrompt = $("#drm-extra-prompt").value.trim();
+      const maxTokens = Number($("#drm-max-tokens").value) || 2000000;
+      const maxSteps = Number($("#drm-max-steps").value) || 24;
+
+      if (dreamEventSource) {
+        dreamEventSource.close();
+        dreamEventSource = null;
+      }
+
+      $("#drm-stream-log").innerHTML = "";
+      $("#drm-plan-list").innerHTML = '<div class="muted">微 Agent 正在只读排查记忆库并生成整理方案…</div>';
+      $("#drm-apply-result").innerHTML = "";
+      $("#btn-dream-apply").disabled = true;
+      $("#btn-dream-plan").disabled = true;
+      $("#btn-dream-cancel").disabled = false;
+      updateDreamProgress(0, maxSteps, { totalTokens: 0 }, maxTokens);
+
+      try {
+        const res = await fetch("/api/local/dream/plan", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ noteIds, instructionIds, overlimitIds, draftIds, extraPrompt, maxTokens, maxSteps }),
+        }).then((r) => r.json());
+
+        if (!res.ok) {
+          showToast(res.message || "启动规划失败");
+          $("#btn-dream-plan").disabled = false;
+          $("#btn-dream-cancel").disabled = true;
+          return;
+        }
+
+        state.dreamSessionId = res.sessionId;
+        const es = new EventSource(`/api/local/dream/stream?id=${encodeURIComponent(res.sessionId)}`);
+        dreamEventSource = es;
+
+        es.onmessage = (msg) => {
+          let ev = null;
+          try { ev = JSON.parse(msg.data); } catch { return; }
+          if (ev.type === "session_start") {
+            appendDreamLog(
+              `<div class="dream-ev-head"><b>启动微 Agent</b><span>模型 ${esc(ev.model)} · 思考 ${ev.thinkingEnabled ? esc(ev.reasoningEffort) : "关闭"} · 预算 ${Number(ev.maxTokens).toLocaleString()}</span></div>` +
+              `<div class="muted">已载入笔记 ${ev.counts?.notes || 0}、指令 ${ev.counts?.instructions || 0}、超限 ${ev.counts?.overlimit || 0}、draft ${ev.counts?.drafts || 0}</div>`
+            );
+          } else if (ev.type === "llm_request") {
+            updateDreamProgress(ev.step, ev.maxSteps, ev.usage, maxTokens);
+            appendDreamLog(`<div class="dream-ev-head"><b>第 ${ev.step} 轮请求模型…</b><span>${ev.nearBudget ? "触发预算收口" : "探索中"}</span></div>`);
+          } else if (ev.type === "context_compacted") {
+            appendDreamLog(`<div class="dream-ev-head"><b>上下文超 70% 自动压缩</b><span>第 ${ev.step} 轮 · 阈值 ${Number(ev.thresholdTokens || 0).toLocaleString()} / ${Number(ev.contextWindow || 0).toLocaleString()} · 折叠 ${ev.compacted} 条历史工具返回（节省 ${Number(ev.savedChars || 0).toLocaleString()} 字）</span></div>`, "tool");
+          } else if (ev.type === "llm_response") {
+            updateDreamProgress(ev.step, maxSteps, ev.totalUsage, ev.tokenLimit);
+            const callsHtml = (ev.toolCalls || [])
+              .map((tc) => `<div>→ 调用工具 <code>${esc(tc.name)}</code> <span class="muted">${esc(tc.arguments)}</span></div>`)
+              .join("");
+            const thinkHtml = ev.reasoning ? `<div class="dream-think"><b>思考：</b>\n${esc(ev.reasoning)}</div>` : "";
+            const textHtml = ev.content ? `<div style="margin-top:4px;white-space:pre-wrap;">${esc(ev.content)}</div>` : "";
+            appendDreamLog(
+              `<div class="dream-ev-head"><b>模型第 ${ev.step} 轮响应</b><span>本轮 +${Number(ev.turnUsage?.totalTokens || 0).toLocaleString()} tokens（缓存命中 ${Number(ev.turnUsage?.cachedTokens || 0).toLocaleString()}）</span></div>` +
+              thinkHtml + textHtml + callsHtml
+            );
+          } else if (ev.type === "tool_result") {
+            appendDreamLog(
+              `<div class="dream-ev-head"><b>工具返回 · <code>${esc(ev.toolName)}</code></b><span>第 ${ev.step} 轮</span></div>` +
+              `<div>${esc(ev.summary || "")}</div>` +
+              (ev.rawPreview ? `<details style="margin-top:4px;"><summary class="muted" style="cursor:pointer;">展开返回片段</summary><pre style="white-space:pre-wrap;font-size:11.5px;margin:4px 0 0;">${esc(ev.rawPreview)}</pre></details>` : ""),
+              ev.isError ? "err" : "tool"
+            );
+          } else if (ev.type === "plan_ready") {
+            appendDreamLog(
+              `<div class="dream-ev-head"><b>规划完成（只读未写库）</b><span>耗时 ${(ev.durMs / 1000).toFixed(1)}s · 总消耗 ${Number(ev.usage?.totalTokens || 0).toLocaleString()} tokens</span></div>` +
+              `<div>${esc(ev.plan?.summary || "")}</div>`,
+              "tool"
+            );
+            renderDreamPlan(ev.plan);
+            es.close();
+            dreamEventSource = null;
+            $("#btn-dream-plan").disabled = false;
+            $("#btn-dream-cancel").disabled = true;
+          } else if (ev.type === "error" || ev.type === "cancelled") {
+            appendDreamLog(`<div class="dream-ev-head"><b>${ev.type === "cancelled" ? "已中止" : "执行异常"}</b></div><div>${esc(ev.message || "")}</div>`, "err");
+            es.close();
+            dreamEventSource = null;
+            $("#btn-dream-plan").disabled = false;
+            $("#btn-dream-cancel").disabled = true;
+          }
+        };
+        es.onerror = () => {
+          if (dreamEventSource) {
+            dreamEventSource.close();
+            dreamEventSource = null;
+          }
+          $("#btn-dream-plan").disabled = false;
+          $("#btn-dream-cancel").disabled = true;
+        };
+      } catch (err) {
+        showToast(`启动失败：${err?.message || err}`);
+        $("#btn-dream-plan").disabled = false;
+        $("#btn-dream-cancel").disabled = true;
+      }
+    });
+
+    async function loadLastDreamPlan() {
+      try {
+        const res = await fetch("/api/local/dream/last-plan").then((r) => r.json());
+        if (res.ok && res.saved && res.saved.plan) {
+          state.dreamSessionId = res.saved.sessionId || null;
+          renderDreamPlan(res.saved.plan, res.saved.createdAt);
+        }
+      } catch {}
+    }
+
+    $("#btn-dream-discard").addEventListener("click", async () => {
+      await fetch("/api/local/dream/last-plan/discard", { method: "POST" });
+      state.dreamPlan = null;
+      $("#drm-plan-summary").textContent = "等待生成方案…";
+      $("#drm-plan-list").innerHTML = "已丢弃草稿方案。";
+      $("#btn-dream-apply").disabled = true;
+      $("#btn-dream-discard").style.display = "none";
+      showToast("已丢弃未应用的草稿方案");
+    });
+
+    $("#btn-dream-cancel").addEventListener("click", async () => {
+      if (!state.dreamSessionId) return;
+      await fetch("/api/local/dream/cancel", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sessionId: state.dreamSessionId }),
+      });
+      showToast("已请求中止");
+    });
+
+    $("#btn-dream-apply").addEventListener("click", async () => {
+      const plan = state.dreamPlan;
+      if (!plan || !Array.isArray(plan.operations)) return;
+      const pickedSet = new Set($$(".drm-pick-op:checked").map((x) => Number(x.dataset.idx)));
+      const operations = plan.operations.map((op, i) => ({ ...op, checked: pickedSet.has(i) }));
+      const btn = $("#btn-dream-apply");
+      btn.disabled = true;
+      btn.textContent = "落盘执行中…";
+      try {
+        const res = await fetch("/api/local/dream/apply", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            sessionId: state.dreamSessionId,
+            summary: plan.summary,
+            sourceNoteIds: plan.sourceNoteIds || [],
+            operations,
+          }),
+        }).then((r) => r.json());
+        if (!res.ok) {
+          showToast(res.message || "执行失败");
+          btn.disabled = false;
+          btn.textContent = "确认应用已勾选项";
+          return;
+        }
+        showToast(`执行完成：成功 ${res.succeeded} 项，失败 ${res.failed} 项`);
+        $("#drm-apply-result").innerHTML = `<div class="roman-frame card" style="margin-bottom:0;background:#faf4e8;">
+          <div><b>执行完成</b>（耗时 ${(res.durMs / 1000).toFixed(2)}s · 成功 ${res.succeeded} / 失败 ${res.failed}）</div>
+          <div class="muted" style="margin:4px 0;">写前备份：<code>${esc(res.backupPath || "")}</code></div>
+          ${res.auditText ? `<div class="muted" style="margin-bottom:6px;">${esc(res.auditText)}</div>` : ""}
+          ${(res.results || []).map((r) => `<div>${r.ok ? "✅" : "❌"} <b>${esc(r.type)}</b> ${esc(r.topicId || "")} — ${esc(r.ok ? r.detail : r.error)}</div>`).join("")}
+        </div>`;
+        scanDream();
+        loadOverview();
+      } catch (err) {
+        showToast(`执行异常：${err?.message || err}`);
+        btn.disabled = false;
+      } finally {
+        btn.textContent = "确认应用已勾选项";
+      }
+    });
 
     loadOverview();
   </script>

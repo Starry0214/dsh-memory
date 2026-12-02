@@ -36,7 +36,14 @@ export function defaultLocalConfig() {
         model: "deepseek-chat",
         apiKey: "",
         maxTopics: 5,
+        thinkingEnabled: false,
+        reasoningEffort: "medium",
+        contextWindow: 128000,
       },
+    },
+    dream: {
+      maxTokens: 2000000,
+      maxSteps: 24,
     },
   };
 }
@@ -90,7 +97,26 @@ function deepMergeConfig(base, patch) {
   }
   if (out.enhancers.assistantLlm) {
     out.enhancers.assistantLlm.maxTopics = Math.max(1, Math.min(10, Number(out.enhancers.assistantLlm.maxTopics) || 5));
+    const pLlm = (p.enhancers && p.enhancers.assistantLlm) || {};
+    const bLlm = (b.enhancers && b.enhancers.assistantLlm) || {};
+    out.enhancers.assistantLlm.thinkingEnabled =
+      pLlm.thinkingEnabled !== undefined ? Boolean(pLlm.thinkingEnabled) : Boolean(bLlm.thinkingEnabled);
+    const rawEffort = String(out.enhancers.assistantLlm.reasoningEffort || "medium").toLowerCase();
+    out.enhancers.assistantLlm.reasoningEffort = ["low", "medium", "high", "auto"].includes(rawEffort)
+      ? rawEffort
+      : "medium";
+    out.enhancers.assistantLlm.contextWindow = Math.max(
+      8192,
+      Math.min(2_000_000, Number(out.enhancers.assistantLlm.contextWindow) || 128_000)
+    );
   }
+
+  const bDream = b.dream && typeof b.dream === "object" ? b.dream : {};
+  const pDream = p.dream && typeof p.dream === "object" ? p.dream : {};
+  out.dream = {
+    maxTokens: Math.max(50_000, Math.min(50_000_000, Number(pDream.maxTokens ?? bDream.maxTokens) || 2_000_000)),
+    maxSteps: Math.max(4, Math.min(60, Number(pDream.maxSteps ?? bDream.maxSteps) || 24)),
+  };
   return out;
 }
 
@@ -157,7 +183,14 @@ export function maskConfigForUi(cfg) {
         model: c.enhancers.assistantLlm?.model || "deepseek-chat",
         apiKey: maskSecret(c.enhancers.assistantLlm?.apiKey),
         maxTopics: Number(c.enhancers.assistantLlm?.maxTopics) || 5,
+        thinkingEnabled: Boolean(c.enhancers.assistantLlm?.thinkingEnabled),
+        reasoningEffort: c.enhancers.assistantLlm?.reasoningEffort || "medium",
+        contextWindow: Number(c.enhancers.assistantLlm?.contextWindow) || 128000,
       },
+    },
+    dream: {
+      maxTokens: Number(c.dream?.maxTokens) || 2000000,
+      maxSteps: Number(c.dream?.maxSteps) || 24,
     },
   };
 }
