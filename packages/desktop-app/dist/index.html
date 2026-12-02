@@ -41,11 +41,18 @@
       tries += 1;
       try {
         const r = await fetch(TARGET + "api/local/overview", { cache: "no-store" });
-        if (r.ok) {
+        if (r.ok || r.type === "opaque") {
           location.replace(TARGET);
           return;
         }
-      } catch {}
+      } catch {
+        // Fallback: probe with no-cors in case of strict WebView2 origin policy
+        try {
+          await fetch(TARGET + "api/local/overview", { mode: "no-cors", cache: "no-store" });
+          location.replace(TARGET);
+          return;
+        } catch {}
+      }
       if (tries > 40) {
         const el = document.getElementById("err");
         el.style.display = "block";

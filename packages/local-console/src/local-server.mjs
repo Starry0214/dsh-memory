@@ -158,9 +158,19 @@ export function createLocalConsoleServer(opts = {}) {
 
   const server = http.createServer(async (req, res) => {
     try {
+      res.setHeader("Access-Control-Allow-Origin", "*");
+      res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+      res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
+
       const urlObj = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
       const pathname = urlObj.pathname;
       const method = (req.method || "GET").toUpperCase();
+
+      if (method === "OPTIONS") {
+        res.writeHead(204);
+        res.end();
+        return;
+      }
 
       if (method === "GET" && (pathname === "/" || pathname === "/ui" || pathname === "/ui/")) {
         const html = fs.readFileSync(UI_INDEX_PATH, "utf8");

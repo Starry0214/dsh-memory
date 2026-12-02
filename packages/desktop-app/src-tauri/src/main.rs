@@ -12,6 +12,17 @@ use tauri::{
 
 struct BackendState(Mutex<Option<Child>>);
 
+fn clean_win_path(p: PathBuf) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        let s = p.to_string_lossy();
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(stripped);
+        }
+    }
+    p
+}
+
 fn find_local_console_entry(app: &tauri::AppHandle) -> Option<PathBuf> {
     // 1) Packaged Tauri resource path
     if let Ok(res_dir) = app.path().resource_dir() {
@@ -22,7 +33,7 @@ fn find_local_console_entry(app: &tauri::AppHandle) -> Option<PathBuf> {
             .join("bin")
             .join("local-console.mjs");
         if bundled.exists() {
-            return Some(bundled);
+            return Some(clean_win_path(bundled));
         }
     }
     // 2) Dev monorepo relative fallback

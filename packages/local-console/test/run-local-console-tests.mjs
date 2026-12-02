@@ -74,7 +74,9 @@ try {
     assert.match(html, /DSH MEMORY · LOCAL/);
     assert.match(html, /本地记忆库总览/);
 
-    const ov = await fetch(`${localUrl}/api/local/overview`).then((r) => r.json());
+    const ovResp = await fetch(`${localUrl}/api/local/overview`);
+    assert.equal(ovResp.headers.get("access-control-allow-origin"), "*");
+    const ov = await ovResp.json();
     assert.equal(ov.ok, true);
     assert.equal(ov.topics.total, 1);
 
