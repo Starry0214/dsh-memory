@@ -1,14 +1,55 @@
 # dsh-memory
 
-让 DeepSeek Harness（DSH）真正**记住你**：跨会话、跨项目。装好后每个新会话自动带上你的画像、偏好和最近进展，AI 不用每次都从零开始。
+让 AI 真正**记住你**：跨会话、跨项目、跨终端。装好后每个新会话自动带上你的画像、偏好和最近进展，不用每次都从零开始。
 
-**v4.5.1** ｜ 记忆真源 = **SQLite 主题库**（`.memtopic/mem.db`）｜ md 只剩「人工稳定层」与「导出视图」
+**v5.1（解耦 & 云端 & 桌面端）** ｜ 记忆真源 = **SQLite 主题库**（`.memtopic/mem.db`）｜ 唯一核心 `@dsh-memory/core` ｜ 支持 **桌面端独立应用 / 通用 MCP / 云端服务**
 
-> **4.5 更新**：会话笔记 `memory_note`（默认动作 + 15% 档位提醒）｜ 压缩后**拦截式重灌**（不再有失忆窗口）｜ 检查点/笔记/项目/画像**四段注入**（6100 字上限）｜ 流式文本退化熔断 ｜ 漏网归档链整体移除（-2860 行）。
-> 从 4.0.x 升级：重跑安装命令 + 重启 DSH 即可，**无需迁移数据**（见[迁移指南](docs/迁移指南.md)）。
+> **强烈推荐体验桌面端程序**：无需启动 DSH 宿主，前往 **[GitHub Releases](https://github.com/Starry0214/dsh-memory/releases)** 下载对应系统的安装包（Windows `.exe` / macOS `.dmg` / Linux `.AppImage`），即可开箱使用独立控制面板、系统托盘后台同步、运行统计监控以及通用 LLM 智能问答检索！
 
-> 设计灵感来自 [MiMo-Code](https://github.com/XiaomiMiMo/MiMo-Code) 的开源持久化记忆（MIT 许可），针对 DSH 生态独立实现。
-> 技术细节 → [设计文档](docs/设计文档.md) ｜ 版本历史 → [变更日志](docs/CHANGELOG.md) ｜ 老库迁移 → [迁移指南](docs/迁移指南.md)
+> **近期核心演进**：
+> - **5.1 解耦与多端**：抽离唯一核心 `packages/memory-core`（彻底消除双端漂移）；新增通用 `stdio` / `Streamable HTTP` MCP 与 REST API（`packages/memory-server`）；新增本机为主、云端为辅的零冲突同步引擎（`packages/cloud-sync`）；推出独立桌面端控制面板（`packages/desktop-app` + `packages/local-console`）。
+> - **5.0.x 检索与精度**：接入语义检索（Embedding）、云端精排（Rerank）、零命中改写与后台维护模型；`memory_read` 固定预算三层降级，句级时间与取代徽标支持逐字复制剥离。
+> - **4.5 底座**：会话笔记 `memory_note`（默认动作 + 15% 档位提醒）｜ 压缩后拦截式重灌 ｜ 四段注入（6100 字上限）｜ 漏网归档链移除。
+
+> 设计灵感来自 [MiMo-Code](https://github.com/XiaomiMiMo/MiMo-Code) 的开源持久化记忆（MIT 许可），针对 DSH 与通用 Agent 生态独立实现。
+> 5.1 解耦架构 → [5.1 架构设计](docs/方案-5.1-核心解耦与云端接入架构设计.md) ｜ 技术细节 → [设计文档](docs/设计文档.md) ｜ 版本历史 → [变更日志](docs/CHANGELOG.md) ｜ 老库迁移 → [迁移指南](docs/迁移指南.md)
+
+---
+
+## 零、桌面端程序、通用 MCP 与云端接入（推荐）
+
+除作为 DSH 插件运行外，`dsh-memory` 现已解耦为独立运行的跨平台记忆中枢，**DSH 原有插件与面板继续完整保留**：
+
+### 1. 桌面端控制面板（推荐下载 `.exe`）
+- **下载地址**：前往 **[Releases 页面](https://github.com/Starry0214/dsh-memory/releases)** 下载 `DSH Memory` 安装包（Windows 仅 ~5 MB，支持系统托盘常驻；需本机已安装 Node.js ≥ 22.17 / 24）。
+- **核心能力**：
+  - **独立于 DSH 运行**：总览、记忆检索、主题逐句阅览、稳定层（`global.md` / `index.md`）预算查看；
+  - **运行统计与监控**：完整整合原 `/dsh-memory/stats` 面板（提醒回查率、Dream Token 消耗、超限清单、待提炼笔记、近 14 天趋势与监控事件）；
+  - **AI 智能归纳检索**：可配置任意 OpenAI 兼容 LLM（DeepSeek / Ollama / 通义等），先检索真实记忆片段再由模型归纳带 `[T-xxxx]` 引用的结论；
+  - **云端同步中心**：支持定时/手动与自建云端同步，点击关闭按钮自动最小化到托盘后台运行。
+
+### 2. 通用 Agent 接入（Stdio MCP）
+Claude Code、Cursor、Codex、Antigravity 等支持 MCP 的客户端可直接配置接入本机主库（17 个工具，含 `memory_bootstrap`）：
+
+```json
+{
+  "mcpServers": {
+    "dsh-memory": {
+      "command": "node",
+      "args": ["/path/to/dsh-memory/packages/memory-server/bin/stdio.mjs"],
+      "env": {
+        "DSH_MEMORY_ROOT": "/path/to/.dsh/memory",
+        "MEMTOPIC_DB": "/path/to/.dsh/memory/.memtopic/mem.db"
+      }
+    }
+  }
+}
+```
+
+### 3. 自建云端节点（本地为主、云端为辅）
+支持通过 Docker Compose 一键部署到个人服务器（见 [`packages/memory-server/deploy/README.md`](packages/memory-server/deploy/README.md)）：
+- **零冲突双库设计**：本机 `mem.db` 保持唯一主库；云端物理分离 `mirror.db`（只读快照镜像）与 `cloud_inbox.db`（云端追加收件箱，按 Token 自动打标 `origin=cloud` / `client=<name>`），写入立即可搜，本机通过 `packages/cloud-sync` 定时拉取回 `笔记·cloud/<client>` 并推送最新快照；
+- **多协议直连**：同时提供 `Streamable HTTP MCP`（`POST /mcp`）、薄 `REST API`（`/api/*`，支持 `?format=text` 供 Gemini Web 等沙箱 `curl` 调用）以及独立的云端 Web 控制面板。
 
 ---
 
