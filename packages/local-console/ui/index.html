@@ -683,9 +683,13 @@
               完整同步会先拉取云端未同步笔记写入本地 <code>笔记·cloud/&lt;client&gt;</code>，再在本地库有变更时推送压缩快照覆盖云端镜像（无变更自动跳过）。
             </p>
             <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px;">
-              <button class="btn primary" onclick="runSync('both', false)">立即完整同步</button>
-              <button class="btn" onclick="runSync('pull', false)">仅拉取云端笔记</button>
-              <button class="btn" onclick="runSync('push', true)">强制推送主库镜像</button>
+              <button class="btn primary sync-action-btn" onclick="runSync('both', false)">立即完整同步</button>
+              <button class="btn sync-action-btn" onclick="runSync('pull', false)">仅拉取云端笔记</button>
+              <button class="btn sync-action-btn" onclick="runSync('push', true)">强制推送主库镜像</button>
+            </div>
+            <div id="sync-live-banner" class="enhancer-row mb-12" style="display:none;border-color:var(--gold);background:var(--gold-soft);">
+              <span id="sync-live-text">正在同步…</span>
+              <span class="pill gold" id="sync-live-timer">0s</span>
             </div>
             <div class="card-title"><span>最近同步记录</span></div>
             <div id="sync-history" class="enhancer-list"></div>
@@ -876,7 +880,10 @@
       $("#kpi-sync-last").textContent = `上次推送：${fmtTime(data.sync.lastState && data.sync.lastState.lastPushedAt)}`;
 
       const sp = $("#hdr-sync-pill");
-      if (data.sync.configured) {
+      if (data.sync.running) {
+        setSyncUiState(true);
+        startSyncPolling();
+      } else if (data.sync.configured) {
         sp.className = data.sync.autoSyncEnabled ? "pill ok" : "pill gold";
         sp.innerHTML = `<span class="pill-dot"></span><span>云端同步：${data.sync.autoSyncEnabled ? "自动开启" : "手动模式"}</span>`;
       } else {
@@ -924,7 +931,10 @@
         .join("");
 
       $("#ov-sync-summary").innerHTML = data.sync.configured
-        ? `目标云端：<b>${esc(data.sync.cloudUrl)}</b><br/>定时同步：${data.sync.autoSyncEnabled ? `每 ${data.sync.intervalSec} 秒` : "已关闭（手动触发）"}`
+        ? `目标云端：<b>${esc(data.sync.cloudUrl)}</b><br/>定时同步：${data.sync.autoSyncEnabled ? `每 ${data.sync.intervalSec} 秒` : "已关闭（手动触发）"}` +
+          (data.sync.lastRun
+            ? `<br/>最近结果：${data.sync.lastRun.ok ? `<span style="color:var(--laurel)">成功</span>（${fmtTime(data.sync.lastRun.at)} · ${(data.sync.lastRun.durMs / 1000).toFixed(1)}s）` : `<span style="color:var(--crimson)">失败</span>（${esc(data.sync.lastRun.error)}）`}`
+            : "")
         : "尚未配置云端同步地址和 Sync Token，请前往「云端同步」页面填写。";
 
       $("#tpl-stdio").textContent = JSON.stringify(
@@ -1123,22 +1133,95 @@
       }
     });
 
-    window.runSync = async function runSync(mode, forcePush) {
-      showToast("正在执行同步…");
-      const data = await fetch("/api/local/sync/run", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ mode, forcePush }),
-      }).then((r) => r.json());
-      if (data.ok) {
-        const pullMsg = data.pull ? `拉取 ${data.pull.inserted} 条` : "";
-        const pushMsg = data.push ? (data.push.skipped ? "镜像无变化跳过" : `推送 ${fmtBytes(data.push.gzipBytes)}`) : "";
-        showToast(`同步完成（${data.durMs} ms）：${[pullMsg, pushMsg].filter(Boolean).join(" · ")}`);
+    let syncPollTimer = null;
+    let syncStartedAt = 0;
+
+    function setSyncUiState(running, msg = "") {
+      const topBtn = $("#btn-quick-sync");
+      const btns = $$(".sync-action-btn");
+      const banner = $("#sync-live-banner");
+      if (running) {
+        if (!syncStartedAt) syncStartedAt = Date.now();
+        const sec = Math.max(0, Math.floor((Date.now() - syncStartedAt) / 1000));
+        topBtn.disabled = true;
+        topBtn.textContent = `同步中 ${sec}s…`;
+        btns.forEach((b) => { b.disabled = true; });
+        if (banner) {
+          banner.style.display = "flex";
+          $("#sync-live-text").textContent = msg || "正在与云端同步（拉取收件箱并上传压缩镜像，大库约需 20–50 秒）…";
+          $("#sync-live-timer").textContent = `${sec}s`;
+        }
+        const sp = $("#hdr-sync-pill");
+        sp.className = "pill gold";
+        sp.innerHTML = `<span class="pill-dot"></span><span>同步中 (${sec}s)…</span>`;
       } else {
-        showToast(`同步失败：${data.error || data.message || "未知错误"}`);
+        syncStartedAt = 0;
+        topBtn.disabled = false;
+        topBtn.textContent = "立即同步";
+        btns.forEach((b) => { b.disabled = false; });
+        if (banner) banner.style.display = "none";
       }
-      loadSyncHistory();
-      loadOverview();
+    }
+
+    function startSyncPolling() {
+      if (syncPollTimer) return;
+      syncPollTimer = setInterval(async () => {
+        try {
+          const hist = await fetch("/api/local/sync/history").then((r) => r.json());
+          if (hist.running) {
+            setSyncUiState(true);
+            return;
+          }
+          clearInterval(syncPollTimer);
+          syncPollTimer = null;
+          setSyncUiState(false);
+          await loadSyncHistory();
+          await loadOverview();
+          const latest = (hist.items || [])[0];
+          if (latest) {
+            if (latest.ok) {
+              const pullMsg = latest.pull ? `拉取 ${latest.pull.inserted} 条` : "";
+              const pushMsg = latest.push ? (latest.push.skipped ? "镜像无变化" : `推送 ${fmtBytes(latest.push.gzipBytes)}`) : "";
+              showToast(`同步完成（${(latest.durMs / 1000).toFixed(1)}s）：${[pullMsg, pushMsg].filter(Boolean).join(" · ")}`);
+            } else {
+              showToast(`同步失败：${latest.error || "未知错误"}`);
+            }
+          }
+        } catch {}
+      }, 1000);
+    }
+
+    window.runSync = async function runSync(mode, forcePush) {
+      setSyncUiState(true, "正在发起同步…");
+      startSyncPolling();
+      try {
+        const data = await fetch("/api/local/sync/run", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ mode, forcePush }),
+        }).then((r) => r.json());
+        if (!data.ok && data.code === "SYNC_IN_PROGRESS") {
+          showToast("已有同步任务在运行，请等待当前进度完成");
+          return;
+        }
+        clearInterval(syncPollTimer);
+        syncPollTimer = null;
+        setSyncUiState(false);
+        if (data.ok) {
+          const pullMsg = data.pull ? `拉取 ${data.pull.inserted} 条` : "";
+          const pushMsg = data.push ? (data.push.skipped ? "镜像无变化跳过" : `推送 ${fmtBytes(data.push.gzipBytes)}`) : "";
+          showToast(`同步完成（${(data.durMs / 1000).toFixed(1)}s）：${[pullMsg, pushMsg].filter(Boolean).join(" · ")}`);
+        } else {
+          showToast(`同步失败：${data.error || data.message || "未知错误"}`);
+        }
+        await loadSyncHistory();
+        await loadOverview();
+      } catch (err) {
+        clearInterval(syncPollTimer);
+        syncPollTimer = null;
+        setSyncUiState(false);
+        showToast(`同步请求异常：${err && err.message ? err.message : err}`);
+      }
     };
     $("#btn-quick-sync").addEventListener("click", () => runSync("both", false));
 
