@@ -84,6 +84,50 @@ async function run() {
         && idxSrc.includes('const PLUGIN_VERSION = "5.0.4";')
         && pkgVer === '5.0.4' && txtVer === '5.0.4',
       'T6 index.js 完整接入待执行指令队列/防回收/回执工具/结算核对且版本号同步 5.0.4');
+    // T7 (P1-b): 正文中间引用【待 dream 执行】的反例绝不误判为指令
+    const falsePositive = '[22:20](future) 复盘：#10 的问题是【待 dream 执行】标记会被当普通笔记回收';
+    const trueAtCmd = '[22:20](future) @dream: 对 T-0794 执行旧口径整句替换';
+    ok(!q.isPendingDreamInstruction(falsePositive) && q.isPendingDreamInstruction(trueAtCmd),
+      'T7 P1-b：正文引用【待 dream 执行】反例判 false，行首 @dream: 与【待 dream 执行】判 true');
+
+    // T8 (P1-a + P1-c): memory_note description & AGENTS.template.md 含用法说明；主会话鉴权与 prompt 防越权提示到位
+    const agTpl = fs.readFileSync(path.resolve('AGENTS.template.md'), 'utf8');
+    ok(idxSrc.includes('请以 `@dream: 对 T-xxxx 执行…`')
+        && agTpl.includes('@dream: 对 T-0794 执行旧口径整句替换')
+        && idxSrc.includes('if (_isTopForNote && dreamPendingInstr.isPendingDreamInstruction(text))')
+        && idxSrc.includes('if (_isTopForNote && dreamPendingInstr.isPendingDreamInstruction(body))')
+        && pb.block.includes('来源=主会话笔记') && pb.block.includes('严禁越权或盲目删改'),
+      'T8 P1-a/P1-c：可发现性文档、仅主会话入队闸与任务书防越权标注全部到位');
+
+    // T9 (P2-1): 渲染上限 (<=20条 / <=2800字) + 已解决历史裁剪 (<=50条)
+    const fxCap = makeFixture();
+    try {
+      for (let i = 1; i <= 30; i++) {
+        fxCap.store.appendSentence({ topic: fxCap.store.createTopic({ name: `上限测试_${i}_${'测'.repeat(3)}`, actor: 'lead' }).id, text: '占位', actor: 'lead' }).catch?.();
+      }
+    } catch {}
+    try {
+      for (let i = 1; i <= 30; i++) {
+        q.enqueuePendingInstruction(fxCap.store, { text: `@dream: 对 T-${String(i).padStart(4, '0')} 执行第 ${i} 号维护指令：` + '细'.repeat(60) });
+      }
+      const capPb = q.renderPendingInstructionsPromptBlock(fxCap.store);
+      ok(capPb.fedIds.length <= 20 && capPb.block.length <= 2800 && capPb.block.includes('留待下轮继续处理'),
+        'T9a P2-1：30条 pending 时渲染严格封顶 <=20条 且 <=2800字', `fed=${capPb.fedIds.length} len=${capPb.block.length}`);
+
+      // 把 60 条指令标记为 done，验证 resolved 历史自动裁剪到 <=50 条
+      for (let i = 31; i <= 65; i++) {
+        const eq = q.enqueuePendingInstruction(fxCap.store, { text: `@dream: 对 T-${String(i).padStart(4, '0')} 执行清理` });
+        q.ackPendingInstruction(fxCap.store, { id: eq.record.id, status: 'done', receipt: 'ok' });
+      }
+      for (let i = 1; i <= 25; i++) {
+        q.ackPendingInstruction(fxCap.store, { id: 'DI-' + String(i).padStart(4, '0'), status: 'done', receipt: 'ok' });
+      }
+      const allAfter = q.listPendingInstructions(fxCap.store);
+      const resolvedCount = allAfter.filter((r) => r.status !== 'pending').length;
+      ok(resolvedCount <= 50, 'T9b P2-1：已完结历史队列自动裁剪 <=50 条，防止 meta JSON 无限膨胀', `resolved=${resolvedCount}`);
+    } finally {
+      fxCap.cleanup();
+    }
   } finally {
     fx.cleanup();
   }

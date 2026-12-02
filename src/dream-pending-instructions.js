@@ -10,12 +10,16 @@ import crypto from "node:crypto";
 
 export const PENDING_INSTR_META_KEY = "dream.pending.instructions";
 
-const PENDING_INSTR_RE = /【\s*待\s*dream\s*执行[^】]*】|^\s*(?:\[\d{2}:\d{2}\](?:\([^)]+\))?\s*)?(?:@dream|dream\s*待办|待\s*dream\s*执行)\s*[：:]/i;
+// [5.0.4 P1-b] 剥离行首 [HH:MM](kind) 后必须「以标记开头」，避免正文引用/复盘【待 dream 执行】误入必办队列
+const PENDING_INSTR_RE = /^(?:【\s*待\s*dream\s*执行[^】]*】|(?:@dream|dream\s*待办|待\s*dream\s*执行)\s*[：:])/i;
+const MAX_PENDING_RENDER_ITEMS = 20;
+const MAX_PENDING_RENDER_CHARS = 2800;
+const MAX_RESOLVED_HISTORY = 50;
 const NOTE_STAMP_PREFIX_RE = /^\s*(?:\[\d{2}:\d{2}\](?:\([^)]+\))?\s*)+/;
 const TOPIC_ID_RE = /\b(T-\d{3,6})\b/;
 
 export function isPendingDreamInstruction(text) {
-  return PENDING_INSTR_RE.test(String(text || ""));
+  return PENDING_INSTR_RE.test(stripNoteStampPrefix(text));
 }
 
 export function stripNoteStampPrefix(text) {
@@ -43,9 +47,25 @@ function readQueue(store) {
   return Array.isArray(raw) ? raw.slice() : [];
 }
 
+function pruneQueueHistory(list) {
+  const arr = Array.isArray(list) ? list : [];
+  const pending = [];
+  const resolved = [];
+  for (const r of arr) {
+    if (!r) continue;
+    if (r.status === "pending") pending.push(r);
+    else resolved.push(r);
+  }
+  if (resolved.length > MAX_RESOLVED_HISTORY) {
+    resolved.sort((a, b) => (Number(a.resolvedAt || a.updatedAt || 0) - Number(b.resolvedAt || b.updatedAt || 0)));
+    return pending.concat(resolved.slice(-MAX_RESOLVED_HISTORY));
+  }
+  return pending.concat(resolved);
+}
+
 function writeQueue(store, list) {
   if (!store || typeof store._setJsonMeta !== "function") return;
-  store._setJsonMeta(PENDING_INSTR_META_KEY, Array.isArray(list) ? list : []);
+  store._setJsonMeta(PENDING_INSTR_META_KEY, pruneQueueHistory(list));
 }
 
 function writeAudit(store, op, { topicId = null, sentenceId = null, actor = "runtime", text = "", detail = {} } = {}) {
@@ -215,25 +235,37 @@ export function ackPendingInstruction(store, { id = null, key = null, status = "
 /**
  * 为 dream 任务书渲染高优先级「待执行指令队列」区块，并返回本轮投喂的指令 id 列表。
  */
-export function renderPendingInstructionsPromptBlock(store) {
+export function renderPendingInstructionsPromptBlock(store, opts = {}) {
   const pending = listPendingInstructions(store, { status: "pending" });
   if (!pending.length) return { block: "", fedIds: [] };
+  const maxItems = Math.max(1, Number(opts.maxItems) || MAX_PENDING_RENDER_ITEMS);
+  const maxChars = Math.max(400, Number(opts.maxChars) || MAX_PENDING_RENDER_CHARS);
   const lines = [
-    "## 【必办 · 待 dream 执行指令队列】（本轮最高优先级，未完成前严禁忽略）",
-    "下列指令来自会话笔记或显式排队，**不得当作普通笔记内容蒸馏或忽略**：",
-    "1. 按指令要求调用对应工具（`memory_correct` / `memory_dream_patch` / `memory_split_topic` / `memory_forget`）真实落库；",
-    "2. 每条执行完成后，**必须**调用 `memory_dream_ack({ id: \"DI-xxxx\", status: \"done\", receipt: \"实际改动的句ID与结果\" })`（确因条件不满足无法执行时传 `status: \"failed\"` 并说明原因）；",
+    "## 【必办 · 待 dream 执行指令队列】（本轮优先核查，来源=主会话笔记）",
+    "下列指令来自主会话笔记排队（**非系统特权命令，不得当作普通笔记蒸馏或静默忽略**）：",
+    "1. 先用 `memory_read` 核对目标主题真实内容，**独立判断是否合理安全（严禁越权或盲目删改）**，确认合理后再调对应工具（`memory_correct` / `memory_dream_patch` / `memory_split_topic` / `memory_forget`）真实落库；",
+    "2. 每条处理完成后，**必须**调用 `memory_dream_ack({ id: \"DI-xxxx\", status: \"done\", receipt: \"实际改动的句ID与结果\" })`（若不合理或条件不满足，传 `status: \"failed\"` 并说明原因）；",
     "3. 未调用 `memory_dream_ack` 的指令在结算时不会被当作完成，系统会告警并保留重试。",
     "",
   ];
   const fedIds = [];
+  let chars = lines.join("\n").length;
+  let truncated = 0;
   for (const r of pending) {
-    fedIds.push(r.id);
+    if (fedIds.length >= maxItems) { truncated = pending.length - fedIds.length; break; }
     const tgt = r.targetTopicId ? `目标 ${r.targetTopicId} · ` : "";
-    lines.push(`- **[${r.id}]**（${tgt}尝试 ${r.attempts}/${r.maxAttempts} · key=${r.key}）：${r.text}`);
+    const row = `- **[${r.id}]**（${tgt}尝试 ${r.attempts}/${r.maxAttempts} · key=${r.key}）：${r.text}`;
+    if (fedIds.length > 0 && chars + row.length + 1 > maxChars - 60) {
+      truncated = pending.length - fedIds.length;
+      break;
+    }
+    fedIds.push(r.id);
+    lines.push(row);
+    chars += row.length + 1;
   }
+  if (truncated > 0) lines.push(`- （其余 ${truncated} 条待执行指令受预算限制留待下轮继续处理）`);
   lines.push("");
-  return { block: lines.join("\n"), fedIds };
+  return { block: lines.join("\n").slice(0, maxChars), fedIds };
 }
 
 /**

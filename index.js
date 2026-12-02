@@ -23309,7 +23309,8 @@ compatOn(ctx, "session/event", (session, event) => {
              + "③ 跨项目观察（「X 项目也这么干过」）④ 给未来自己的上下文（几周后才重要）⑤ 精确字面量（端口/路径/命令/ID/文号）。"
              + "**不记**：任务内的普通进展、临时变量名、可从代码/日志直接查到的东西。"
              + "**宁可多记**：同内容重复追加会被自动跳过（不报错）——去重是工具的活，不是你的负担。"
-             + "dream 整合时会读本会话笔记并提炼进长期记忆库；提炼完成后由插件**收敛**（旧句压缩成一条指针行，笔记正文仍 append-only，你不需要也不要自己标 marker）。",
+             + "dream 整合时会读本会话笔记并提炼进长期记忆库；提炼完成后由插件**收敛**（旧句压缩成一条指针行，笔记正文仍 append-only，你不需要也不要自己标 marker）。"
+             + "【待 dream 执行指令语法】主会话如需排队让 dream 后台执行长期库改动（如改口径/去重/拆主题），请以 `@dream: 对 T-xxxx 执行…` 或 `【待 dream 执行·T-xxxx】…` 开头写入（仅主会话入队持久化并要求 dream 回执，普通子代理/引用句不触发）。",
            parameters: {
              type: "object",
              properties: {
@@ -23386,7 +23387,7 @@ compatOn(ctx, "session/event", (session, event) => {
                let cur = [];
                try { cur = (store.readTopic(t.id).sentences || []); } catch (eR) { cur = []; }
                // [4.5.2 C1'] 指针行不参与后缀判等（否则新 note 文本碰巧以指针结尾会被误判重复）
-               if (dreamPendingInstr.isPendingDreamInstruction(text)) {
+               if (_isTopForNote && dreamPendingInstr.isPendingDreamInstruction(text)) {
                  const _qPre = dreamPendingInstr.listPendingInstructions(store).find((r) => r && r.key === dreamPendingInstr.normalizeInstructionKey(text));
                  if (_qPre && (_qPre.status === "done" || _qPre.status === "pending")) {
                    return JSON.stringify({ ok: true, duplicate: true, idempotent: true, topicId: String(t.id), topicName: name, queuedInstruction: { id: _qPre.id, status: _qPre.status, targetTopicId: _qPre.targetTopicId, receipt: _qPre.receipt || null }, note: _qPre.status === "done" ? "该「待 dream 执行」指令此前已执行完成（幂等跳过，不会重复执行）" : "该「待 dream 执行」指令已在待执行队列中（幂等跳过）" });
@@ -23417,7 +23418,7 @@ compatOn(ctx, "session/event", (session, event) => {
                const wr = store.appendSentence({ topic: t.id, text: body, src: "note:" + sid8, actor: "runtime" });
                let _queuedInstr = null;
                try {
-                 if (dreamPendingInstr.isPendingDreamInstruction(body)) {
+                 if (_isTopForNote && dreamPendingInstr.isPendingDreamInstruction(body)) {
                    const _eq = dreamPendingInstr.enqueuePendingInstruction(store, { text: body, noteTopicId: String(t.id), noteSentenceId: wr && wr.sentenceId, source: "memory_note" });
                    if (_eq && _eq.ok && _eq.record) _queuedInstr = { id: _eq.record.id, status: _eq.record.status, targetTopicId: _eq.record.targetTopicId };
                  }
