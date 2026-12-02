@@ -207,10 +207,10 @@ async function run() {
       idxSrc.includes('dreamCapGuard.checkStableLayerBudget(') &&
       idxSrc.includes('dreamCapGuard.enforceOverlimitFallbackSplits(') &&
       idxSrc.includes('dreamCapGuard.runDreamAutoSupersede(') &&
-      idxSrc.includes('const PLUGIN_VERSION = "5.0.2";') &&
-      pkgVer === '5.0.2' &&
-      txtVer === '5.0.2';
-    ok(hasAll, 'T19 index.js 4处机械硬约束挂点完整且版本号三处同步(5.0.2)', `pkg=${pkgVer} txt=${txtVer}`);
+      idxSrc.includes('const PLUGIN_VERSION = "5.0.4";') &&
+      pkgVer === '5.0.4' &&
+      txtVer === '5.0.4';
+    ok(hasAll, 'T19 index.js 4处机械硬约束挂点完整且版本号三处同步(5.0.4)', `pkg=${pkgVer} txt=${txtVer}`);
   }
 
   // === T20-T22: [Issue #2 F] global.md 条目真实频次校准 ===
