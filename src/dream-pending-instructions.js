@@ -10,8 +10,8 @@ import crypto from "node:crypto";
 
 export const PENDING_INSTR_META_KEY = "dream.pending.instructions";
 
-// [5.0.4 P1-b] 剥离行首 [HH:MM](kind) 后必须「以标记开头」，避免正文引用/复盘【待 dream 执行】误入必办队列
-const PENDING_INSTR_RE = /^(?:【\s*待\s*dream\s*执行[^】]*】|(?:@dream|dream\s*待办|待\s*dream\s*执行)\s*[：:])/i;
+// [5.0.4 P1-b + P2-1] 剥离行首 [HH:MM](kind) 后允许可选列表符(-/*)与加粗(**)，必须以标记开头，避免正文引用误入必办队列
+const PENDING_INSTR_RE = /^(?:[-*•]\s+)?\*{0,2}(?:【\s*待\s*dream\s*执行[^】]*】|(?:@dream|dream\s*待办|待\s*dream\s*执行)\s*\*{0,2}\s*[：:])/i;
 const MAX_PENDING_RENDER_ITEMS = 20;
 const MAX_PENDING_RENDER_CHARS = 2800;
 const MAX_RESOLVED_HISTORY = 50;
@@ -20,6 +20,18 @@ const TOPIC_ID_RE = /\b(T-\d{3,6})\b/;
 
 export function isPendingDreamInstruction(text) {
   return PENDING_INSTR_RE.test(stripNoteStampPrefix(text));
+}
+
+/**
+ * [5.0.4 P1-c] 非主会话（普通子代理/teammate）写入笔记时剥掉指令触发头，保留语义文本但永不升格为必办指令。
+ */
+export function sanitizeSubagentInstructionText(text) {
+  const raw = String(text || "");
+  if (!isPendingDreamInstruction(raw)) return raw;
+  return raw
+    .replace(/【\s*待\s*dream\s*执行([^】]*)】/gi, "「非主会话备注·原标待dream执行$1」")
+    .replace(/(^|\s)(\*{0,2})@dream\s*(\*{0,2})\s*[：:]/gi, "$1[非主会话备注-dream]:")
+    .replace(/(^|\s)(\*{0,2})(?:dream\s*待办|待\s*dream\s*执行)\s*(\*{0,2})\s*[：:]/gi, "$1[非主会话备注-dream]:");
 }
 
 export function stripNoteStampPrefix(text) {
@@ -182,6 +194,8 @@ export function listPendingInstructions(store, { status = null } = {}) {
 export function promoteInstructionsBeforeCompact(store, sentences, noteTopicId) {
   const promoted = [];
   for (const s of Array.isArray(sentences) ? sentences : []) {
+    const src = String((s && s.src) || "");
+    if (/:subagent\b/i.test(src)) continue; // [5.0.4 P1-c] 子代理来源笔记绝不经 note-compact 升格为必办指令
     const tx = String((s && s.text) || "");
     if (!isPendingDreamInstruction(tx)) continue;
     const res = enqueuePendingInstruction(store, {
@@ -255,7 +269,14 @@ export function renderPendingInstructionsPromptBlock(store, opts = {}) {
     if (fedIds.length >= maxItems) { truncated = pending.length - fedIds.length; break; }
     const tgt = r.targetTopicId ? `目标 ${r.targetTopicId} · ` : "";
     const row = `- **[${r.id}]**（${tgt}尝试 ${r.attempts}/${r.maxAttempts} · key=${r.key}）：${r.text}`;
-    if (fedIds.length > 0 && chars + row.length + 1 > maxChars - 60) {
+    // [5.0.4 P2-2] 单条超长指令绝不从句子中间硬截断，也不计入 fedIds（避免结算误要半条指令的 ack）
+    if (chars + row.length + 1 > maxChars - 80) {
+      if (fedIds.length === 0) {
+        const notice = `- **[${r.id}]**（${tgt}超长 ${r.text.length} 字超渲染预算 ${maxChars} 字，已跳过投喂、未计入待回执；请拆分为短指令或人工处理）`;
+        lines.push(notice);
+        chars += notice.length + 1;
+        continue;
+      }
       truncated = pending.length - fedIds.length;
       break;
     }
@@ -265,7 +286,7 @@ export function renderPendingInstructionsPromptBlock(store, opts = {}) {
   }
   if (truncated > 0) lines.push(`- （其余 ${truncated} 条待执行指令受预算限制留待下轮继续处理）`);
   lines.push("");
-  return { block: lines.join("\n").slice(0, maxChars), fedIds };
+  return { block: lines.join("\n"), fedIds };
 }
 
 /**

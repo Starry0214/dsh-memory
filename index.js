@@ -23414,8 +23414,10 @@ compatOn(ctx, "session/event", (session, event) => {
                }
                const d = new Date();
                const stamp = pad(d.getHours()) + ":" + pad(d.getMinutes());
-               const body = "[" + stamp + "]" + (a.kind ? "(" + String(a.kind) + ") " : " ") + text;
-               const wr = store.appendSentence({ topic: t.id, text: body, src: "note:" + sid8, actor: "runtime" });
+               const _safeNoteText = _isTopForNote ? text : dreamPendingInstr.sanitizeSubagentInstructionText(text);
+               const body = "[" + stamp + "]" + (a.kind ? "(" + String(a.kind) + ") " : " ") + _safeNoteText;
+               const _noteSrc = "note:" + sid8 + (_isTopForNote ? "" : ":subagent");
+               const wr = store.appendSentence({ topic: t.id, text: body, src: _noteSrc, actor: "runtime" });
                let _queuedInstr = null;
                try {
                  if (_isTopForNote && dreamPendingInstr.isPendingDreamInstruction(body)) {

@@ -1,6 +1,6 @@
 {
   "version": "5.0.4",
-  "generatedAt": "2026-12-02T13:46:12.553Z",
+  "generatedAt": "2026-12-02T14:25:05.758Z",
   "files": [
     {
       "path": "AGENTS.template.md",
@@ -24,8 +24,8 @@
     },
     {
       "path": "index.js",
-      "bytes": 1916911,
-      "sha256": "d87b2654ae8c8a25034b6aaf885be5a7055748fedf5934975d83200f530f8149"
+      "bytes": 1917116,
+      "sha256": "6cfb243dcea5c0ced73f5899ae9f20f25badce8deaca8e26d2802440c70b7d34"
     },
     {
       "path": "memtopic/src/backend-ledger.mjs",
@@ -149,8 +149,8 @@
     },
     {
       "path": "src/dream-pending-instructions.js",
-      "bytes": 13389,
-      "sha256": "87205e9ff1691cd3ffebc2fdeb8326775fc456e13dc5e7cf451a52cb87dcde2e"
+      "bytes": 14657,
+      "sha256": "e29a517f279b7b4c05f039d142eca3e2b74d5a7d061f62014d8c7ae67d47558e"
     },
     {
       "path": "src/search-helpers.js",
@@ -191,7 +191,7 @@
   ],
   "zip": {
     "name": "dsh-memory-5.0.4.zip",
-    "bytes": 1812420,
-    "sha256": "dfa604ee2541799a59da08724e2b8a90baa77c722ce61a312d86bc408b547945"
+    "bytes": 1813010,
+    "sha256": "2ed38a1e406faff0a3f9aacc36cc6831d6810ef98fe589352386904fbf4b54dd"
   }
 }
