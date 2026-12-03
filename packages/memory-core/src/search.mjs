@@ -3,7 +3,7 @@ import * as p25Topics from "./p25-topics.mjs";
 import {
   formatSentenceTimeTag,
   formatTopicDateTag,
-  collectSupersedeCounts,
+  topicDbSupersedeMap,
   dayStrLocal,
 } from "./render.mjs";
 
@@ -412,7 +412,7 @@ export function topicDbSearchTopics(store, q, { maxTopics = 10, runWrite, semant
               let sb = 0;
               for (const tk of a.hit) sa += idfOf(tk);
               for (const tk of b.hit) sb += idfOf(tk);
-              return sb - sa || a.ord - b.ord;
+              return sb - sa || b.updatedAt - a.updatedAt || b.ord - a.ord;
             })
           : item.rowHits;
       const top3Rows = rankedRows.slice(0, 3);
@@ -474,12 +474,22 @@ export function renderCloudInboxHitsBlock(extraInboxHits) {
 export function topicDbRenderSearch(
   store,
   q,
-  { budget, brief = true, runWrite, semanticHits = null, extraInboxHits = [], precomputed = null, noticeLine = "" } = {}
+  {
+    budget,
+    brief = true,
+    runWrite,
+    semanticHits = null,
+    extraInboxHits = [],
+    precomputed = null,
+    noticeLine = "",
+    nullOnZeroHits = false,
+  } = {}
 ) {
   const effectiveBudget = budget || (brief ? TOPICDB_SEARCH_BUDGET_BRIEF : TOPICDB_SEARCH_BUDGET);
   const { hits, conflicts } = precomputed || topicDbSearchTopics(store, q, { maxTopics: 10, runWrite, semanticHits });
   const inboxBlock = renderCloudInboxHitsBlock(extraInboxHits);
   if (!hits.length && !conflicts.length && !inboxBlock) {
+    if (nullOnZeroHits) return null;
     return (
       `未找到匹配「${q}」的主题。0 结果不代表从未记录过，请按此升级：\n` +
       `1. 换更少更独特的词（1-3 个罕见词：ID、函数名、文号、精确术语），去掉泛词。\n` +
@@ -508,11 +518,12 @@ export function topicDbRenderSearch(
       `【主题】topic:${t.id} @ ${TOPIC_STATE_LABEL[t.state] || t.state}「${t.name}」` +
       (trig.length ? ` triggers:${trig.slice(0, 6).join("/")}` : "") +
       topicDbGenericTag(t) +
-      `（${t.sentences} 句 / ${t.chars} 字${t.aliases && t.aliases.length ? ` / 别名 ${t.aliases.length}` : ""}，相关度 ${score}${formatTopicDateTag(t, hsMeta)}）`
+      `（${t.sentences} 句 / ${t.chars} 字${t.aliases && t.aliases.length ? ` / 别名 ${t.aliases.length}` : ""}${formatTopicDateTag(t, hsMeta)}，相关度 ${score}）`
     );
   };
 
-  const hitLineOf = (x, meta, supCounts, lineCap) => {
+  const supCounts = topicDbSupersedeMap(store).counts;
+  const hitLineOf = (x, meta, lineCap) => {
     const txt = String(x.text == null ? "" : x.text);
     const shown = lineCap > 0 && txt.length > lineCap ? txt.slice(0, lineCap) + "…" : txt;
     const timeTag = formatSentenceTimeTag(meta || x, supCounts);
@@ -525,9 +536,8 @@ export function topicDbRenderSearch(
     if (conflictBlock) blocks.push(conflictBlock);
     for (const { topic: t, score, hits: hs } of hits) {
       const metaList = (hs && hs._hitsMeta) || [];
-      const supCounts = collectSupersedeCounts(store, t.id);
       const body = hs.length
-        ? hs.map((x, idx) => hitLineOf(x, metaList[idx], supCounts, 0)).join("\n")
+        ? hs.map((x, idx) => hitLineOf(x, metaList[idx], 0)).join("\n")
         : "  - （主题名/triggers 命中，无正文行摘录）";
       blocks.push(`${topicHeadOf(t, score, metaList)}\n${body}`);
     }
@@ -547,14 +557,17 @@ export function topicDbRenderSearch(
   let used = out.length + briefTip.length + 2;
   const fullBlocks = [];
   const restTopics = [];
+  const briefHeadOf = (t, score, hsMeta) => {
+    const stLbl = TOPIC_STATE_LABEL[t.state] || t.state;
+    return `[${t.id}] ${t.name}（${stLbl} · ${t.sentences} 句${formatTopicDateTag(t, hsMeta)} · 相关度 ${score}）`;
+  };
 
   for (const { topic: t, score, hits: hs } of hits) {
     const metaList = (hs && hs._hitsMeta) || [];
-    const supCounts = collectSupersedeCounts(store, t.id);
     const body = hs.length
-      ? hitLineOf(hs[0], metaList[0], supCounts, BRIEF_LINE_CAP)
+      ? hitLineOf(hs[0], metaList[0], BRIEF_LINE_CAP)
       : "  - （主题名/triggers 命中，无正文行摘录）";
-    const block = `${topicHeadOf(t, score, metaList)}\n${body}`;
+    const block = `${briefHeadOf(t, score, metaList)}\n${body}`;
     if (used + block.length + 2 <= effectiveBudget) {
       fullBlocks.push(block);
       used += block.length + 2;
@@ -591,6 +604,7 @@ export async function topicDbRenderSearchAsync(
     rerankHits = null,
     zeroHitExpand = null,
     extraInboxHits = [],
+    nullOnZeroHits = false,
   } = {}
 ) {
   const maxFetch = typeof rerankHits === "function" ? 15 : 10;
@@ -636,6 +650,7 @@ export async function topicDbRenderSearchAsync(
     extraInboxHits,
     precomputed: result,
     noticeLine,
+    nullOnZeroHits,
   });
 }
 

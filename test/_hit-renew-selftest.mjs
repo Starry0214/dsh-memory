@@ -85,9 +85,11 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const src = fs.readFileSync(path.join(here, "..", "index.js"), "utf8");
+const coreSearchSrc = fs.readFileSync(path.join(here, "..", "packages", "memory-core", "src", "search.mjs"), "utf8");
+const coreToolsSrc = fs.readFileSync(path.join(here, "..", "packages", "memory-core", "src", "tools.mjs"), "utf8");
 R.ok(/function markTopicHits\(store, list, why\)/.test(src), "F1 静态：markTopicHits 助手存在");
-R.ok(/markTopicHits\(store, hits, "search"\)/.test(src), "F2 静态：检索路径已接线");
-R.ok(/markTopicHits\(store, \[t\], "read"\)/.test(src), "F3 静态：memory_read 已接线");
+R.ok(/markTopicHits\(store, (?:res\.)?hits, "search"\)/.test(src) && /markTopicHits\(store, hits, runWrite\)/.test(coreSearchSrc), "F2 静态：检索路径已接线");
+R.ok(/callTool\("memory_read"/.test(src) && /markTopicHits\(ctx\.store, \[t\], ctx\.runWrite\)/.test(coreToolsSrc), "F3 静态：memory_read 已委托并接线");
 R.ok(/store\.markHit\(id, \{ actor: "runtime" \}\)/.test(src), "F4 静态：调用 store.markHit（不是自己改字段）");
 R.ok(/HIT_DEDUPE_MS/.test(src), "F5 静态：存在节流常量");
 

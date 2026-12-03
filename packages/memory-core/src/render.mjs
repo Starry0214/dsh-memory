@@ -70,11 +70,36 @@ export function stripMemoryLineDecorations(raw) {
   return s.trim();
 }
 
-export function collectSupersedeCounts(store, topicId) {
+export const READ_TOPIC_BUDGET_CHARS = 20000;
+
+export function topicDbSupersedeMap(store) {
   const counts = new Map();
-  if (!store || typeof store.listSupersedesForTopic !== "function") {
-    return counts;
+  const byTopicSuperseded = new Map();
+  try {
+    const raw = store && typeof store._jsonMeta === "function" ? store._jsonMeta("supersedes.index", []) : [];
+    if (Array.isArray(raw)) {
+      for (const rec of raw) {
+        if (!rec || rec.newId == null) continue;
+        const nid = Number(rec.newId);
+        counts.set(nid, (counts.get(nid) || 0) + 1);
+        if (rec.topicId) {
+          const tid = String(rec.topicId);
+          byTopicSuperseded.set(tid, (byTopicSuperseded.get(tid) || 0) + 1);
+        }
+      }
+    }
+  } catch {
+    // ignore missing supersedes.index
   }
+  return { counts, byTopicSuperseded };
+}
+
+export function collectSupersedeCounts(store, topicId) {
+  const fromMeta = topicDbSupersedeMap(store).counts;
+  if (fromMeta.size > 0 || !store || typeof store.listSupersedesForTopic !== "function") {
+    return fromMeta;
+  }
+  const counts = new Map();
   try {
     const rows = store.listSupersedesForTopic(topicId) || [];
     for (const r of rows) {
@@ -89,9 +114,50 @@ export function collectSupersedeCounts(store, topicId) {
   return counts;
 }
 
-export function renderSentenceLine(s, { showIds = false, supCounts = null } = {}) {
+export function renderSentenceLine(s, { showIds = false, supCounts = null, maxSrcChars = 0 } = {}) {
   const idTag = showIds && s && s.id != null ? `[#${s.id}] ` : "";
   const timeTag = formatSentenceTimeTag(s, supCounts);
-  const srcTag = s && s.src ? ` ⟪${s.src}⟫` : "";
+  const rawSrc = s && s.src ? String(s.src) : "";
+  const shownSrc = maxSrcChars > 0 ? rawSrc.slice(0, maxSrcChars) : rawSrc;
+  const srcTag = shownSrc ? ` ⟪${shownSrc}⟫` : "";
   return `- ${idTag}${timeTag}${String((s && s.text) || "")}${srcTag}`;
+}
+
+/**
+ * [5.0.1] memory_read 三层降级渲染（与 DSH 5.0.1 一致）：
+ * ① 全量：header + 全部句子 <= budget ⇒ 原文返回
+ * ② 分句填充：按整句累加到 budget 为止，尾部给出 offset=Y 续读把手
+ * ③ 单句超长：offset 所指那句本身超 budget ⇒ 截断该句并显式标注
+ */
+export function renderBudgetedTopic({ header, rows, totalSent, start, budget }) {
+  const from = Math.max(0, Math.min(Math.floor(Number(start) || 0), totalSent));
+  const page = rows.slice(from);
+  const cap = Math.max(200, Math.floor(Number(budget) || READ_TOPIC_BUDGET_CHARS));
+  if (from === 0) {
+    let allLen = header.length;
+    for (const line of page) allLen += line.length + 1;
+    if (allLen <= cap) return header + (page.length ? "\n" + page.join("\n") : "");
+  }
+  let text = header + (from > 0 ? `\n  [续读] 从第 ${from + 1} 句起` : "");
+  let used = text.length;
+  let shown = 0;
+  for (const line of page) {
+    const cost = line.length + 1;
+    if (used + cost > cap) break;
+    text += "\n" + line;
+    used += cost;
+    shown += 1;
+  }
+  if (shown === 0 && page.length > 0) {
+    const room = Math.max(120, cap - used - 160);
+    text += "\n" + page[0].slice(0, room) + "…（该句超长已截断）";
+    shown = 1;
+  }
+  const rest = totalSent - from - shown;
+  if (rest > 0) {
+    text +=
+      `\n[注：已显示第 ${from + 1}~${from + shown} 句（共 ${totalSent} 句），其余 ${rest} 句未显示；` +
+      `续读传 offset=${from + shown}（每次上限 ${cap} 字）；查具体内容用 memory_search]`;
+  }
+  return text;
 }

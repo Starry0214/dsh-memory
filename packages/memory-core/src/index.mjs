@@ -8,12 +8,15 @@ export {
 
 export {
   CONFLICT_MARK_RE,
+  READ_TOPIC_BUDGET_CHARS,
   dayStrLocal,
   formatSentenceTimeTag,
   formatTopicDateTag,
   stripMemoryLineDecorations,
+  topicDbSupersedeMap,
   collectSupersedeCounts,
   renderSentenceLine,
+  renderBudgetedTopic,
 } from "./render.mjs";
 
 export {

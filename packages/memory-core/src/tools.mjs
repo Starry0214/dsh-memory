@@ -4,9 +4,11 @@ import { openMemoryStore } from "./store.mjs";
 import { createLocalStandardAuth } from "./auth.mjs";
 import { buildBootstrapPayload } from "./bootstrap.mjs";
 import {
+  READ_TOPIC_BUDGET_CHARS,
   stripMemoryLineDecorations,
-  collectSupersedeCounts,
+  topicDbSupersedeMap,
   renderSentenceLine,
+  renderBudgetedTopic,
   formatTopicDateTag,
 } from "./render.mjs";
 import * as p25Topics from "./p25-topics.mjs";
@@ -567,45 +569,35 @@ export const TOOL_DEFINITIONS = [
   },
 ];
 
-const READ_TOPIC_BUDGET_CHARS = 20000;
-
-/**
- * [5.0.1] memory_read 三层降级渲染（与 DSH 5.0.1 一致）：
- * ① 全量：header + 全部句子 <= budget ⇒ 原文返回
- * ② 分句填充：按整句累加到 budget 为止，尾部给出 offset=Y 续读把手
- * ③ 单句超长：offset 所指那句本身超 budget ⇒ 截断该句并显式标注
- */
-function renderBudgetedTopic({ header, rows, totalSent, start, budget }) {
-  const from = Math.max(0, Math.min(Math.floor(Number(start) || 0), totalSent));
-  const page = rows.slice(from);
-  const cap = Math.max(200, Math.floor(Number(budget) || READ_TOPIC_BUDGET_CHARS));
-  if (from === 0) {
-    let allLen = header.length;
-    for (const line of page) allLen += line.length + 1;
-    if (allLen <= cap) return header + (page.length ? "\n" + page.join("\n") : "");
+function normalizeSearchQuery(rawArgs) {
+  let q = "";
+  try {
+    if (typeof rawArgs === "string") {
+      q = rawArgs;
+    } else if (rawArgs && typeof rawArgs === "object") {
+      let v = rawArgs.query;
+      if (Array.isArray(v)) v = v.join(" ");
+      else if (v && typeof v === "object") v = v.query || Object.values(v)[0];
+      if (typeof v !== "string") {
+        for (const k of Object.keys(rawArgs)) {
+          if (k === "detail" || k === "conversationId" || k === "_convId") continue;
+          const cand = rawArgs[k];
+          if (typeof cand === "string" && cand.trim()) {
+            v = cand;
+            break;
+          }
+          if (Array.isArray(cand) && cand.every((x) => typeof x === "string")) {
+            v = cand.join(" ");
+            break;
+          }
+        }
+      }
+      q = typeof v === "string" ? v : String(v ?? "");
+    }
+  } catch {
+    q = "";
   }
-  let text = header + (from > 0 ? `\n  [续读] 从第 ${from + 1} 句起` : "");
-  let used = text.length;
-  let shown = 0;
-  for (const line of page) {
-    const cost = line.length + 1;
-    if (used + cost > cap) break;
-    text += "\n" + line;
-    used += cost;
-    shown += 1;
-  }
-  if (shown === 0 && page.length > 0) {
-    const room = Math.max(120, cap - used - 160);
-    text += "\n" + page[0].slice(0, room) + "…（该句超长已截断）";
-    shown = 1;
-  }
-  const rest = totalSent - from - shown;
-  if (rest > 0) {
-    text +=
-      `\n[注：已显示第 ${from + 1}~${from + shown} 句（共 ${totalSent} 句），其余 ${rest} 句未显示；` +
-      `续读传 offset=${from + shown}（每次上限 ${cap} 字）；查具体内容用 memory_search]`;
-  }
-  return text;
+  return q.trim();
 }
 
 export function createMemoryCore(deps = {}) {
@@ -627,10 +619,14 @@ export function createMemoryCore(deps = {}) {
     cloudInboxSearcher = null,
     cloudSink = null,
     sessionSearchProvider = null,
+    fallbackSearch = null,
+    sizePreviewHandler = null,
+    onboardHandler = null,
     isDreamActive = null,
     quotaHooks = null,
     onMetric = () => {},
     onFollowup = () => {},
+    onHitRenew = () => {},
     getMetricsSummary = () => "metrics=disabled",
     getDreamStatus = () => ({ leaseActive: false, lock: { exists: false } }),
     log = () => {},
@@ -716,10 +712,9 @@ export function createMemoryCore(deps = {}) {
       }
 
       if (name === "memory_search") {
-        const q = String(a.query || "").trim();
+        const q = normalizeSearchQuery(rawArgs);
         if (!q) return plainText("用法：memory_search({ query })。请提供 1-3 个具体关键词。");
         const t0 = Date.now();
-        const ctx = await ensureStore();
         const explicitDetail =
           a.detail === true || (a.query && typeof a.query === "object" && a.query.detail === true);
         const convId = String(
@@ -727,6 +722,34 @@ export function createMemoryCore(deps = {}) {
         ).trim();
         const dreamActive = await resolveDreamActive(callCtx, a);
         const detail = Boolean(explicitDetail || dreamActive);
+
+        if (!memoryTopicDbEnabled && typeof fallbackSearch === "function") {
+          const outText = String((await fallbackSearch({ query: q, rawArgs, detail, callCtx })) || "");
+          const miss = /未命中|没有找到|未找到匹配|0 命中|无匹配|no match/i.test(outText) ? 1 : 0;
+          onMetric("search", {
+            calls: 1,
+            miss,
+            durMs: Date.now() - t0,
+            chars: outText.length,
+            brief: !detail,
+          });
+          onFollowup(p25Topics.sid8Of(convId), "search");
+          return plainText(outText);
+        }
+
+        let ctx = null;
+        try {
+          ctx = await ensureStore();
+        } catch (err) {
+          if (typeof fallbackSearch === "function") {
+            const outText = String((await fallbackSearch({ query: q, rawArgs, detail, callCtx })) || "");
+            const miss = /未命中|没有找到|未找到匹配|0 命中|无匹配|no match/i.test(outText) ? 1 : 0;
+            onMetric("search", { calls: 1, miss, durMs: Date.now() - t0, chars: outText.length, brief: !detail });
+            onFollowup(p25Topics.sid8Of(convId), "search");
+            return plainText(outText);
+          }
+          throw err;
+        }
 
         let semanticHits = null;
         if (typeof semanticProvider === "function") {
@@ -749,7 +772,8 @@ export function createMemoryCore(deps = {}) {
 
         const useAsyncEnhance =
           typeof rerankProvider === "function" || typeof zeroHitRewriteProvider === "function";
-        const rendered = useAsyncEnhance
+        const useFallback = typeof fallbackSearch === "function";
+        let rendered = useAsyncEnhance
           ? await topicDbRenderSearchAsync(ctx.store, q, {
               brief: !detail,
               budget: detail ? TOPICDB_SEARCH_BUDGET : TOPICDB_SEARCH_BUDGET_BRIEF,
@@ -758,6 +782,7 @@ export function createMemoryCore(deps = {}) {
               rerankHits: rerankProvider,
               zeroHitExpand: zeroHitRewriteProvider,
               extraInboxHits,
+              nullOnZeroHits: useFallback,
             })
           : topicDbRenderSearch(ctx.store, q, {
               brief: !detail,
@@ -765,9 +790,13 @@ export function createMemoryCore(deps = {}) {
               runWrite: ctx.readonly || ctx.schemaMismatch ? null : ctx.runWrite,
               semanticHits,
               extraInboxHits,
+              nullOnZeroHits: useFallback,
             });
+        if (rendered == null && useFallback) {
+          rendered = await fallbackSearch({ query: q, rawArgs, detail, callCtx });
+        }
         const outText = String(rendered || "");
-        const miss = /未找到匹配|0 命中/.test(outText) ? 1 : 0;
+        const miss = /未命中|没有找到|未找到匹配|0 命中|无匹配|no match/i.test(outText) ? 1 : 0;
         onMetric("search", {
           calls: 1,
           miss,
@@ -776,7 +805,7 @@ export function createMemoryCore(deps = {}) {
           brief: !detail,
         });
         onFollowup(p25Topics.sid8Of(convId), "search");
-        return plainText(rendered);
+        return plainText(outText);
       }
 
       if (name === "memory_read") {
@@ -785,7 +814,8 @@ export function createMemoryCore(deps = {}) {
         const ctx = await ensureStore();
         const t = ctx.store.readTopic(ref);
         if (!ctx.readonly && !ctx.schemaMismatch && t && t.id) {
-          markTopicHits(ctx.store, [t], ctx.runWrite);
+          const renewed = markTopicHits(ctx.store, [t], ctx.runWrite);
+          if (renewed) onHitRenew("read", renewed);
         }
         const budget = READ_TOPIC_BUDGET_CHARS;
         const startAt = Math.max(0, Math.floor(Number(a.offset) || 0));
@@ -800,16 +830,19 @@ export function createMemoryCore(deps = {}) {
         }
         const eff = active.filter((x) => !gen.includes(x));
         const showSentenceId = await resolveDreamActive(callCtx, a);
-        const supCounts = collectSupersedeCounts(ctx.store, t.id);
+        const supMap = topicDbSupersedeMap(ctx.store);
+        const supCounts = supMap.counts;
+        const supInTopic = supMap.byTopicSuperseded.get(String(t.id)) || 0;
+        const supTopicTag = supInTopic > 0 ? ` · 含 ${supInTopic} 条旧句已被取代` : "";
         const dateTag = formatTopicDateTag(t, t.sentences);
         const header =
-          `topic:${t.id} @ ${TOPIC_STATE_LABEL[t.state] || t.state}「${t.name}」（${t.sentences.length} 句 / ${t.chars} 字${dateTag}）` +
+          `topic:${t.id} @ ${TOPIC_STATE_LABEL[t.state] || t.state}「${t.name}」（${t.sentences.length} 句 / ${t.chars} 字${dateTag}${supTopicTag}）` +
           `\n  triggers: ${eff.length ? eff.join("/") : "-"}` +
           `\n  generic(ignored): ${gen.length ? gen.join("/") : "-"}` +
           (showSentenceId
             ? "\n  [寻址] 行首 [#id] 可直接传给 memory_split_topic / memory_move_sentences 的 sentence_ids（**不要抄写原文**）"
             : "");
-        const rows = t.sentences.map((s) => renderSentenceLine(s, { showIds: showSentenceId, supCounts }));
+        const rows = t.sentences.map((s) => renderSentenceLine(s, { showIds: showSentenceId, supCounts, maxSrcChars: 40 }));
         const text = renderBudgetedTopic({
           header,
           rows,
@@ -842,7 +875,8 @@ export function createMemoryCore(deps = {}) {
             topicDbGenericTag(t) +
             ` · 别名${(t.aliases || []).length}` +
             ` · 更新 ${new Date(t.updatedAt || t.createdAt || 0).toISOString().slice(0, 10)}` +
-            (t.mergedInto ? ` · 已合并入 ${t.mergedInto}（只读）` : "")
+            (t.mergedInto ? ` · 已合并入 ${t.mergedInto}（只读）` : "") +
+            (t.noAutoPromote ? " · 导入豁免" : "")
           );
         };
 
@@ -877,7 +911,7 @@ export function createMemoryCore(deps = {}) {
           }
           if (d.directDetailCount) lines.push(`  └ （直挂域的单成员明细）${d.directDetailCount} 条`);
         }
-        if (!hier.domains.length) lines.push("（尚无域）");
+        if (!hier.domains.length) lines.push("（尚无域：库还没落三级结构）");
 
         lines.push("", "[明细]（折叠：每个项目线最多列 3 条标题+首句，其余用 like 查）");
         let reads = 0;
@@ -908,18 +942,18 @@ export function createMemoryCore(deps = {}) {
         }
         if (!detailGroups) lines.push("  （无已挂父的明细）");
 
-        lines.push("", "[未归类] parent=null 的明细 " + hier.unmapped + " 个（用 memory_topics{like} 查详情）");
+        lines.push("", `[未归类] parent=null 的明细 ${hier.unmapped} 个（不进任何域树；会话笔记/会话检查点等系统主题不计入；用 memory_topics{like} 逐条查）`);
         const umCap = Math.min(limit, 20);
         for (const u of hier.unmappedItems.slice(0, umCap)) {
           const t = rows.find((x) => x.id === u.id);
           lines.push("  " + (t ? rowLine(t) : `${u.id}「${u.name}」`));
         }
-        if (hier.unmapped > umCap) lines.push(`  … 另有 ${hier.unmapped - umCap} 条未归类`);
+        if (hier.unmapped > umCap) lines.push(`  … 另有 ${hier.unmapped - umCap} 条未归类（limit 可调大，最多 20 条/次）`);
 
         const nu = noteUnrefinedStats(ctx.store, rows);
         lines.push(
           "",
-          `[会话笔记] ${hier.noteTopics} 个 · 待提炼 ${nu.sentences} 句（由 Dream 整合提炼+收敛）`
+          `[会话笔记] ${hier.noteTopics} 个（系统主题，无需归类） · 待提炼 ${nu.sentences} 句（口径 A：最后一条指针之后的句数；dream 整合时自动提炼+收敛）`
         );
         try {
           const th = topicHealthMetrics(rows, { orphans: hier.unmapped, dbPath: ctx.dbPath || dbPath });
@@ -969,6 +1003,10 @@ export function createMemoryCore(deps = {}) {
       }
 
       if (name === "memory_size_preview") {
+        if (typeof sizePreviewHandler === "function") {
+          const out = await sizePreviewHandler(a, callCtx);
+          return typeof out === "string" ? plainText(out) : jsonText(out);
+        }
         const rel = resolveStableFileRel(a.file);
         const rawRel = portablePath(a.file || "").trim().replace(/^\.\//, "");
         if (!rel) {
@@ -1005,6 +1043,10 @@ export function createMemoryCore(deps = {}) {
       }
 
       if (name === "memory_onboard") {
+        if (typeof onboardHandler === "function") {
+          const out = await onboardHandler(a, callCtx);
+          return typeof out === "string" ? plainText(out) : jsonText(out);
+        }
         const act = String(a.action || "status").toLowerCase();
         const items = [];
         const add = (n, label, status, detail) => items.push({ n, label, status, detail });

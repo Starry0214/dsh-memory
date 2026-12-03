@@ -85,11 +85,12 @@ function run() {
   ok(!/const budget = Math\.max\(200, Number\(a\.maxChars/.test(idxSrc),
     'T6c 旧的 maxChars 取值代码已删除');
 
-  // ── T7 源码接线：execute 用固定常量 + 调用纯函数 ──
-  ok(/const budget = READ_TOPIC_BUDGET_CHARS;/.test(idxSrc),
-    'T7 execute 使用固定预算常量（非模型入参）');
-  ok(/return renderBudgetedTopic\(\{ header, rows, totalSent/.test(idxSrc),
-    'T7b execute 调用 renderBudgetedTopic 三层渲染');
+  // ── T7 源码接线：execute 委托 memory-core，后者使用固定常量 + 调用纯函数 ──
+  const coreToolsSrc = fs.readFileSync(new URL('../packages/memory-core/src/tools.mjs', import.meta.url), 'utf8');
+  ok(/callTool\("memory_read"/.test(idxSrc) && /const budget = READ_TOPIC_BUDGET_CHARS;/.test(coreToolsSrc),
+    'T7 execute 委托 memory-core 并使用固定预算常量（非模型入参）');
+  ok(/renderBudgetedTopic\(\{[\s\S]{0,80}header,\s*rows,\s*totalSent/.test(coreToolsSrc),
+    'T7b memory-core 调用 renderBudgetedTopic 三层渲染');
 
   console.log(`\nSUMMARY: ${pass} passed, ${fails.length} failed`);
 }

@@ -146,9 +146,11 @@ try {
 
     // 3) Read again -> superseded sentence gets （取代旧版） badge; verify verbatim copy-paste into memory_write(replace)
     const readAfterCorr = await core.callTool("memory_read", { topic: topicA });
+    assert.ok(readAfterCorr.text.includes(" · 含 1 条旧句已被取代"), "header should show superseded count");
     const lines2 = readAfterCorr.text.split("\n").filter((l) => l.startsWith("- "));
     const replacedTargetLine = lines2.find((l) => l.includes("现结论：统一走 HTTPS 443 端口。"));
     assert.ok(replacedTargetLine, "superseded line must appear in memory_read");
+    assert.ok(replacedTargetLine.includes("（取代旧版）"), "superseded sentence line must include （取代旧版） badge");
     const wrRes = parseJsonResult(
       await core.callTool("memory_write", {
         op: "replace",

@@ -62,13 +62,15 @@ try {
   ok(html.includes("var nu0 = t.noteUnrefined"), "B5 待提炼句数复用 noteUnrefined.sentences");
 } catch (e) { ok(false, "B 面板场景异常", (e && e.message) || String(e)); }
 
-// ── C. memory_topics 输出口径（静态接线）───────────────────────────
+// ── C. memory_topics 输出口径（静态接线：委托 packages/memory-core）────────
 try {
-  const has = (n) => SRC.includes(n);
-  ok(has('" · 会话笔记 " + hier.noteTopics'), "C1 层级头含「会话笔记 N（系统主题，无需归类）」");
-  ok(has('"[未归类] parent=null 的明细 " + hier.unmapped') && has("会话笔记/会话检查点等系统主题不计入"), "C2 未归类组说明系统主题不计入");
-  ok(has('"[会话笔记] " + hier.noteTopics + " 个（系统主题，无需归类） · 待提炼 "'), "C3 尾部「会话笔记 N 个 · 待提炼 M 句」");
-  ok(has("out.systemTopics = hier.systemTopics") && has("out.noteTopics = hier.noteTopics") && has("out.checkpointTopics = hier.checkpointTopics"), "C4 stats.json 暴露 systemTopics/noteTopics/checkpointTopics");
+  const coreToolsSrc = fs.readFileSync(path.join(PLUGIN, "packages", "memory-core", "src", "tools.mjs"), "utf8");
+  const hasCore = (n) => coreToolsSrc.includes(n);
+  const hasIdx = (n) => SRC.includes(n);
+  ok(hasIdx('callTool("memory_topics"') && hasCore("会话笔记 ${hier.noteTopics}（系统主题，无需归类）"), "C1 层级头含「会话笔记 N（系统主题，无需归类）」");
+  ok(hasCore("[未归类] parent=null 的明细 ${hier.unmapped}") && hasCore("会话笔记/会话检查点等系统主题不计入"), "C2 未归类组说明系统主题不计入");
+  ok(hasCore("[会话笔记] ${hier.noteTopics} 个（系统主题，无需归类） · 待提炼 ${nu.sentences} 句"), "C3 尾部「会话笔记 N 个 · 待提炼 M 句」");
+  ok(hasIdx("out.systemTopics = hier.systemTopics") && hasIdx("out.noteTopics = hier.noteTopics") && hasIdx("out.checkpointTopics = hier.checkpointTopics"), "C4 stats.json 暴露 systemTopics/noteTopics/checkpointTopics");
 } catch (e) { ok(false, "C 静态接线异常", (e && e.message) || String(e)); }
 
 // ── D. 真实库口径（只读快照；无库/无权限时跳过）───────────────────
