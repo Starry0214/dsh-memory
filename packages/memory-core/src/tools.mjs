@@ -284,6 +284,284 @@ function simulateStablePatch(existing, patch) {
   return { ok: false, code: "BAD_OP", message: `Unsupported action: ${act}` };
 }
 
+export function resolveIdsWithDriftGuard(store, topicId, rawIds, sents, dstLiveSet) {
+  const uniq = [
+    ...new Set(
+      (rawIds || [])
+        .map((x) => String(x == null ? "" : x).trim().replace(/^#/, ""))
+        .filter(Boolean)
+    ),
+  ];
+  if (!uniq.length) return { ok: false, code: "BAD_ARG", message: "sentence_ids 不能为空" };
+  const liveSet = new Set((sents || []).map((s) => String(s.id)));
+  const dstSet = dstLiveSet instanceof Set ? dstLiveSet : new Set();
+  const validIds = [];
+  const missing = [];
+  const alreadyInTarget = [];
+  for (const id of uniq) {
+    if (liveSet.has(id)) validIds.push(id);
+    else if (dstSet.has(id)) alreadyInTarget.push(id);
+    else missing.push(id);
+  }
+  if (!missing.length) {
+    return { ok: true, validIds, skippedDriftedIds: [], alreadyInTarget };
+  }
+  let deletedSet = new Set();
+  try {
+    const rawDel = store && typeof store._metaGet === "function" ? store._metaGet("deleted.index") : null;
+    const arr = rawDel ? JSON.parse(rawDel) : [];
+    deletedSet = new Set(
+      (Array.isArray(arr) ? arr : [])
+        .filter((e) => e && String(e.topicId) === String(topicId))
+        .map((e) => String(e.sentenceId))
+    );
+  } catch {
+    deletedSet = new Set();
+  }
+  const unknownIds = missing.filter((id) => !deletedSet.has(id));
+  const driftRatio = missing.length / uniq.length;
+  if (unknownIds.length > 0 || driftRatio > 0.2 || validIds.length === 0) {
+    return {
+      ok: false,
+      code: "SENTENCE_NOT_FOUND",
+      message: unknownIds.length
+        ? `包含 ${unknownIds.length} 个不存在的 sentence_id（${unknownIds.slice(0, 5).join(",")}），请重新 memory_read 核对行首 [#id]`
+        : `目标主题并发变更过大（${missing.length}/${uniq.length} 句已删），请重新 memory_read 后再拆`,
+      unknownIds,
+      driftRatio: Number(driftRatio.toFixed(2)),
+    };
+  }
+  return { ok: true, validIds, skippedDriftedIds: missing, alreadyInTarget };
+}
+
+/**
+ * Single-source DB topic patch executor (shared by memory_dream_patch and DSH applyDreamPatchesToDb).
+ * Implements Issue #8 exact whole-sentence edit + dedup-delete-old + s#<id> hint with zero half-writes.
+ */
+export function applyDbTopicPatchOp({
+  store,
+  topicId,
+  topicRefLabel = "",
+  patch,
+  actor = "runtime",
+  src = null,
+  memErrorClass = Error,
+  allowLineDiffReplace = false,
+  checkAppendQuota = null,
+  onAppendEntry = null,
+  onUndo = null,
+}) {
+  const p = patch && typeof patch === "object" ? patch : {};
+  const act = String(p.action || "");
+  const label = topicRefLabel || String(topicId);
+  const appendSrc = src || label;
+  const rt = store.readTopic(topicId);
+  const liveSents = (rt && Array.isArray(rt.sentences) ? rt.sentences : []).slice();
+  const live = liveSents.map((s) => String((s && s.text) || ""));
+
+  const mkErr = (code, msg) => {
+    if (memErrorClass && memErrorClass !== Error) {
+      const e = new memErrorClass(code, msg);
+      if (!e.code) e.code = code;
+      return e;
+    }
+    return Object.assign(new Error(msg), { code });
+  };
+
+  if (act === "append") {
+    const payload = String(p.content || "").trim();
+    if (!payload) return { ok: true, skipped: `${label}(append空)`, added: 0, replaced: 0, deleted: 0 };
+    if (live.indexOf(payload) >= 0) {
+      return { ok: true, skipped: `${label}(append内容已存在)`, added: 0, replaced: 0, deleted: 0 };
+    }
+    if (typeof checkAppendQuota === "function") {
+      const curChars = live.reduce((acc, x) => acc + String(x || "").length, 0);
+      const qchk = checkAppendQuota({ topicId, currentChars: curChars, addChars: payload.length });
+      if (qchk && qchk.ok === false) {
+        throw mkErr(qchk.code || "APPEND_QUOTA_EXCEEDED", qchk.message || "APPEND_QUOTA_EXCEEDED");
+      }
+    }
+    const r = store.appendSentence({ topic: topicId, text: payload, src: appendSrc, actor });
+    if (typeof onUndo === "function") {
+      onUndo(() => {
+        try {
+          store.deleteSentence(topicId, { sentenceId: r.sentenceId }, { actor });
+        } catch { /* best-effort rollback */ }
+      });
+    }
+    if (typeof onAppendEntry === "function") {
+      onAppendEntry({ topicId, sentenceId: r.sentenceId, text: payload });
+    }
+    return {
+      ok: true,
+      applied: `${label}(append)`,
+      added: 1,
+      replaced: 0,
+      deleted: 0,
+      sentenceId: r.sentenceId,
+    };
+  }
+
+  if (act === "edit") {
+    const oldStr = stripMemoryLineDecorations(p.old_string);
+    const newStr = String(p.new_string == null ? "" : p.new_string).trim();
+    if (!oldStr) {
+      throw mkErr("BAD_ARG", "edit 需要 old_string");
+    }
+    const matched = liveSents.filter((s) => String((s && s.text) || "") === oldStr);
+    if (matched.length === 1) {
+      if (!newStr) {
+        store.deleteSentence(topicId, { text: oldStr }, { actor, reason: p.reason || "dream-edit-empty" });
+        if (typeof onUndo === "function") {
+          onUndo(() => {
+            try {
+              store.appendSentence({ topic: topicId, text: oldStr, src: appendSrc, actor });
+            } catch { /* best-effort rollback */ }
+          });
+        }
+        return {
+          ok: true,
+          applied: `${label}(edit→delete)`,
+          added: 0,
+          replaced: 0,
+          deleted: 1,
+          sentenceId: matched[0].id,
+        };
+      }
+      if (oldStr === newStr) {
+        return { ok: true, skipped: `${label}(edit内容无变化)`, added: 0, replaced: 0, deleted: 0 };
+      }
+      if (live.includes(newStr)) {
+        store.deleteSentence(topicId, { text: oldStr }, { actor, reason: p.reason || "dream-edit-dedup" });
+        if (typeof onUndo === "function") {
+          onUndo(() => {
+            try {
+              store.appendSentence({ topic: topicId, text: oldStr, src: appendSrc, actor });
+            } catch { /* best-effort rollback */ }
+          });
+        }
+        return {
+          ok: true,
+          applied: `${label}(edit→dedup-delete-old)`,
+          added: 0,
+          replaced: 0,
+          deleted: 1,
+          sentenceId: matched[0].id,
+        };
+      }
+      const r = store.replaceSentence({ topic: topicId, oldText: oldStr, newText: newStr, actor });
+      if (typeof onUndo === "function") {
+        onUndo(() => {
+          try {
+            store.replaceSentence({ topic: topicId, oldText: newStr, newText: oldStr, actor });
+          } catch { /* best-effort rollback */ }
+        });
+      }
+      return {
+        ok: true,
+        applied: `${label}(edit→replaceSentence)`,
+        added: 0,
+        replaced: 1,
+        deleted: 0,
+        sentenceId: (r && r.sentenceId) || matched[0].id,
+      };
+    }
+    if (matched.length === 0) {
+      const subHits = oldStr ? liveSents.filter((s) => String((s && s.text) || "").includes(oldStr)) : [];
+      const hint =
+        subHits.length === 1
+          ? `；检测到该文本仅为 s#${subHits[0].id}（${String(subHits[0].text || "").length}字）的子串片段，请 memory_read 后传整句`
+          : "";
+      throw mkErr("SENTENCE_NOT_FOUND", `edit 目标句不在主题正文内（需传整句，零改动已拒写）${hint}`);
+    }
+    throw mkErr("TEXT_NOT_UNIQUE", `edit 目标句在主题内不唯一（whole=${matched.length}），请用 memory_forget({topic, sentenceId}) 精确处理`);
+  }
+
+  if (act === "delete") {
+    const text = stripMemoryLineDecorations(p.content);
+    if (!text) return { ok: true, skipped: `${label}(delete空)`, added: 0, replaced: 0, deleted: 0 };
+    const r = store.deleteSentence(topicId, { text }, { actor, reason: p.reason || null });
+    if (typeof onUndo === "function") {
+      onUndo(() => {
+        try {
+          store.appendSentence({ topic: topicId, text, src: appendSrc, actor });
+        } catch { /* best-effort rollback */ }
+      });
+    }
+    return {
+      ok: true,
+      applied: `${label}(delete)`,
+      added: 0,
+      replaced: 0,
+      deleted: 1,
+      sentenceId: r && r.id,
+    };
+  }
+
+  if (act === "replace") {
+    const oldStr = stripMemoryLineDecorations(p.old_string);
+    const content = String(p.content == null ? "" : p.content);
+    if (oldStr) {
+      const r = store.replaceSentence({ topic: topicId, oldText: oldStr, newText: content, actor });
+      if (typeof onUndo === "function") {
+        onUndo(() => {
+          try {
+            store.replaceSentence({ topic: topicId, oldText: content, newText: oldStr, actor });
+          } catch { /* best-effort rollback */ }
+        });
+      }
+      return {
+        ok: true,
+        applied: `${label}(replace)`,
+        added: 0,
+        replaced: 1,
+        deleted: 0,
+        sentenceId: r && r.sentenceId,
+      };
+    }
+    if (!allowLineDiffReplace) {
+      throw mkErr("BAD_ARG", "主题库 replace 需要 old_string 指定被替换句子");
+    }
+    const next = content
+      .split("\n")
+      .map((x) => x.trim())
+      .filter((x) => x);
+    const nextSet = new Set(next);
+    const oldSet = new Set(live);
+    const toDelete = live.filter((x) => !nextSet.has(x));
+    const toAdd = next.filter((x) => !oldSet.has(x));
+    for (const x of toDelete) {
+      store.deleteSentence(topicId, { text: x }, { actor });
+      if (typeof onUndo === "function") {
+        onUndo(() => {
+          try {
+            store.appendSentence({ topic: topicId, text: x, src: appendSrc, actor });
+          } catch { /* best-effort rollback */ }
+        });
+      }
+    }
+    for (const x of toAdd) {
+      const r = store.appendSentence({ topic: topicId, text: x, src: appendSrc, actor });
+      if (typeof onUndo === "function") {
+        onUndo(() => {
+          try {
+            store.deleteSentence(topicId, { sentenceId: r.sentenceId }, { actor });
+          } catch { /* best-effort rollback */ }
+        });
+      }
+    }
+    return {
+      ok: true,
+      applied: `${label}(replace 逐句 diff −${toDelete.length}/+${toAdd.length})`,
+      added: toAdd.length,
+      replaced: 0,
+      deleted: toDelete.length,
+    };
+  }
+
+  return { ok: true, skipped: `${label}(未知 action)`, added: 0, replaced: 0, deleted: 0 };
+}
+
 export function resolveOldSentenceText(store, topic, oldSentenceId, oldText) {
   try {
     if (typeof oldText === "string" && oldText.trim()) return stripMemoryLineDecorations(oldText);
@@ -648,6 +926,7 @@ export function createMemoryCore(deps = {}) {
     onboardHandler = null,
     factSupersedeJudge = null,
     scheduleExport = null,
+    dreamPatchHandler = null,
     isDreamActive = null,
     quotaHooks = null,
     onMetric = () => {},
@@ -689,16 +968,16 @@ export function createMemoryCore(deps = {}) {
     }
   }
 
-  function checkQuota(convId, kind) {
+  function checkQuota(convId, kind, meta = null) {
     if (quotaHooks && typeof quotaHooks.check === "function") {
-      return quotaHooks.check(convId, kind);
+      return quotaHooks.check(convId, kind, meta);
     }
     return { ok: true };
   }
 
-  function consumeQuota(convId, kind) {
+  function consumeQuota(convId, kind, meta = null) {
     if (quotaHooks && typeof quotaHooks.consume === "function") {
-      return quotaHooks.consume(convId, kind);
+      return quotaHooks.consume(convId, kind, meta);
     }
     return { ok: true, used: 0, limit: 999 };
   }
@@ -1265,6 +1544,29 @@ export function createMemoryCore(deps = {}) {
         });
       }
 
+      if (name === "memory_dream_patch") {
+        if (auth.role !== "dream") {
+          return jsonText({
+            ok: false,
+            code: "DREAM_ONLY",
+            message: "memory_dream_patch 仅 Dream 租约会话可用；普通会话请改用 memory_note。",
+          });
+        }
+        const patches = Array.isArray(a.patches) ? a.patches : null;
+        if (!patches) return jsonText({ ok: false, mode: "bad-schema", wrote: 0, errors: ["patches 必须是数组"] });
+        if (patches.length === 0) return jsonText({ ok: true, mode: "empty", wrote: 0 });
+        const effectiveDreamPatchHandler = (callCtx && callCtx.dreamPatchHandler) ?? dreamPatchHandler;
+        if (typeof effectiveDreamPatchHandler === "function") {
+          const res = await effectiveDreamPatchHandler({
+            patches,
+            allowDangling: a.allowDangling === true,
+            args: a,
+            callCtx,
+          });
+          return typeof res === "string" ? plainText(res) : jsonText(res);
+        }
+      }
+
       const ctx = await ensureStore();
       ctx.assertWritable();
 
@@ -1464,14 +1766,19 @@ export function createMemoryCore(deps = {}) {
       // ── DREAM-ONLY WRITE TOOLS ───────────────────────────────────────────
       if (name === "memory_write") {
         if (auth.role !== "dream") {
+          const isNormalSub = auth.kind === "normal";
+          onMetric("write_denied", { actor: auth.role, kind: auth.kind || "top" });
           return jsonText({
             ok: false,
             code: "WRITE_DREAM_ONLY",
             op: String(a.op || ""),
-            actor: auth.role,
-            nextAction: "use-memory_note",
-            message:
-              "长期库（主题正文）只由 Dream 维护。请改用 memory_note 记会话笔记（append-only，Dream 整合时会提炼进长期库）。",
+            actor: auth.actor || auth.role,
+            kind: auth.kind || "top",
+            topic: String(a.topic || "").trim(),
+            nextAction: isNormalSub ? "report-only" : "use-memory_note",
+            message: isNormalSub
+              ? "子代理不能写长期库（memory_write 仅 dream 可写）。会话级笔记可用 memory_note 记（普通子代理/队友放行）；值得长期沉淀的发现写进最终报告，由主会话决定是否提炼。"
+              : "长期库（主题正文）只由 Dream 维护。请用 memory_note 记会话笔记（append-only，Dream 整合时会提炼进长期库）；精确字面量也先进笔记，Dream 会把它归入「精确字面量索引」。",
           });
         }
         const topic = String(a.topic || "").trim();
@@ -1481,13 +1788,15 @@ export function createMemoryCore(deps = {}) {
 
         const p25g = p25SessionTopicWriteGuard(ctx.store, topic);
         if (p25g.blocked) {
-          return jsonText({ ok: false, code: "P25_SESSION_TOPIC", topic: p25g.topicName, topicId: p25g.topicId, message: p25g.message });
+          return jsonText({ ok: false, code: "P25_SESSION_TOPIC", op, actor: "dream", topic: p25g.topicName, topicId: p25g.topicId, message: p25g.message });
         }
         const d8g = isDailyMemoryTopic(ctx.store, topic);
         if (d8g.readonly) {
           return jsonText({
             ok: false,
             code: "DAILY_MEMORY_READONLY",
+            op,
+            actor: "dream",
             topic: d8g.topicName || topic,
             topicId: d8g.topicId,
             message: `「${d8g.topicName || topic}」属于日记忆（D8）只读族，Dream 不得直接 memory_write。`,
@@ -1499,6 +1808,8 @@ export function createMemoryCore(deps = {}) {
             return jsonText({
               ok: false,
               code: "ARCHIVED_READONLY",
+              op,
+              actor: "dream",
               topic: String(stW.id || topic),
               message: "主题已归档（archived 只读）：memory_read 仍可读回原文，Dream 不得直写。",
             });
@@ -1507,6 +1818,8 @@ export function createMemoryCore(deps = {}) {
             return jsonText({
               ok: false,
               code: "NOTE_TOPIC_DREAM_FORBIDDEN",
+              op,
+              actor: "dream",
               topic: String(stW.id || topic),
               message: "笔记主题由 memory_note / 收敛机制维护，Dream 不得直接 memory_write（请提升到长期正式主题）。",
             });
@@ -1517,7 +1830,31 @@ export function createMemoryCore(deps = {}) {
 
         if (op === "append") {
           const r = ctx.runWrite(() => ctx.store.appendSentence({ topic, text, actor: "dream" }));
-          return jsonText({ ok: true, op, actor: "dream", topic: r.topic, sentenceId: r.sentenceId, ord: r.ord, state: r.state });
+          onMetric("write", { ok: true, op, topic: r.topic, store: ctx.store });
+          return jsonText({
+            ok: true,
+            op,
+            actor: "dream",
+            topic: r.topic,
+            sentenceId: r.sentenceId,
+            ord: r.ord,
+            state: r.state,
+            promoted: r.promoted || null,
+          });
+        }
+        if (op === "supersede") {
+          const r = ctx.runWrite(() =>
+            ctx.store.supersedeSentence({
+              topic,
+              oldSentenceId: a.oldSentenceId != null ? Number(a.oldSentenceId) : null,
+              oldText: typeof a.oldText === "string" ? stripMemoryLineDecorations(a.oldText) : null,
+              newText: a.newText || text,
+              reason: typeof a.reason === "string" ? a.reason : "dream-supersede",
+              actor: "dream",
+            })
+          );
+          onMetric("write", { ok: true, op, topic: r.topic || topic, store: ctx.store });
+          return jsonText({ ok: true, op, actor: "dream", ...r });
         }
         if (op === "replace") {
           const r = ctx.runWrite(() =>
@@ -1528,7 +1865,17 @@ export function createMemoryCore(deps = {}) {
               actor: "dream",
             })
           );
-          return jsonText({ ok: true, op, actor: "dream", topic: r.topic, sentenceId: r.sentenceId, oldSha: r.oldSha, newSha: r.newSha });
+          onMetric("write", { ok: true, op, topic: r.topic, store: ctx.store });
+          return jsonText({
+            ok: true,
+            op,
+            actor: "dream",
+            topic: r.topic,
+            sentenceId: r.sentenceId,
+            oldSha: r.oldSha,
+            newSha: r.newSha,
+            promoted: r.promoted || null,
+          });
         }
         return jsonText({ ok: false, code: "BAD_OP", message: `op 只支持 append|replace，收到 ${op}` });
       }
@@ -1753,43 +2100,21 @@ export function createMemoryCore(deps = {}) {
               for (const item of topicItems) {
                 const p = item.patch;
                 const act = String(p.action || "");
-                const targetRef = item.resolved ? item.resolved.id : item.topicRef;
-                if (act === "append") {
-                  if (!item.resolved) {
-                    const cr = ctx.store.createTopic({ name: item.topicRef, actor: "dream" });
-                    const r = ctx.store.appendSentence({ topic: cr.id, text: String(p.content || ""), actor: "dream" });
-                    wroteItems.push({ channel: "db", action: "append", topic: r.topic, sentenceId: r.sentenceId });
-                  } else {
-                    const r = ctx.store.appendSentence({ topic: targetRef, text: String(p.content || ""), actor: "dream" });
-                    wroteItems.push({ channel: "db", action: "append", topic: r.topic, sentenceId: r.sentenceId });
-                  }
-                } else if (act === "edit") {
-                  const oldStr = stripMemoryLineDecorations(p.old_string);
-                  const newStr = String(p.new_string == null ? "" : p.new_string);
-                  if (!oldStr) throw new ctx.memErrorClass("BAD_ARG", "edit 需要 old_string");
-                  const rt = ctx.store.readTopic(targetRef);
-                  const matched = (rt.sentences || []).filter((s) => String(s.text || "").includes(oldStr));
-                  if (matched.length === 0) throw new ctx.memErrorClass("TEXT_MISMATCH", `未找到 old_string: ${oldStr.slice(0, 60)}`);
-                  if (matched.length > 1) throw new ctx.memErrorClass("TEXT_NOT_UNIQUE", `old_string 命中 ${matched.length} 句`);
-                  const oldSentence = matched[0].text;
-                  const nextSentence = oldSentence.replace(oldStr, newStr);
-                  if (!nextSentence.trim()) {
-                    ctx.store.deleteSentence(targetRef, { sentenceId: matched[0].id }, { actor: "dream", reason: p.reason || "dream-edit-empty" });
-                  } else {
-                    ctx.store.replaceSentence({ topic: targetRef, oldText: oldSentence, newText: nextSentence, actor: "dream" });
-                  }
-                  wroteItems.push({ channel: "db", action: "edit", topic: targetRef, sentenceId: matched[0].id });
-                } else if (act === "replace") {
-                  const oldStr = stripMemoryLineDecorations(p.old_string);
-                  const content = String(p.content == null ? "" : p.content);
-                  if (!oldStr) throw new ctx.memErrorClass("BAD_ARG", "主题库 replace 需要 old_string 指定被替换句子");
-                  const r = ctx.store.replaceSentence({ topic: targetRef, oldText: oldStr, newText: content, actor: "dream" });
-                  wroteItems.push({ channel: "db", action: "replace", topic: r.topic, sentenceId: r.sentenceId });
-                } else if (act === "delete") {
-                  const r = ctx.store.deleteSentence(targetRef, { text: stripMemoryLineDecorations(p.content) }, { actor: "dream", reason: p.reason || null });
-                  wroteItems.push({ channel: "db", action: "delete", topic: r.topicId, sentenceId: r.id });
-                } else {
-                  throw new ctx.memErrorClass("BAD_OP", `未知 action: ${act}`);
+                let targetRef = item.resolved ? item.resolved.id : item.topicRef;
+                if (act === "append" && !item.resolved) {
+                  const cr = ctx.store.createTopic({ name: item.topicRef, actor: "dream" });
+                  targetRef = cr.id;
+                }
+                const res = applyDbTopicPatchOp({
+                  store: ctx.store,
+                  topicId: targetRef,
+                  topicRefLabel: item.topicRef,
+                  patch: p,
+                  actor: "dream",
+                  memErrorClass: ctx.memErrorClass || Error,
+                });
+                if (res.applied) {
+                  wroteItems.push({ channel: "db", action: act, topic: targetRef, sentenceId: res.sentenceId });
                 }
               }
             })
@@ -1816,15 +2141,20 @@ export function createMemoryCore(deps = {}) {
         if (auth.role !== "dream") {
           return jsonText({ ok: false, code: "DREAM_ONLY", message: "memory_split_topic 仅 Dream 租约会话可用" });
         }
-        const quotaPre = checkQuota(auth.convId, "split");
-        if (!quotaPre.ok) return jsonText(quotaPre);
-
         const topicRef = String(a.topic || "").trim();
         const newName = String(a.name || "").trim();
         const rawIds = Array.isArray(a.sentence_ids) ? a.sentence_ids.map((x) => String(x).replace(/^#/, "").trim()).filter(Boolean) : [];
+        const hasIds = rawIds.length > 0;
         const texts = Array.isArray(a.sentence_texts) ? a.sentence_texts.map(stripSrcTag).filter((x) => x.trim()) : [];
-        if (!topicRef || !newName || (!rawIds.length && !texts.length)) {
+        const hasTexts = texts.length > 0;
+        if (!topicRef || !newName || (!hasIds && !hasTexts)) {
           return jsonText({ ok: false, code: "BAD_ARG", message: "topic / name / sentence_ids(或 sentence_texts) 必填" });
+        }
+        if (hasIds && hasTexts) {
+          return jsonText({ ok: false, code: "BAD_ARG", message: "sentence_ids 与 sentence_texts 二选一，不要同时传入（推荐 sentence_ids：无需抄写原文）" });
+        }
+        if (hasIds && callCtx && callCtx.splitBySentenceIds === false) {
+          return jsonText({ ok: false, code: "FEATURE_DISABLED", message: "splitBySentenceIds 开关已关闭，请改用 sentence_texts（逐字原文）" });
         }
 
         const rt = ctx.store.readTopic(topicRef);
@@ -1840,7 +2170,11 @@ export function createMemoryCore(deps = {}) {
         if (spG.blocked) return jsonText({ ok: false, code: "P25_SESSION_TOPIC", message: spG.message });
         const spD = isDailyMemoryTopic(ctx.store, rt.id);
         if (spD.readonly) {
-          return jsonText({ ok: false, code: "DAILY_MEMORY_READONLY", message: `「${rt.name}」属于日记忆只读族，不能作为拆分源` });
+          return jsonText({
+            ok: false,
+            code: "DAILY_MEMORY_READONLY",
+            message: `「${rt.name}」属于日记忆（D8）只读族（${spD.how === "parent" ? `父线 ${spD.parent || ""}` : "名字形态"}），按天流水由插件维护，不能作为拆分源`,
+          });
         }
 
         const { level, tier, limit } = tierLimitForTopic(ctx.store, rt);
@@ -1854,16 +2188,16 @@ export function createMemoryCore(deps = {}) {
           });
         }
 
-        const ids = [];
-        if (rawIds.length) {
-          const byId = new Map(sents.map((s) => [String(s.id), s]));
-          for (const sid of rawIds) {
-            const hit = byId.get(sid);
-            if (!hit) {
-              return jsonText({ ok: false, code: "ID_NOT_FOUND", message: `句子 ID 不在主题正文里：#${sid}` });
-            }
-            ids.push(hit.id);
-          }
+        const quotaPre = checkQuota(auth.convId, "split", { topicId: rt.id, total, limit });
+        if (!quotaPre.ok) return jsonText(quotaPre);
+
+        let ids = [];
+        let skippedDriftedIds = [];
+        if (hasIds) {
+          const dr = resolveIdsWithDriftGuard(ctx.store, rt.id, a.sentence_ids, sents);
+          if (!dr.ok) return jsonText(dr);
+          ids = dr.validIds;
+          skippedDriftedIds = dr.skippedDriftedIds || [];
         } else {
           const byText = new Map();
           for (const s of sents) {
@@ -1897,10 +2231,41 @@ export function createMemoryCore(deps = {}) {
             message: `移动量 ${movedChars} 字符 < 本档上限 10%（${minMove}）；请改用精简/删除`,
           });
         }
+        const maxMove = Math.floor(total * 0.7);
+        if (
+          (!callCtx || callCtx.overlimitGovV2 !== false) &&
+          movedChars > maxMove &&
+          total - movedChars < Math.min(2000, Math.floor(limit * 0.25))
+        ) {
+          return jsonText({
+            ok: false,
+            code: "TOO_LARGE",
+            message: `单次移走 ${movedChars} 字超过总长 70%（${maxMove}），请保留主干分批拆分`,
+          });
+        }
 
         const r = ctx.runWrite(() => ctx.store.splitTopic(rt.id, { name: newName, sentenceIds: ids.map(String), actor: "runtime" }));
         if (r && r.ok) {
-          consumeQuota(auth.convId, "split");
+          const afterChars = Math.max(0, total - movedChars + 55);
+          const remainingOverBy = Math.max(0, afterChars - limit);
+          const converged = remainingOverBy === 0;
+          const qRes = consumeQuota(auth.convId, "split", { topicId: rt.id, afterChars, total, limit });
+          const remainingQuota =
+            qRes && Number.isFinite(qRes.limit) && Number.isFinite(qRes.used)
+              ? Math.max(0, qRes.limit - qRes.used)
+              : null;
+          onMetric("split", {
+            source: rt.id,
+            newTopicId: r.newTopicId,
+            newName: r.newName,
+            moved: r.moved,
+            movedChars,
+            before: total,
+            afterChars,
+            remainingOverBy,
+            converged,
+            store: ctx.store,
+          });
           return jsonText({
             ok: true,
             source: rt.id,
@@ -1908,7 +2273,15 @@ export function createMemoryCore(deps = {}) {
             newName: r.newName,
             moved: r.moved,
             movedChars,
+            afterChars,
+            limit,
+            remainingOverBy,
+            converged,
+            skippedDriftedIds,
             pointerSentenceId: r.pointerSentenceId,
+            note: converged
+              ? `源主题已达标（${afterChars}/${limit}），本主题超限治理完成。`
+              : `源主题仍超限 ${remainingOverBy} 字（${afterChars}/${limit}），需继续移走至少 ${remainingOverBy} 字${remainingQuota !== null ? `（本轮剩余额度 ${remainingQuota} 次）` : ""}。`,
           });
         }
         return jsonText({ ok: false, code: "SPLIT_FAILED", message: "splitTopic 未返回成功" });
@@ -1934,6 +2307,7 @@ export function createMemoryCore(deps = {}) {
           return jsonText({ ok: false, code: "BAD_STATE", message: `该主题 state=${rt.state}，不在待审队列` });
         }
         const srcId = String(rt.id);
+        const srcName = String(rt.name || "");
         const srcSents = rt.sentences || [];
         const srcChars = srcSents.reduce((n, s) => n + String(s.text || "").length, 0);
 
@@ -1945,7 +2319,8 @@ export function createMemoryCore(deps = {}) {
             })
           );
           consumeQuota(auth.convId, "review");
-          return jsonText({ ok: true, action: "keep", topic: srcId, name: rt.name, chars: srcChars, state: "active" });
+          onMetric("review", { action: "keep", topic: srcId, srcChars, note, store: ctx.store });
+          return jsonText({ ok: true, action: "keep", topic: srcId, name: srcName, chars: srcChars, state: "active", note: note || null });
         }
 
         const intoRef = String(a.into || "").trim();
@@ -1973,7 +2348,7 @@ export function createMemoryCore(deps = {}) {
         const rvG = p25SessionTopicWriteGuard(ctx.store, dstId);
         if (rvG.blocked) return jsonText({ ok: false, code: "P25_SESSION_TOPIC", message: rvG.message });
         const rvD = isDailyMemoryTopic(ctx.store, dstId);
-        if (rvD.readonly) return jsonText({ ok: false, code: "DAILY_MEMORY_READONLY", message: "into 不能是日记忆只读族" });
+        if (rvD.readonly) return jsonText({ ok: false, code: "DAILY_MEMORY_READONLY", message: `into 不能是日记忆（D8）只读族「${dst.name}」` });
 
         const dt = ctx.store.readTopic(dstId);
         const dstSents = dt.sentences || [];
@@ -2006,20 +2381,39 @@ export function createMemoryCore(deps = {}) {
           })
         );
         consumeQuota(auth.convId, "review");
-        return jsonText({
-          ok: true,
+        onMetric("review", {
           action: "merge",
           topic: srcId,
           into: dstId,
           movedSentences: added,
+          addChars,
           skippedDuplicate: srcSents.length - added,
+          note,
+          store: ctx.store,
+        });
+        return jsonText({
+          ok: true,
+          action: "merge",
+          topic: srcId,
+          name: srcName,
+          into: dstId,
+          intoName: String(dst.name || ""),
+          movedSentences: added,
+          skippedDuplicate: srcSents.length - added,
+          addedChars: addChars,
+          srcChars,
+          dstCharsAfter: dstChars + addChars,
           state: "archived",
+          note: note || null,
         });
       }
 
       if (name === "memory_rename_topic") {
         if (auth.role !== "dream") {
           return jsonText({ ok: false, code: "DREAM_ONLY", message: "memory_rename_topic 仅 Dream 租约会话可用" });
+        }
+        if (typeof ctx.store.renameTopic !== "function") {
+          return jsonText({ ok: false, code: "UNSUPPORTED", message: "当前 memory-store 不支持 renameTopic（请升级 memtopic）" });
         }
         const quotaPre = checkQuota(auth.convId, "rename");
         if (!quotaPre.ok) return jsonText(quotaPre);
@@ -2045,6 +2439,14 @@ export function createMemoryCore(deps = {}) {
         const r = ctx.runWrite(() => ctx.store.renameTopic(topic, newName, { actor: "runtime", reason: reason || "dream-hygiene" }));
         if (!r || r.ok === false) return jsonText({ ok: false, code: (r && r.code) || "RENAME_FAILED", message: "重命名失败" });
         const qRes = consumeQuota(auth.convId, "rename");
+        const effectiveExport = (callCtx && callCtx.scheduleExport) ?? scheduleExport;
+        let exportScheduled = false;
+        try {
+          exportScheduled = typeof effectiveExport === "function" ? effectiveExport("rename") === true : false;
+        } catch {
+          exportScheduled = false;
+        }
+        onMetric("rename", { id: r.id, from: r.from, to: r.to, used: qRes.used, limit: qRes.limit });
         return jsonText({
           ok: true,
           id: r.id,
@@ -2054,6 +2456,7 @@ export function createMemoryCore(deps = {}) {
           evicted: r.evicted || null,
           used: qRes.used,
           limit: qRes.limit,
+          exportScheduled,
         });
       }
 
@@ -2066,11 +2469,8 @@ export function createMemoryCore(deps = {}) {
         }
         const srcRef = String(a.source || "").trim();
         const dstRef = String(a.target || "").trim();
-        const rawIds = Array.isArray(a.sentence_ids)
-          ? a.sentence_ids.map((x) => String(x).replace(/^#/, "").trim()).filter(Boolean)
-          : [];
-        if (!srcRef || !dstRef || !rawIds.length) {
-          return jsonText({ ok: false, code: "BAD_ARG", message: "source / target / sentence_ids 都必填" });
+        if (!srcRef || !dstRef) {
+          return jsonText({ ok: false, code: "BAD_ARG", message: "source / target 都必填" });
         }
         if (srcRef === dstRef) {
           return jsonText({ ok: false, code: "BAD_ARG", message: "source 与 target 不能相同" });
@@ -2087,15 +2487,11 @@ export function createMemoryCore(deps = {}) {
           return jsonText({ ok: false, code: "DAILY_MEMORY_READONLY", message: "日记忆只读族不能作为迁移源或目标" });
         }
         const srcSents = (rs && rs.sentences) || [];
-        const srcIdSet = new Set(srcSents.map((s) => String(s.id)));
+        if (!srcSents.length) return jsonText({ ok: false, code: "EMPTY_TOPIC", message: "源主题没有正文句子" });
         const dstIdSet = new Set(((rd && rd.sentences) || []).map((s) => String(s.id)));
-        const validIds = rawIds.filter((id) => srcIdSet.has(id));
-        const alreadyInTarget = rawIds.filter((id) => !srcIdSet.has(id) && dstIdSet.has(id));
-        const missing = rawIds.filter((id) => !srcIdSet.has(id) && !dstIdSet.has(id));
-        if (missing.length) {
-          return jsonText({ ok: false, code: "ID_NOT_FOUND", message: `以下句子 ID 不在源或目标主题中：${missing.join(",")}` });
-        }
-        if (!validIds.length) {
+        const dr = resolveIdsWithDriftGuard(ctx.store, rs.id, a.sentence_ids, srcSents, dstIdSet);
+        if (!dr.ok) return jsonText(dr);
+        if (!dr.validIds.length) {
           return jsonText({
             ok: true,
             source: rs.id,
@@ -2103,19 +2499,48 @@ export function createMemoryCore(deps = {}) {
             moved: 0,
             movedChars: 0,
             alreadyMoved: true,
-            alreadyInTarget,
+            alreadyInTarget: dr.alreadyInTarget || [],
             note: "这些句子此前已全部下沉到该目标主题（幂等命中），本次无需迁移。",
           });
         }
         const r = ctx.runWrite(() =>
           ctx.store.moveSentences(rs.id, rd.id, {
-            sentenceIds: validIds,
+            sentenceIds: dr.validIds.map(String),
             actor: "runtime",
             leavePointer: true,
             reason: String(a.reason || "").slice(0, 120),
           })
         );
-        return jsonText({ ok: true, ...r });
+        if (r && r.ok) {
+          const srcAfterEstimate = Math.max(
+            0,
+            srcSents.reduce((n, s) => n + String(s.text || "").length, 0) - (r.movedChars || 0) + 55
+          );
+          onMetric("move", {
+            source: rs.id,
+            target: rd.id,
+            moved: r.moved,
+            movedChars: r.movedChars || 0,
+            srcAfterEstimate,
+            alreadyMoved: !!r.alreadyMoved,
+            store: ctx.store,
+          });
+          return jsonText({
+            ok: true,
+            source: rs.id,
+            target: rd.id,
+            moved: r.moved,
+            movedChars: r.movedChars || 0,
+            alreadyMoved: !!r.alreadyMoved,
+            srcAfterEstimate,
+            skippedDriftedIds: dr.skippedDriftedIds || [],
+            pointerSentenceId: r.pointerSentenceId,
+            note: r.alreadyMoved
+              ? "该组句子此前已下沉过（幂等命中），本次未重复迁移。"
+              : `已下沉 ${r.moved} 句（${r.movedChars || 0} 字）至 ${rd.id}「${rd.name}」；目标保持原状态不变（不唤醒 dormant）。`,
+          });
+        }
+        return jsonText({ ok: false, code: "MOVE_FAILED", message: "moveSentences 未返回成功" });
       }
 
       if (name === "memory_correct") {
@@ -2197,6 +2622,11 @@ export function createMemoryCore(deps = {}) {
 
       return jsonText({ ok: false, code: "UNKNOWN_TOOL", message: `Unknown tool: ${name}` }, true);
     } catch (err) {
+      try {
+        onMetric("tool_error", { name, err });
+      } catch {
+        // ignore telemetry hook errors
+      }
       log(`tool ${name} error: ${err && err.stack ? err.stack : err}`);
       return jsonText(errPayload(err), false);
     }

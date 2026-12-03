@@ -173,7 +173,8 @@ if (pruneEv) {
 
 // ═══ D：静态接线断言 ═══
 const src = fs.readFileSync(new URL("../index.js", import.meta.url), "utf8");
-R.ok(/p25SessionTopicWriteGuard\(store, topic\)/.test(src), "D1 静态：memory_write 已接入守卫", "");
+const toolsSrc = fs.readFileSync(new URL("../packages/memory-core/src/tools.mjs", import.meta.url), "utf8");
+R.ok(/p25SessionTopicWriteGuard\((?:ctx\.)?store, topic\)/.test(toolsSrc) && /callTool\("memory_write"/.test(src), "D1 静态：memory_write 已接入守卫", "");
 R.ok(/code: "P25_SESSION_TOPIC"/.test(src), "D2 静态：阻断返回带 P25_SESSION_TOPIC 码", "");
 R.ok(/p25-prune/.test(src) && /deleteSentence\(topic\.id, \{ sentenceId: _sid \}/.test(src), "D3 静态：收敛删除落点存在", "");
 R.ok(/pruned: pruned/.test(src), "D4 静态：写入回报带 pruned 字段", "");

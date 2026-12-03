@@ -15,6 +15,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN = path.resolve(process.argv[2] || path.join(here, "..", "index.js"));
 const FIXTURE = path.join(here, "..", "_fixture-ctx.mjs");
 const SRC = fs.readFileSync(PLUGIN, "utf8");
+const TOOLS_SRC = fs.readFileSync(path.join(path.dirname(PLUGIN), "packages", "memory-core", "src", "tools.mjs"), "utf8");
 const STORE_SRC = fs.readFileSync(path.join(here, "..", "memtopic", "src", "memory-store.mjs"), "utf8");
 const LIFE_SRC = fs.readFileSync(path.join(here, "..", "memtopic", "src", "lifecycle.mjs"), "utf8");
 
@@ -36,7 +37,7 @@ const DAY = 86400000;
 ok(/reviveTopic\(topicRef/.test(STORE_SRC), "S1 memory-store 新增 reviveTopic");
 ok(/archived:\s*Object\.freeze\(\[\]\)/.test(LIFE_SRC), "S2 全局 TRANSITIONS.archived 仍为空（未改全局表）", "archived 仍是终点");
 ok(/ARCHIVABLE_STATES\s*=\s*Object\.freeze\(\['draft', 'needs_review', 'dormant'\]\)/.test(LIFE_SRC), "S3 ARCHIVABLE_STATES 未加 active（只做 note 专用 sweep）");
-ok(/code: "ARCHIVED_READONLY"/.test(SRC) && /NOTE_TOPIC_DREAM_FORBIDDEN/.test(SRC), "S4 memory_write 对 archived 拒绝（并补 note 主题禁 dream 直写）");
+ok(/code: "ARCHIVED_READONLY"/.test(TOOLS_SRC) && /NOTE_TOPIC_DREAM_FORBIDDEN/.test(TOOLS_SRC) && /callTool\("memory_write"/.test(SRC), "S4 memory_write 对 archived 拒绝（并补 note 主题禁 dream 直写）");
 ok(/archiveStaleNoteTopics\(TOPICDB\.store, \{ now: t \}\)/.test(SRC) && /const NOTE_ARCHIVE_DAYS = 30;/.test(SRC) && /const NOTE_ARCHIVE_LIMIT = 20;/.test(SRC), "S5 sweep 挂在 p25LifecycleTick（30 天 / limit 20）");
 ok(/live\.length !== 1/.test(SRC) && /isNotePointerText\(live\[0\]/.test(SRC) && /notePendingGet\(store, t\.id\)/.test(SRC), "S6 判据用 live 口径 + 指针 + pending（非 raw 物理行数）");
 ok(/archived \*\*默认不被 memory_search 检索\*\*/.test(SRC), "S7 注释写明 archived 默认不被检索的取舍");

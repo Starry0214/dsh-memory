@@ -120,10 +120,10 @@ async function run() {
     const toolsSrc = fs.readFileSync(path.resolve('packages/memory-core/src/tools.mjs'), 'utf8');
     const pkgVer = JSON.parse(fs.readFileSync(path.resolve('package.json'), 'utf8')).version;
     const txtVer = fs.readFileSync(path.resolve('version.txt'), 'utf8').trim();
-    ok(idxSrc.includes('const stripAll = (x) => stripMemoryLineDecorations(x);')
-        && idxSrc.includes('oldText: stripMemoryLineDecorations(a.old_text)')
+    ok((toolsSrc.includes('stripMemoryLineDecorations(p.old_string)') && toolsSrc.includes('stripMemoryLineDecorations(a.old_text)'))
         && toolsSrc.includes('sel.text = stripMemoryLineDecorations(a.text);')
-        && idxSrc.includes('const oldS = stripMemoryLineDecorations(v.old_string);')
+        && toolsSrc.includes('stripMemoryLineDecorations(p.content)')
+        && (toolsSrc.includes('stripSrcTag') || idxSrc.includes('stripSrcTag'))
         && Boolean(txtVer) && idxSrc.includes(`const PLUGIN_VERSION = "${txtVer}";`)
         && pkgVer === txtVer,
       `T7 P0-2 全 5 处精确匹配入口均接入 stripMemoryLineDecorations 且版本号三处同步 (${txtVer})`);

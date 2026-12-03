@@ -352,7 +352,7 @@ import {
   topicDbRenderSearch as coreTopicDbRenderSearch,
   topicDbRenderSearchAsync as coreTopicDbRenderSearchAsync,
 } from "./packages/memory-core/src/search.mjs";
-import { createMemoryCore, TOOL_DEFINITIONS as CORE_TOOL_DEFS, resolveOldSentenceText as coreResolveOldSentenceText } from "./packages/memory-core/src/tools.mjs";
+import { createMemoryCore, TOOL_DEFINITIONS as CORE_TOOL_DEFS, resolveOldSentenceText as coreResolveOldSentenceText, applyDbTopicPatchOp, resolveIdsWithDriftGuard as coreResolveIdsWithDriftGuard } from "./packages/memory-core/src/tools.mjs";
 import { createHostAuth } from "./packages/memory-core/src/auth.mjs";
 // v2.0.9(M3): zstd 能力守卫——Node<22.17 无 zlib.zstdDecompressSync，消息流提取必失败，
 // silent 模式会走 skippedNoFlow 照常消号=批量静默丢失；探测失败则 silent 强制降级 remind（只提醒不消号）。
@@ -14914,6 +14914,59 @@ function dshCoreStoreContext(store) {
     runWrite: (fn) => (typeof store.runInTransaction === "function" ? store.runInTransaction(fn) : fn()),
   };
 }
+function dshDreamQuotaHooks() {
+  return {
+    check(_convId, kind, meta) {
+      if (kind === "split") {
+        const _BASE_CAP = 2, _BURST_CAP = 4;
+        const _isSameBurst = (PLUGIN_CFG.overlimitGovV2 !== false) && meta && String(DREAM_SPLIT_LAST_TOPIC) === String(meta.topicId) && Number(meta.total) > Number(meta.limit);
+        const _roundCap = _isSameBurst ? _BURST_CAP : _BASE_CAP;
+        if (DREAM_SPLIT_ROUND >= _roundCap) {
+          return { ok: false, code: "ROUND_LIMIT", message: "本轮 dream 已达拆分上限 " + _roundCap + " 次" + (_isSameBurst ? "（同主题冲刺已用满）" : "") + "，下轮继续" };
+        }
+        return { ok: true, used: DREAM_SPLIT_ROUND, limit: _roundCap };
+      }
+      if (kind === "review") {
+        if (DREAM_REVIEW_ROUND >= 6) {
+          return { ok: false, code: "ROUND_LIMIT", message: "本轮 dream 已达裁决上限 6 条，下一轮再继续" };
+        }
+        return { ok: true, used: DREAM_REVIEW_ROUND, limit: 6 };
+      }
+      if (kind === "rename") {
+        const agSid = String(_convId || "");
+        const nowT = Date.now();
+        if (RENAME_ROUND.sid !== agSid || (nowT - RENAME_ROUND.at) > 3600000) {
+          RENAME_ROUND.sid = agSid;
+          RENAME_ROUND.at = nowT;
+          RENAME_ROUND.count = 0;
+        }
+        RENAME_ROUND.at = nowT;
+        if (RENAME_ROUND.count >= RENAME_ROUND.limit) {
+          return { ok: false, code: "RENAME_RATE_LIMITED", used: RENAME_ROUND.count, limit: RENAME_ROUND.limit, message: "本轮已用满 " + RENAME_ROUND.limit + " 次重命名（dream 卫生节限次）；下轮再改" };
+        }
+        return { ok: true, used: RENAME_ROUND.count, limit: RENAME_ROUND.limit };
+      }
+      return { ok: true };
+    },
+    consume(_convId, kind, meta) {
+      if (kind === "split") {
+        DREAM_SPLIT_ROUND += 1;
+        if (meta && meta.topicId) DREAM_SPLIT_LAST_TOPIC = meta.topicId;
+        return { ok: true, used: DREAM_SPLIT_ROUND, limit: (PLUGIN_CFG.overlimitGovV2 !== false && meta && String(DREAM_SPLIT_LAST_TOPIC) === String(meta.topicId) && Number(meta.total) > Number(meta.limit)) ? 4 : 2 };
+      }
+      if (kind === "review") {
+        DREAM_REVIEW_ROUND += 1;
+        return { ok: true, used: DREAM_REVIEW_ROUND, limit: 6 };
+      }
+      if (kind === "rename") {
+        RENAME_ROUND.count += 1;
+        return { ok: true, used: RENAME_ROUND.count, limit: RENAME_ROUND.limit };
+      }
+      return { ok: true, used: 0, limit: 999 };
+    },
+  };
+}
+
 function dshCreateCore({
   store = null,
   memoryTopicDbEnabled = !!(TOPICDB && TOPICDB.enabled),
@@ -14927,6 +14980,8 @@ function dshCreateCore({
   zeroHitRewriteProvider,
   factSupersedeJudge = null,
   scheduleExport = null,
+  dreamPatchHandler = null,
+  quotaHooks = null,
   onMetric,
   onHitRenew,
 } = {}) {
@@ -14947,6 +15002,8 @@ function dshCreateCore({
     zeroHitRewriteProvider,
     factSupersedeJudge,
     scheduleExport,
+    dreamPatchHandler,
+    quotaHooks,
     onMetric,
     onHitRenew: onHitRenew || ((why, count) => {
       if (count) { try { monitorEvent("intent", "hit-renew " + String(why || "") + " n=" + count); } catch { /* noop */ } }
@@ -15055,97 +15112,27 @@ function topicDbRegisterTools(toolSvc, deps = {}) {
     async execute(args, exec) {
       const store = await readStore();
       if (!store) return topicDbUnavailable();
-      try {
-        const a = (args && typeof args === "object") ? args : {};
-        const topic = String(a.topic || "").trim();
-        const op = String(a.op || "").trim();
-        const text = String(a.text == null ? "" : a.text);
-        const actor = actorOf(exec);
-        // ═══ [2026-11-05 协议收紧 · starry 拍板] 长期库写入**只给 dream** ═══
-        // 背景：memory_write 对主代理开放 ⇒ 各会话直接往长期库追加（实测 T-0069 涨到 154 句/33K 字、
-        //   T-0436 141 句/140K 字），dream 只能在事后去重，且识别不出"哪些该合并"。
-        // 对齐 MiMo：主 agent 只有**会话级** notes 一个合法写入口，长期库由 dream 提炼维护。
-        // 判定用 actorOf：插件内子代理（dream / checkpoint-writer）→ "dream" 放行；
-        //   主会话 / 普通子代理 / teammate（独立会话，kind='top'）→ "lead" 一律拒。
-        // 回滚：删掉这个 if 块即可（不改其它语义）。
-        if (actor !== "dream") {
-          const _kind = kindOfExec(exec);
-          try { if (typeof monitorEvent === "function") monitorEvent("memory", "main-agent-write-denied kind=" + _kind); } catch (eM) { }
-          // [4.5.18] 口径更新：rc.2「队友即子代理」+ C 项放开后，普通子代理/队友**可以**用 memory_note
-          //   写自己的会话笔记；只有插件自己的子代理（registry/label 判定）仍被 note 闸拒。
-          //   所以这里对 normal 的提示指向 memory_note（活路），不再说「两条通道都关」。
-          const _msg = (_kind === "normal")
-            ? "子代理不能写长期库（memory_write 仅 dream 可写）。会话级笔记可用 memory_note 记（普通子代理/队友放行）；值得长期沉淀的发现写进最终报告，由主会话决定是否提炼。"
-            : "长期库（主题正文）只由 dream 维护。请用 memory_note 记会话笔记（append-only，dream 整合时会提炼进长期库）；"
-              + "精确字面量也先进笔记，dream 会把它归入「精确字面量索引」。";
-          return JSON.stringify({
-            ok: false, code: "WRITE_DREAM_ONLY", op: op, actor: actor, kind: _kind, topic: topic,
-            nextAction: (_kind === "normal") ? "report-only" : "use-memory_note",
-            message: _msg,
-          });
-        }
-        // [P2.5-guard][2026-11-03] 拒写「插件专用会话主题」（双条件命中才拦：名字形态 + 父线匹配）。
-        //   不命中的一切主题/新建/拼错 ⇒ 原样放行，append/replace 行为与改前逐字一致。
-        const _p25g = p25SessionTopicWriteGuard(store, topic);
-        if (_p25g.blocked) {
-          return JSON.stringify({
-            ok: false, code: "P25_SESSION_TOPIC", op: op, actor: actor,
-            topic: _p25g.topicName, topicId: _p25g.topicId, message: _p25g.message,
-          });
-        }
-        // [4.5.6 ③] archived 只读：memory_write（dream）不得直接写归档主题（复活只给 memory_note 的实际写入；
-        //   archived 默认不被 memory_search 检索，memory_read 仍可读回原文）。
-        try {
-          const _stW = store.readTopic(topic);
-          if (_stW && String(_stW.state || "") === "archived") {
-            return JSON.stringify({ ok: false, code: "ARCHIVED_READONLY", op: op, actor: actor, topic: String(_stW.id || topic),
-              message: "主题已归档（archived 只读）：memory_read 仍可读回原文；归档语义对长期不写的主题生效，不因写入自动复活" });
+      const actor = actorOf(exec);
+      const kind = actor !== "dream" ? kindOfExec(exec) : "plugin";
+      const res = await dshCreateCore({
+        store,
+        authAdapter: createHostAuth(() => ({
+          allowed: true,
+          actor,
+          role: actor === "dream" ? "dream" : actor,
+          kind,
+        })),
+        onMetric(ev, data) {
+          if (ev === "write_denied" && data) {
+            try { if (typeof monitorEvent === "function") monitorEvent("memory", "main-agent-write-denied kind=" + data.kind); } catch (eM) {}
+          } else if (ev === "write" && data) {
+            topicDbHealthTick(true, null, store);
+          } else if (ev === "tool_error" && data) {
+            topicDbHealthTick(false, data.err, store);
           }
-          // note 主题只由 memory_note/noteTopicCompact 维护（dream 直接 append/replace 会破坏「恒 1 句/指针」结构）
-          if (_stW && isNoteTopicName(String(_stW.name || ""))) {
-            return JSON.stringify({ ok: false, code: "NOTE_TOPIC_DREAM_FORBIDDEN", op: op, actor: actor, topic: String(_stW.id || topic),
-              message: "笔记主题由 memory_note / 收敛机制维护，dream 不得直接 memory_write（请提升到长期正式主题）" });
-          }
-        } catch (eStW) { /* 查状态失败不拦：让原路径报它自己的错 */ }
-        if (op === "append") {
-          // [相似度闸][2026-11-03 用户拍板] 同主题已有相近句 ⇒ **拦下要二次确认**（不静默放行）：
-          //   · 非插件唤起的代理（主会话 / 普通子代理）命中即返回 code=SIMILAR_EXISTS，要求模型
-          //     ① 先 memory_read 取原文改用 op=replace（推荐），或 ② 确认是新增独立事实后带 confirm:true 重试；
-          //   · 插件内部子代理（writer/dream/归档，actor=dream）**不拦**：它们的写入是机制内产物，拦了会打断管线。
-          //   只读检查 + 零写入语义变更；异常一律当"无相似"放行（绝不让护栏阻断正常写入）。
-          const _confirm = (a.confirm === true || a.confirm === "true");
-          const _isPluginSub = (actor === "dream");
-          let _sim = null;
-          try { if (!_isPluginSub) _sim = p25SimilarSentences(store, topic, text); } catch (eS) { _sim = null; }
-          if (_sim && _sim.hits && _sim.hits.length && !_confirm) {
-            topicDbHealthTick(false, null, store);   // 拦下也计一次（面板可见"被相似度闸拦下"）
-            return JSON.stringify({
-              ok: false, code: "SIMILAR_EXISTS", op, actor, topic,
-              sim: _sim,
-              message: "主题内已有相近句（最高 " + _sim.hits[0].score + "，ord=" + _sim.hits[0].ord + "，原文：" + String(_sim.hits[0].text || "").slice(0, 80) + "…）。"
-                + "若本次是在更新同一件事：先 memory_read 取原文，再用 op=replace（推荐）；"
-                + "若确实是新增一条独立事实：带 confirm:true 重试。",
-              retryWithConfirm: true,
-            });
-          }
-          const r = await Promise.resolve(store.appendSentence({ topic, text, actor }));
-          topicDbHealthTick(true, null, store);   // [topicdb] task-10 A1：写入健康计数（ok/txDepthLeak）
-          const _o = { ok: true, op, actor, topic: r.topic, sentenceId: r.sentenceId, ord: r.ord, state: r.state, promoted: r.promoted || null };
-          if (_sim && _sim.hits && _sim.hits.length) _o.sim = _sim;   // confirm 放行时仍回报相近句（供事后审计）
-          return JSON.stringify(_o);
-        }
-        if (op === "supersede") {
-          const r = store.supersedeSentence({ topic, oldSentenceId: a.oldSentenceId != null ? Number(a.oldSentenceId) : null, oldText: a.oldText, newText: a.newText || a.text, reason: a.reason || "dream-supersede", actor });
-          topicDbHealthTick(true, null, store);
-          return JSON.stringify({ ok: true, op, actor, ...r });
-        }
-        if (op === "replace") {
-          const r = await Promise.resolve(store.replaceSentence({ topic, oldText: stripMemoryLineDecorations(a.old_text), newText: text, actor }));
-          topicDbHealthTick(true, null, store);   // [topicdb] task-10 A1：写入健康计数（ok/txDepthLeak）
-          return JSON.stringify({ ok: true, op, actor, topic: r.topic, sentenceId: r.sentenceId, oldSha: r.oldSha, newSha: r.newSha, promoted: r.promoted || null });
-        }
-        return JSON.stringify({ ok: false, code: "BAD_OP", message: "op 只支持 append|replace，收到 " + op });
-      } catch (e) { topicDbHealthTick(false, e, store); return JSON.stringify(topicDbMemErr(e)); }   // [topicdb] task-10 A1：失败也计数（面板"最近错误"）
+        },
+      }).callTool("memory_write", args);
+      return res.text;
     },
   });
 
@@ -15170,39 +15157,19 @@ function topicDbRegisterTools(toolSvc, deps = {}) {
     async execute(args, exec) {
       const store = await readStore();
       if (!store) return topicDbUnavailable();
-      try {
-        if (typeof store.renameTopic !== "function") return JSON.stringify({ ok: false, code: "UNSUPPORTED", message: "当前 memory-store 不支持 renameTopic（请升级 memtopic）" });
-        const a = (args && typeof args === "object") ? args : {};
-        const topic = String(a.topic || "").trim();
-        const newName = String(a.new_name == null ? "" : a.new_name).trim();
-        const reason = String(a.reason || "").trim();
-        if (!topic || !newName) return JSON.stringify({ ok: false, code: "BAD_ARG", message: "topic / new_name 必填" });
-        // tool 层完整保护判据（store 层还有兜底）：先读当前名，避免只凭入参猜
-        try {
-          const st = store.readTopic(topic);
-          if (!st) return JSON.stringify({ ok: false, code: "NOT_FOUND", message: "主题不存在：" + topic });
-          if (isRenameProtectedTopicName(String(st.name || "")) || isRenameProtectedTopicName(newName)) {
-            return JSON.stringify({ ok: false, code: "SYSTEM_TOPIC_READONLY", topicId: String(st.id || topic), message: "系统/结构主题（笔记/P2.5/会话检查点/索引）禁止重命名：" + String(st.name || "") });
+      const agSid = String((exec && exec.agent && exec.agent.session && exec.agent.session.id) || "");
+      const res = await dshCreateCore({
+        store,
+        authAdapter: createHostAuth(() => ({ allowed: true, actor: "dream", role: "dream", convId: agSid })),
+        quotaHooks: dshDreamQuotaHooks(),
+        scheduleExport: () => { try { return topicDbScheduleAutoExport("rename") === true; } catch { return false; } },
+        onMetric(ev, d) {
+          if (ev === "rename" && d) {
+            try { monitorEvent("topic", "rename " + String(d.id) + " " + String(d.from || "").slice(0, 40) + " -> " + String(d.to || "").slice(0, 40) + " n=" + d.used); } catch (eM) {}
           }
-          if (String(st.state || "") === "archived") return JSON.stringify({ ok: false, code: "ARCHIVED_READONLY", topicId: String(st.id || topic), message: "主题已归档（archived 只读），不能重命名" });
-        } catch (eT) { /* 读失败让 store 报自己的错 */ }
-        // 每轮限次：dream 轮次以 sessionId 为界；session 变化或 >1h 重置（与卫生节「每轮最多 3 个操作」一致）
-        const agSid = String((exec && exec.agent && exec.agent.session && exec.agent.session.id) || "");
-        const nowT = Date.now();
-        if (RENAME_ROUND.sid !== agSid || (nowT - RENAME_ROUND.at) > 3600000) { RENAME_ROUND.sid = agSid; RENAME_ROUND.at = nowT; RENAME_ROUND.count = 0; }
-        RENAME_ROUND.at = nowT;
-        if (RENAME_ROUND.count >= RENAME_ROUND.limit) {
-          return JSON.stringify({ ok: false, code: "RENAME_RATE_LIMITED", used: RENAME_ROUND.count, limit: RENAME_ROUND.limit, message: "本轮已用满 " + RENAME_ROUND.limit + " 次重命名（dream 卫生节限次）；下轮再改" });
-        }
-        const r = store.renameTopic(topic, newName, { actor: "runtime", reason: reason || "dream-hygiene" });
-        if (!r || r.ok === false) return JSON.stringify({ ok: false, code: (r && r.code) || "RENAME_FAILED", message: "重命名失败" });
-        RENAME_ROUND.count += 1;
-        try { monitorEvent("topic", "rename " + String(r.id) + " " + String(r.from || "").slice(0, 40) + " -> " + String(r.to || "").slice(0, 40) + " n=" + RENAME_ROUND.count); } catch (eM) { /* 忽略 */ }
-        // 导出视图：异步调度（CRA 实测全量快照 2.3-3.3s；失败静默、不阻塞）
-        let exportScheduled = false;
-        try { exportScheduled = topicDbScheduleAutoExport("rename") === true; } catch (eX) { exportScheduled = false; }
-        return JSON.stringify({ ok: true, id: r.id, from: r.from, to: r.to, aliasesAdded: Number(r.aliasesAdded || 0), evicted: r.evicted || null, used: RENAME_ROUND.count, limit: RENAME_ROUND.limit, exportScheduled: exportScheduled });
-      } catch (e) { return JSON.stringify(Object.assign(topicDbMemErr(e), { ok: false })); }
+        },
+      }).callTool("memory_rename_topic", args);
+      return res.text;
     },
   });
 
@@ -16237,7 +16204,6 @@ export default {
         return hit ? hit.topic : null;
       } catch (e) { return null; }   // 解析失败 ⇒ 不拦（后续写库会按原逻辑处理）
     };
-    const dbLiveTexts = (store, topicId) => (store.readTopic(topicId).sentences || []).map((s) => String(s.text));
     const applyDreamPatchesToDb = (valid, opts2) => {
       if (!TOPICDB.enabled) return { ok: false, reason: "flag off" };
       const store = TOPICDB.store;
@@ -16260,7 +16226,6 @@ export default {
         const exportViews = new Set();      // [task-54] 以导出视图 file 寻址、已映射到主题的路径（返回 topicdbNote 用）
         const topicUnresolved = [];         // [task-54] topic 引用解析失败（不回落 md——没有文件地址）
         let sentencesAdded = 0, sentencesReplaced = 0, sentencesDeleted = 0;
-        const doAppend = (topicId, text, rel) => store.appendSentence({ topic: topicId, text: text, src: rel, actor: "runtime" });
         for (const v of valid) {
           // [task-54] 寻址优先级：topic 引用 > 人工层例外(global/index 仍写 md) > file 映射
           if (v.topicRef) {
@@ -16274,54 +16239,21 @@ export default {
             if (isDailyMemoryTopic(store, t.id, rows).readonly) { conflicts.push({ file: "topic:" + v.topicRef, action: v.action, code: "DAILY_MEMORY_READONLY", message: "「" + String(t.name) + "」属于日记忆（D8）只读族（按天流水由插件维护），dream 只读、不得写/删" }); continue; }
             const appliedBefore = applied.length;
             try {
-              const live = dbLiveTexts(store, t.id);
-              if (v.action === "append") {
-                const payload = String(v.content || "").trim();
-                if (!payload) { skipped.push("topic:" + v.topicRef + "(append空)"); continue; }
-                if (live.indexOf(payload) >= 0) { skipped.push("topic:" + v.topicRef + "(append内容已存在)"); continue; }
-                doAppend(t.id, payload, "topic:" + v.topicRef); sentencesAdded += 1;
-                applied.push("topic:" + v.topicRef + "(append)");
-              } else if (v.action === "edit") {
-                const oldS = stripMemoryLineDecorations(v.old_string);
-                const newS = String(v.new_string == null ? "" : v.new_string).trim();
-                const whole = live.filter((x) => x === oldS).length;
-                if (whole === 1) {
-                  if (!newS) {
-                    store.deleteSentence(t.id, { text: oldS }, { actor: "runtime" });
-                    sentencesDeleted += 1;
-                    applied.push("topic:" + v.topicRef + "(edit→delete)");
-                  } else if (oldS === newS) {
-                    skipped.push("topic:" + v.topicRef + "(edit内容无变化)");
-                  } else if (live.includes(newS)) {
-                    store.deleteSentence(t.id, { text: oldS }, { actor: "runtime" });
-                    sentencesDeleted += 1;
-                    applied.push("topic:" + v.topicRef + "(edit→dedup-delete-old)");
-                  } else {
-                    store.replaceSentence({ topic: t.id, oldText: oldS, newText: newS, actor: "runtime" });
-                    sentencesReplaced += 1;
-                    applied.push("topic:" + v.topicRef + "(edit→replaceSentence)");
-                  }
-                } else if (whole === 0) {
-                  const subHits = oldS ? ((store.readTopic(t.id) || {}).sentences || []).filter((s) => String(s.text || "").includes(oldS)) : [];
-                  const hint = subHits.length === 1
-                    ? ("；检测到该文本仅为 s#" + subHits[0].id + "（" + String(subHits[0].text || "").length + "字）的子串片段，请 memory_read 后传整句")
-                    : "";
-                  throw Object.assign(new Error("edit 目标句不在主题正文内（需传整句，零改动已拒写）" + hint), { code: "SENTENCE_NOT_FOUND" });
-                } else {
-                  throw Object.assign(new Error("edit 目标句在主题内不唯一（whole=" + whole + "），请用 memory_forget({topic, sentenceId}) 精确处理"), { code: "TEXT_NOT_UNIQUE" });
-                }
-              } else if (v.action === "delete") {
-                const text = stripMemoryLineDecorations(v.content);
-                if (!text) { skipped.push("topic:" + v.topicRef + "(delete空)"); continue; }
-                store.deleteSentence(t.id, { text: text }, { actor: "runtime" }); sentencesDeleted += 1; applied.push("topic:" + v.topicRef + "(delete)");
-              } else if (v.action === "replace") {
-                const next = String(v.content || "").split("\n").map((x) => x.trim()).filter((x) => x);
-                const nextSet = new Set(next); const oldSet = new Set(live);
-                const toDelete = live.filter((x) => !nextSet.has(x)); const toAdd = next.filter((x) => !oldSet.has(x));
-                for (const x of toDelete) { store.deleteSentence(t.id, { text: x }, { actor: "runtime" }); sentencesDeleted += 1; }
-                for (const x of toAdd) { doAppend(t.id, x, "topic:" + v.topicRef); sentencesAdded += 1; }
-                applied.push("topic:" + v.topicRef + "(replace 逐句 diff −" + toDelete.length + "/+" + toAdd.length + ")");
-              } else { skipped.push("topic:" + v.topicRef + "(未知 action)"); continue; }
+              const opRes = applyDbTopicPatchOp({
+                store,
+                topicId: t.id,
+                topicRefLabel: "topic:" + v.topicRef,
+                patch: v,
+                actor: "runtime",
+                src: "topic:" + v.topicRef,
+                allowLineDiffReplace: true,
+                memErrorClass: (TOPICDB.api && TOPICDB.api.MemError) || Error,
+              });
+              sentencesAdded += opRes.added || 0;
+              sentencesReplaced += opRes.replaced || 0;
+              sentencesDeleted += opRes.deleted || 0;
+              if (opRes.applied) applied.push(opRes.applied);
+              if (opRes.skipped) skipped.push(opRes.skipped);
               if (applied.length > appliedBefore) { topicHits.add(t.id); if (DREAM_WRITTEN_TOPICS) DREAM_WRITTEN_TOPICS.add(t.id); }
             } catch (e) { const code = (e && e.code) || "CAS_FAILED"; conflicts.push({ file: "topic:" + v.topicRef, action: v.action, code: code, message: (e && e.message) || String(e) }); }
             continue;
@@ -16341,87 +16273,28 @@ export default {
           const appliedBefore0 = applied.length;
           const undo = [];   // 回滚动作（逆序执行）
           try {
-            const live = dbLiveTexts(store, tid);
-            if (v.action === "append") {
-              const payload = String(v.content || "").trim();
-              if (!payload) { skipped.push(v.rel + "(append空)"); continue; }
-              if (live.indexOf(payload) >= 0) { skipped.push(v.rel + "(append内容已存在)"); continue; }
-              // [4.5.55 硬约束②] 超限非 index 主题机械禁止继续纯 append（必须先 memory_split_topic 或 edit/delete 压缩）
-              const _curChars = live.reduce((acc, x) => acc + String(x || "").length, 0);
-              const _lvMap = (() => { try { return topicDbLevelMap(store, rows); } catch { return null; } })();
-              const _tier = dreamCapGuard.classifyTopicTier(hit.topic, (_lvMap && _lvMap.get(tid)) || "");
-              const _qchk = dreamCapGuard.checkTopicAppendQuota({
-                topicId: tid, name: hit.topic.name, currentChars: _curChars, addChars: payload.length, tier: _tier,
-              });
-              if (!_qchk.ok) {
-                throw Object.assign(new Error(_qchk.message), { code: _qchk.code });
-              }
-              const r = doAppend(tid, payload, v.rel);
-              undo.push(() => { try { store.deleteSentence(tid, { sentenceId: r.sentenceId }, { actor: "runtime" }); } catch (e) {} });
-              sentencesAdded += 1;
-              addedEntries.push({ topicId: tid, sentenceId: r.sentenceId, text: payload });
-              applied.push(v.rel + "(append)");
-            } else if (v.action === "edit") {
-              const oldS = stripMemoryLineDecorations(v.old_string);
-              const newS = String(v.new_string == null ? "" : v.new_string).trim();
-              const whole = live.filter((t) => t === oldS).length;
-              if (whole === 1) {
-                if (!newS) {
-                  store.deleteSentence(tid, { text: oldS }, { actor: "runtime" });
-                  undo.push(() => { try { store.appendSentence({ topic: tid, text: oldS, src: v.rel, actor: "runtime" }); } catch (e) {} });
-                  sentencesDeleted += 1;
-                  applied.push(v.rel + "(edit→delete)");
-                } else if (oldS === newS) {
-                  skipped.push(v.rel + "(edit内容无变化)");
-                } else if (live.includes(newS)) {
-                  store.deleteSentence(tid, { text: oldS }, { actor: "runtime" });
-                  undo.push(() => { try { store.appendSentence({ topic: tid, text: oldS, src: v.rel, actor: "runtime" }); } catch (e) {} });
-                  sentencesDeleted += 1;
-                  applied.push(v.rel + "(edit→dedup-delete-old)");
-                } else {
-                  store.replaceSentence({ topic: tid, oldText: oldS, newText: newS, actor: "runtime" });
-                  undo.push(() => { try { store.replaceSentence({ topic: tid, oldText: newS, newText: oldS, actor: "runtime" }); } catch (e) {} });
-                  sentencesReplaced += 1;
-                  applied.push(v.rel + "(edit→replaceSentence)");
-                }
-              } else if (whole === 0) {
-                const subHits = oldS ? ((store.readTopic(tid) || {}).sentences || []).filter((s) => String(s.text || "").includes(oldS)) : [];
-                const hint = subHits.length === 1
-                  ? ("；检测到该文本仅为 s#" + subHits[0].id + "（" + String(subHits[0].text || "").length + "字）的子串片段，请 memory_read 后传整句")
-                  : "";
-                throw Object.assign(new Error("edit 目标句不在主题正文内（需传整句，零改动已拒写）" + hint), { code: "SENTENCE_NOT_FOUND" });
-              } else {
-                throw Object.assign(new Error("edit 目标句在主题内不唯一（whole=" + whole + "），请用 memory_forget({topic, sentenceId}) 精确处理"), { code: "TEXT_NOT_UNIQUE" });
-              }
-            } else if (v.action === "delete") {
-              const text = stripMemoryLineDecorations(v.content);
-              if (!text) { skipped.push(v.rel + "(delete空)"); continue; }
-              store.deleteSentence(tid, { text: text }, { actor: "runtime" });
-              undo.push(() => { try { store.appendSentence({ topic: tid, text: text, src: v.rel, actor: "runtime" }); } catch (e) {} });
-              sentencesDeleted += 1;
-              applied.push(v.rel + "(delete)");
-            } else if (v.action === "replace") {
-              // replace / full_rewrite：**逐句 diff**（不整主题重建；历史 sha 不丢）
-              const next = String(v.content || "").split("\n").map((x) => x.trim()).filter((x) => x);
-              const nextSet = new Set(next);
-              const oldSet = new Set(live);
-              const toDelete = live.filter((t) => !nextSet.has(t));
-              const toAdd = next.filter((t) => !oldSet.has(t));
-              for (const t of toDelete) {
-                store.deleteSentence(tid, { text: t }, { actor: "runtime" });
-                undo.push(() => { try { store.appendSentence({ topic: tid, text: t, src: v.rel, actor: "runtime" }); } catch (e) {} });
-                sentencesDeleted += 1;
-              }
-              for (const t of toAdd) {
-                const r = doAppend(tid, t, v.rel);
-                undo.push(() => { try { store.deleteSentence(tid, { sentenceId: r.sentenceId }, { actor: "runtime" }); } catch (e) {} });
-                sentencesAdded += 1;
-              }
-              applied.push(v.rel + "(replace 逐句 diff −" + toDelete.length + "/+" + toAdd.length + ")");
-            } else {
-              skipped.push(v.rel + "(未知 action)");
-              continue;
-            }
+            const _lvMap = (() => { try { return topicDbLevelMap(store, rows); } catch { return null; } })();
+            const _tier = dreamCapGuard.classifyTopicTier(hit.topic, (_lvMap && _lvMap.get(tid)) || "");
+            const opRes0 = applyDbTopicPatchOp({
+              store,
+              topicId: tid,
+              topicRefLabel: v.rel,
+              patch: v,
+              actor: "runtime",
+              src: v.rel,
+              allowLineDiffReplace: true,
+              memErrorClass: (TOPICDB.api && TOPICDB.api.MemError) || Error,
+              checkAppendQuota: ({ topicId, currentChars, addChars }) => dreamCapGuard.checkTopicAppendQuota({
+                topicId, name: hit.topic.name, currentChars, addChars, tier: _tier,
+              }),
+              onAppendEntry: (ent) => addedEntries.push(ent),
+              onUndo: (fn) => undo.push(fn),
+            });
+            sentencesAdded += opRes0.added || 0;
+            sentencesReplaced += opRes0.replaced || 0;
+            sentencesDeleted += opRes0.deleted || 0;
+            if (opRes0.applied) applied.push(opRes0.applied);
+            if (opRes0.skipped) skipped.push(opRes0.skipped);
             if (applied.length > appliedBefore0) { topicHits.add(tid); if (DREAM_WRITTEN_TOPICS) DREAM_WRITTEN_TOPICS.add(tid); }
           } catch (e) {
             // 该 patch 整条回滚（不部分生效）
@@ -22393,40 +22266,7 @@ compatOn(ctx, "session/event", (session, event) => {
    //   （moveSentence 改 topic_id 而非软删）⇒ 会被误判成「幻觉 id」整批拒绝。
    //   传入 dstLiveSet 后，这类 id 归入 `alreadyInTarget` 放行，搬剩余有效 id。
    //   ⚠ 仅 move 场景传；**split 场景不传**（split 的目标主题是新建的，不存在"已在目标里"，必须 fail-closed）。
-   function resolveIdsWithDriftGuard(store, topicId, rawIds, sents, dstLiveSet) {
-     const uniq = [...new Set((rawIds || []).map((x) => String(x == null ? "" : x).trim().replace(/^#/, "")).filter(Boolean))];
-     if (!uniq.length) return { ok: false, code: "BAD_ARG", message: "sentence_ids 不能为空" };
-     const liveSet = new Set((sents || []).map((s) => String(s.id)));
-     const dstSet = (dstLiveSet instanceof Set) ? dstLiveSet : new Set();
-     const validIds = [], missing = [], alreadyInTarget = [];
-     for (const id of uniq) {
-       if (liveSet.has(id)) validIds.push(id);
-       else if (dstSet.has(id)) alreadyInTarget.push(id);   // 已在目标里 ⇒ 幂等跳过，不算漂移
-       else missing.push(id);
-     }
-     if (!missing.length) return { ok: true, validIds: validIds, skippedDriftedIds: [], alreadyInTarget: alreadyInTarget };
-     // 区分「真实并发软删」vs「幻觉编造 id」：前者能在 deleted.index 里查到
-     let deletedSet = new Set();
-     try {
-       const rawDel = (store && typeof store._metaGet === "function") ? store._metaGet("deleted.index") : null;
-       const arr = rawDel ? JSON.parse(rawDel) : [];
-       deletedSet = new Set((Array.isArray(arr) ? arr : [])
-         .filter((e) => e && String(e.topicId) === String(topicId))
-         .map((e) => String(e.sentenceId)));
-     } catch (eDel) { deletedSet = new Set(); }
-     const unknownIds = missing.filter((id) => !deletedSet.has(id));
-     const driftRatio = missing.length / uniq.length;
-     if (unknownIds.length > 0 || driftRatio > 0.20 || validIds.length === 0) {
-       return {
-         ok: false, code: "SENTENCE_NOT_FOUND",
-         message: unknownIds.length
-           ? "包含 " + unknownIds.length + " 个不存在的 sentence_id（" + unknownIds.slice(0, 5).join(",") + "），请重新 memory_read 核对行首 [#id]"
-           : "目标主题并发变更过大（" + missing.length + "/" + uniq.length + " 句已删），请重新 memory_read 后再拆",
-         unknownIds: unknownIds, driftRatio: Number(driftRatio.toFixed(2)),
-       };
-     }
-     return { ok: true, validIds: validIds, skippedDriftedIds: missing, alreadyInTarget: alreadyInTarget };
-   }
+   const resolveIdsWithDriftGuard = coreResolveIdsWithDriftGuard;
 
    // ═══ [dream 语义分片][2026-11-03] memory_split_topic：dream 专用，按语义把指定句子拆到新主题 ═══
    // 背景（CRA 27）：①插件机械切尾 = 语义断裂（用户否决）；②splitTopic 每次追加指针句 ⇒ 机械切会活锁；
@@ -22458,131 +22298,31 @@ compatOn(ctx, "session/event", (session, event) => {
          output: { schema: { type: "string" }, render(_a, v) { return [{ type: "text", text: String(v) }] } },
          async execute(args, exec) {
            try {
-             // ① 身份闸（pre-execute 已拦一次，这里再兜一层：只认 dream 看护登记）
              const sid9 = String((exec && exec.agent && exec.agent.session && exec.agent.session.id) || "");
              const g9 = sid9 ? SUBAGENT_GUARDS.get(sid9) : null;
-             if (!g9 || String(g9.kind) !== "dream") {
-               return JSON.stringify({ ok: false, code: "DREAM_ONLY", message: "memory_split_topic 仅 dream 整合子代理可用" });
-             }
+             const isDream = Boolean(g9 && String(g9.kind) === "dream");
              const store = TOPICDB.store;
-             if (!store || typeof store.splitTopic !== "function") return topicDbUnavailable();
-             const a = (args && typeof args === "object") ? args : {};
-             const topicRef = String(a.topic || "").trim();
-             const newName = String(a.name || "").trim();
-             // [溯源纪律 2026-11-04] memory_read 现在在行尾附 `⟪src⟫` 来源标记；dream 逐字复制整行时会连它一起带过来。
-             //   这里先剥掉该后缀再匹配（也兼容用户/模型手工去掉后缀的写法），保证「逐字复制即可用」不被格式增强破坏。
-             const stripSrcTag = (x) => stripMemoryLineDecorations(x);
-             // [4.5.39] 双寻址：sentence_ids（推荐）与 sentence_texts（兼容旧版）二选一
-             const hasIds = Array.isArray(a.sentence_ids) && a.sentence_ids.length > 0;
-             const hasTexts = Array.isArray(a.sentence_texts) && a.sentence_texts.some((x) => stripSrcTag(x));
-             const texts = hasTexts ? a.sentence_texts.map(stripSrcTag).filter((x) => x.trim()) : [];
-             if (!topicRef || !newName || (!hasIds && !hasTexts)) {
-               return JSON.stringify({ ok: false, code: "BAD_ARG", message: "topic / name 必填，且 sentence_ids 与 sentence_texts 至少传一个" });
-             }
-             if (hasIds && hasTexts) {
-               return JSON.stringify({ ok: false, code: "BAD_ARG", message: "sentence_ids 与 sentence_texts 二选一，不要同时传入（推荐 sentence_ids：无需抄写原文）" });
-             }
-             if (hasIds && PLUGIN_CFG.splitBySentenceIds === false) {
-               return JSON.stringify({ ok: false, code: "FEATURE_DISABLED", message: "splitBySentenceIds 开关已关闭，请改用 sentence_texts（逐字原文）" });
-             }
-             // ② 读源主题 + 前置状态（先读，动态额度判定需要 total/limit）
-             let rt = null;
-             try { rt = store.readTopic(topicRef); } catch (eR) { return JSON.stringify({ ok: false, code: "NOT_FOUND", message: "主题不存在：" + topicRef }); }
-             const sents = (rt && rt.sentences) || [];
-             if (!sents.length) return JSON.stringify({ ok: false, code: "EMPTY_TOPIC", message: "主题没有正文句子" });
-             const st = String(rt.state || "");
-             if (st === "archived") return JSON.stringify({ ok: false, code: "BAD_STATE", message: "归档主题不能拆分" });
-             // [4.5.2 P0 · C4' 守卫] 笔记主题不得作为 split **源**：splitTopic 会给源主题 append 拆分指针句 ⇒
-             //   笔记最后一句不再是 note pointer（P0-1 会当未提炼重新处理）⇒ 直接拒绝。
-             if (isNoteTopicName(rt.name)) return JSON.stringify({ ok: false, code: "NOTE_TOPIC_DREAM_FORBIDDEN", message: "「" + String(rt.name) + "」是会话笔记主题：笔记正文 append-only，不能作为拆分源（只由插件收敛流程改写）" });
-              // [4.5.13 M'-5][防御性] P2.5 会话检查点主题不得作为 split **源**：splitTopic 会给源主题 append
-              //   一条拆分指针句 ⇒ 破坏「每会话恒 1 句」。真检查点单句 <9,000 字通常先撞 NOT_OVERSIZED，
-              //   但顺序不保证 ⇒ 这里提前拦，拒绝码与 dream_patch 一致（P25_SESSION_TOPIC）。
-              try {
-                const _spG = p25SessionTopicWriteGuard(store, rt.id);
-                if (_spG && _spG.blocked) return JSON.stringify({ ok: false, code: "P25_SESSION_TOPIC", message: "「" + String(rt.name) + "」是 P2.5 插件专用会话检查点主题（恒 1 句），只读、不能作为拆分源（写入由插件负责）" });
-                // [4.5.13 I'-7] 日记忆（D8）只读族同样不能作为 split 源（splitTopic 会给源 append 指针句）
-                const _spD = isDailyMemoryTopic(store, rt.id);
-                if (_spD && _spD.readonly) return JSON.stringify({ ok: false, code: "DAILY_MEMORY_READONLY", message: "「" + String(rt.name) + "」属于日记忆（D8）只读族（" + String(_spD.how === "parent" ? ("父线 " + String(_spD.parent || "")) : "名字形态") + "），按天流水由插件维护，不能作为拆分源" });
-              } catch (eSpG) { /* 守卫失败按放行（护栏绝不阻断正常写入） */ }
-             if (st === "needs_review") { /* [2026-11-04 starry 裁决] 原实现在此硬拒（「人工裁决队列，dream 不得拆分」）⇒
-                  但 needs_review 是**内容质量**判定（导入期 seed 按名字判近重复），超限是**容量**问题，两者正交；
-                  真机实证 T-0436(93814/9000)、T-0481(47756/40000) 恰好两样都占 ⇒ 拆分被永久阻断、只能烂在队列里。
-                  拆分不改语义、不丢内容（源主题留指针），故放开；state 本身仍由 memory_review_topic 裁决。 */ }
-             let lv = "";
-             try { lv = store.levelOf(rt.id) || ""; } catch (eL) { lv = ""; }
-             if (lv === "domain") return JSON.stringify({ ok: false, code: "BAD_TARGET", message: "域节点不能拆分" });
-             // ④ 必要性：按**本档上限**判超限（与 buildOverLimitHealthLibrary 同口径）
-             const total = sents.reduce((n, s) => n + String(s.text || "").length, 0);
-             const isIndex9 = INDEX_TOPIC_NAME_RE.test(String(rt.name || ""));
-             const tier9 = isIndex9 ? "index" : (lv === "detail" ? "detail" : "main");
-             const limit9 = tier9 === "index" ? INDEX_TOPIC_CHAR_LIMIT : (tier9 === "detail" ? DETAIL_TOPIC_CHAR_LIMIT : PROJECT_CHAR_HARD);
-             if (total <= limit9) return JSON.stringify({ ok: false, code: "NOT_OVERSIZED", message: "该主题未超本档上限（" + total + "/" + limit9 + "，tier=" + tier9 + "），无需拆分" });
-             // ④b [4.5.39] 动态额度：基础 2 次；同一主题未达标允许冲刺到 4 次。
-             //   动因：T-0267 拆前约 136446 字，前两次各只移 7/8 句（因为要逐字抄写），源主题仍超 20K。
-             //   额度按"是否同一主题且仍未达标"放宽，而不是按轮次硬限。
-             const _BASE_CAP = 2, _BURST_CAP = 4;
-             const _isSameBurst = (PLUGIN_CFG.overlimitGovV2 !== false) && String(DREAM_SPLIT_LAST_TOPIC) === String(rt.id) && total > limit9;
-             const _roundCap = _isSameBurst ? _BURST_CAP : _BASE_CAP;
-             if (DREAM_SPLIT_ROUND >= _roundCap) {
-               return JSON.stringify({ ok: false, code: "ROUND_LIMIT", message: "本轮 dream 已达拆分上限 " + _roundCap + " 次" + (_isSameBurst ? "（同主题冲刺已用满）" : "") + "，下轮继续" });
-             }
-             // ⑤ 寻址：sentence_ids（推荐，零抄写）或 sentence_texts（兼容旧版）
-             let ids = [];
-             let skippedDriftedIds = [];
-             if (hasIds) {
-               const dr = resolveIdsWithDriftGuard(store, rt.id, a.sentence_ids, sents);
-               if (!dr.ok) return JSON.stringify(dr);
-               ids = dr.validIds;
-               skippedDriftedIds = dr.skippedDriftedIds || [];
-             } else {
-               // 旧路径：文本 → id（精确且唯一）；顺手剥掉可能被误复制的 [#id] 前缀
-               const stripAll = (x) => stripMemoryLineDecorations(x);
-               const byText = new Map();
-               for (const s of sents) { const k = String(s.text || ""); if (!byText.has(k)) byText.set(k, []); byText.get(k).push(s); }
-               for (const t0 of texts) {
-                 const t = stripAll(t0);
-                 const hit = byText.get(t);
-                 if (!hit || !hit.length) return JSON.stringify({ ok: false, code: "TEXT_NOT_FOUND", message: "句子不在该主题正文里（请逐字复制 memory_read 的整行）：" + t.slice(0, 60) });
-                 if (hit.length > 1) return JSON.stringify({ ok: false, code: "TEXT_NOT_UNIQUE", message: "该句在主题里出现 " + hit.length + " 次，无法唯一定位：" + t.slice(0, 60) });
-                 ids.push(hit[0].id);
-               }
-             }
-             const idSet = new Set(ids.map(String));
-             const movedChars = sents.filter((s) => idSet.has(String(s.id))).reduce((n, s) => n + String(s.text || "").length, 0);
-             // ⑥ 至少留 1 句 + 移动量门槛（防「只超 14 字却切出一个主题」）
-             if (sents.length - ids.length < 1) return JSON.stringify({ ok: false, code: "WOULD_EMPTY", message: "至少要在源主题保留 1 句正文" });
-             const minMove = Math.max(200, Math.floor(limit9 * 0.10));
-             if (movedChars < minMove) return JSON.stringify({ ok: false, code: "TOO_SMALL", message: "移动量 " + movedChars + " 字符 < 本档上限的 10%（" + minMove + "）；只超一点请优先删/精简，不要新建主题" });
-             // ⑥b [4.5.39] 单次移动上限 70%（防把源主题主干切空）
-             const maxMove = Math.floor(total * 0.70);
-             if (PLUGIN_CFG.overlimitGovV2 !== false && movedChars > maxMove && (total - movedChars) < Math.min(2000, Math.floor(limit9 * 0.25))) {
-               return JSON.stringify({ ok: false, code: "TOO_LARGE", message: "单次移走 " + movedChars + " 字超过总长 70%（" + maxMove + "），请保留主干分批拆分" });
-             }
-             // ⑦ 执行（actor=runtime：dream 本身无 split 权限，由插件代执行）
-             const r = store.splitTopic(rt.id, { name: newName, sentenceIds: ids.map(String), actor: "runtime" });
-             if (r && r.ok) {
-               DREAM_SPLIT_ROUND += 1;
-               try { DREAM_SPLIT_LAST_TOPIC = rt.id; DREAM_ROUND_WRITTEN.add(String(rt.id)); } catch (eSR) { /* 忽略 */ }
-               LAST_DREAM_WROTE_AT = Date.now();   // CRA 27 §4.1：只拆分的一轮也算「有落盘」，否则 settleDream 判失败 → 2h 重试死循环
-               try { topicDbGraphInvalidate(); } catch (eG) { /* 缓存失效失败不影响结果 */ }
-               try { topicDbHealthTick(true, null, store); } catch (eH) { /* 健康计数失败不影响结果 */ }
-               // ⑧ [4.5.39] 明确收敛判据（D4：原来只说"还能再拆一次"，不说还差多少）
-               const afterChars = Math.max(0, total - movedChars + 55);   // +55 为拆分指针句估算
-               const remainingOverBy = Math.max(0, afterChars - limit9);
-               const converged = remainingOverBy === 0;
-               try { monitorEvent("dream", "split " + rt.id + "→" + r.newTopicId + " moved=" + r.moved + " chars=-" + movedChars + " before=" + total + " after=" + afterChars + " over=" + remainingOverBy + " conv=" + (converged ? 1 : 0) + " name=" + String(r.newName || "").slice(0, 30)); } catch (eM) { /* 监控失败不影响结果 */ }
-               return JSON.stringify({
-                 ok: true, source: rt.id, newTopicId: r.newTopicId, newName: r.newName,
-                 moved: r.moved, movedChars: movedChars, afterChars: afterChars, limit: limit9,
-                 remainingOverBy: remainingOverBy, converged: converged,
-                 skippedDriftedIds: skippedDriftedIds, pointerSentenceId: r.pointerSentenceId,
-                 note: converged
-                   ? "源主题已达标（" + afterChars + "/" + limit9 + "），本主题超限治理完成。"
-                   : "源主题仍超限 " + remainingOverBy + " 字（" + afterChars + "/" + limit9 + "），需继续移走至少 " + remainingOverBy + " 字（本轮剩余额度 " + Math.max(0, _roundCap - DREAM_SPLIT_ROUND) + " 次）。",
-               });
-             }
-             return JSON.stringify({ ok: false, code: "SPLIT_FAILED", message: "splitTopic 未返回成功" });
+             if (isDream && (!store || typeof store.splitTopic !== "function")) return topicDbUnavailable();
+             const res = await dshCreateCore({
+               store,
+               authAdapter: createHostAuth(() => (isDream
+                 ? { allowed: true, actor: "runtime", role: "dream", convId: sid9 }
+                 : { allowed: false, code: "DREAM_ONLY", message: "memory_split_topic 仅 dream 整合子代理可用" })),
+               quotaHooks: dshDreamQuotaHooks(),
+               onMetric(ev, d) {
+                 if (ev === "split" && d) {
+                   try { DREAM_ROUND_WRITTEN.add(String(d.source)); } catch (eSR) {}
+                   LAST_DREAM_WROTE_AT = Date.now();
+                   try { topicDbGraphInvalidate(); } catch (eG) {}
+                   try { topicDbHealthTick(true, null, store); } catch (eH) {}
+                   try { monitorEvent("dream", "split " + d.source + "→" + d.newTopicId + " moved=" + d.moved + " chars=-" + d.movedChars + " before=" + d.before + " after=" + d.afterChars + " over=" + d.remainingOverBy + " conv=" + (d.converged ? 1 : 0) + " name=" + String(d.newName || "").slice(0, 30)); } catch (eM) {}
+                 }
+               },
+             }).callTool("memory_split_topic", args, {
+               splitBySentenceIds: PLUGIN_CFG.splitBySentenceIds !== false,
+               overlimitGovV2: PLUGIN_CFG.overlimitGovV2 !== false,
+             });
+             return res.text;
            } catch (e) { return JSON.stringify(topicDbMemErr(e)); }
          }
        });
@@ -22616,76 +22356,29 @@ compatOn(ctx, "session/event", (session, event) => {
            output: { schema: { type: "string" }, render(_a, v) { return [{ type: "text", text: String(v) }] } },
            async execute(args, exec) {
              try {
-               // ① 身份闸（pre-execute 已拦一次，这里兜底）
                const sidM = String((exec && exec.agent && exec.agent.session && exec.agent.session.id) || "");
                const gM = sidM ? SUBAGENT_GUARDS.get(sidM) : null;
-               if (!gM || String(gM.kind) !== "dream") {
-                 return JSON.stringify({ ok: false, code: "DREAM_ONLY", message: "memory_move_sentences 仅 dream 整合子代理可用" });
-               }
+               const isDream = Boolean(gM && String(gM.kind) === "dream");
                const store = TOPICDB.store;
-               if (!store || typeof store.moveSentences !== "function") {
+               if (isDream && (!store || typeof store.moveSentences !== "function")) {
                  return JSON.stringify({ ok: false, code: "UNAVAILABLE", message: "moveSentences 不可用（memory-store 版本过旧或库未就绪）" });
                }
-               const a = (args && typeof args === "object") ? args : {};
-               const srcRef = String(a.source || "").trim();
-               const dstRef = String(a.target || "").trim();
-               if (!srcRef || !dstRef) return JSON.stringify({ ok: false, code: "BAD_ARG", message: "source / target 都必填" });
-               if (String(srcRef) === String(dstRef)) return JSON.stringify({ ok: false, code: "BAD_ARG", message: "source 与 target 不能相同" });
-               // ② 读源/目标 + 只读族守卫（与 memory_split_topic 同口径）
-               let rs = null, rd = null;
-               try { rs = store.readTopic(srcRef); } catch (eS) { return JSON.stringify({ ok: false, code: "NOT_FOUND", message: "源主题不存在：" + srcRef }); }
-               try { rd = store.readTopic(dstRef); } catch (eD) { return JSON.stringify({ ok: false, code: "NOT_FOUND", message: "目标主题不存在：" + dstRef }); }
-               if (!rs || !rd) return JSON.stringify({ ok: false, code: "NOT_FOUND", message: "源或目标主题不存在" });
-               if (isNoteTopicName(rs.name)) return JSON.stringify({ ok: false, code: "NOTE_TOPIC_DREAM_FORBIDDEN", message: "「" + String(rs.name) + "」是会话笔记主题，不能作为迁移源（正文 append-only）" });
-               if (isNoteTopicName(rd.name)) return JSON.stringify({ ok: false, code: "NOTE_TOPIC_DREAM_FORBIDDEN", message: "「" + String(rd.name) + "」是会话笔记主题，不能作为迁移目标" });
-               try {
-                 const gS = p25SessionTopicWriteGuard(store, String(rs.id));
-                 if (gS && gS.blocked) return JSON.stringify({ ok: false, code: "P25_SESSION_TOPIC", message: "「" + String(rs.name) + "」是 P2.5 会话检查点主题（恒 1 句），不能作为迁移源" });
-                 const gD = p25SessionTopicWriteGuard(store, String(rd.id));
-                 if (gD && gD.blocked) return JSON.stringify({ ok: false, code: "P25_SESSION_TOPIC", message: "「" + String(rd.name) + "」是 P2.5 会话检查点主题（恒 1 句），不能作为迁移目标" });
-               } catch (eGd) { /* 守卫失败按放行（护栏绝不阻断正常写入） */ }
-               try {
-                 const dS = isDailyMemoryTopic(store, String(rs.id));
-                 if (dS && dS.readonly) return JSON.stringify({ ok: false, code: "DAILY_MEMORY_READONLY", message: "「" + String(rs.name) + "」属于日记忆只读族，不能作为迁移源" });
-                 const dD = isDailyMemoryTopic(store, String(rd.id));
-                 if (dD && dD.readonly) return JSON.stringify({ ok: false, code: "DAILY_MEMORY_READONLY", message: "「" + String(rd.name) + "」属于日记忆只读族，不能作为迁移目标" });
-               } catch (eDd) { /* 同上 */ }
-               // ③ 漂移守卫（与 split 共用；**这里额外传目标 live 集**：
-               //    第一批已搬过去的句子不在源主题、也不在 deleted.index ⇒ 不传会被误判成幻觉 id 整批拒绝）
-               const sentsS = (rs && rs.sentences) || [];
-               if (!sentsS.length) return JSON.stringify({ ok: false, code: "EMPTY_TOPIC", message: "源主题没有正文句子" });
-               const dstLiveSet = new Set(((rd && rd.sentences) || []).map((s) => String(s.id)));
-               const dr = resolveIdsWithDriftGuard(store, rs.id, a.sentence_ids, sentsS, dstLiveSet);
-               if (!dr.ok) return JSON.stringify(dr);
-               if (!dr.validIds.length) {
-                 return JSON.stringify({
-                   ok: true, source: rs.id, target: rd.id, moved: 0, movedChars: 0, alreadyMoved: true,
-                   alreadyInTarget: dr.alreadyInTarget || [],
-                   note: "这些句子此前已全部下沉到该目标主题（幂等命中），本次无需迁移。",
-                 });
-               }
-               // ④ 执行（actor=runtime：dream 本身无 split 权限，由插件代执行）
-               const r = store.moveSentences(rs.id, rd.id, {
-                 sentenceIds: dr.validIds.map(String), actor: "runtime",
-                 leavePointer: true, reason: String(a.reason || "").slice(0, 120),
-               });
-               if (r && r.ok) {
-                 try { LAST_DREAM_WROTE_AT = Date.now(); } catch (eW) { /* 忽略 */ }
-                 try { DREAM_ROUND_WRITTEN.add(String(rs.id)); DREAM_ROUND_WRITTEN.add(String(rd.id)); } catch (eRW) { /* 忽略 */ }
-                 try { topicDbGraphInvalidate(); } catch (eGi) { /* 缓存失效失败不影响结果 */ }
-                 try { topicDbHealthTick(true, null, store); } catch (eH) { /* 健康计数失败不影响结果 */ }
-                 const srcAfter = Math.max(0, sentsS.reduce((n, s) => n + String(s.text || "").length, 0) - (r.movedChars || 0) + 55);
-                 try { monitorEvent("dream", "move_sentences " + rs.id + "→" + rd.id + " moved=" + r.moved + " chars=" + (r.movedChars || 0) + " srcAfter=" + srcAfter + (r.alreadyMoved ? " dup=1" : "")); } catch (eM) { /* 忽略 */ }
-                 return JSON.stringify({
-                   ok: true, source: rs.id, target: rd.id, moved: r.moved, movedChars: r.movedChars || 0,
-                   alreadyMoved: !!r.alreadyMoved, srcAfterEstimate: srcAfter,
-                   skippedDriftedIds: dr.skippedDriftedIds || [], pointerSentenceId: r.pointerSentenceId,
-                   note: r.alreadyMoved
-                     ? "该组句子此前已下沉过（幂等命中），本次未重复迁移。"
-                     : "已下沉 " + r.moved + " 句（" + (r.movedChars || 0) + " 字）至 " + rd.id + "「" + String(rd.name) + "」；目标保持原状态不变（不唤醒 dormant）。",
-                 });
-               }
-               return JSON.stringify({ ok: false, code: "MOVE_FAILED", message: "moveSentences 未返回成功" });
+               const res = await dshCreateCore({
+                 store,
+                 authAdapter: createHostAuth(() => (isDream
+                   ? { allowed: true, actor: "runtime", role: "dream", convId: sidM }
+                   : { allowed: false, code: "DREAM_ONLY", message: "memory_move_sentences 仅 dream 整合子代理可用" })),
+                 onMetric(ev, d) {
+                   if (ev === "move" && d) {
+                     try { LAST_DREAM_WROTE_AT = Date.now(); } catch (eW) {}
+                     try { DREAM_ROUND_WRITTEN.add(String(d.source)); DREAM_ROUND_WRITTEN.add(String(d.target)); } catch (eRW) {}
+                     try { topicDbGraphInvalidate(); } catch (eGi) {}
+                     try { topicDbHealthTick(true, null, store); } catch (eH) {}
+                     try { monitorEvent("dream", "move_sentences " + d.source + "→" + d.target + " moved=" + d.moved + " chars=" + (d.movedChars || 0) + " srcAfter=" + d.srcAfterEstimate + (d.alreadyMoved ? " dup=1" : "")); } catch (eM) {}
+                   }
+                 },
+               }).callTool("memory_move_sentences", args);
+               return res.text;
              } catch (e) { return JSON.stringify(topicDbMemErr(e)); }
            },
          });
@@ -22757,98 +22450,30 @@ compatOn(ctx, "session/event", (session, event) => {
              try {
                const sidR = String((exec && exec.agent && exec.agent.session && exec.agent.session.id) || "");
                const gR = sidR ? SUBAGENT_GUARDS.get(sidR) : null;
-               if (!gR || String(gR.kind) !== "dream") {
-                 return JSON.stringify({ ok: false, code: "DREAM_ONLY", message: "memory_review_topic 仅 dream 整合子代理可用" });
-               }
+               const isDream = Boolean(gR && String(gR.kind) === "dream");
                const store = TOPICDB.store;
-               if (!store || typeof store.readTopic !== "function") return topicDbUnavailable();
-               const a = (args && typeof args === "object") ? args : {};
-               const topicRef = String(a.topic || "").trim();
-               const verdict = String(a.verdict || "").trim();
-               const note = String(a.note || "").trim();
-               if (!topicRef) return JSON.stringify({ ok: false, code: "BAD_ARG", message: "topic 必填" });
-               if (verdict !== "keep" && verdict !== "merge") return JSON.stringify({ ok: false, code: "BAD_ARG", message: "verdict 只能是 keep 或 merge" });
-               if (DREAM_REVIEW_ROUND >= 6) return JSON.stringify({ ok: false, code: "ROUND_LIMIT", message: "本轮 dream 已达裁决上限 6 条，下一轮再继续" });
-               let rt = null;
-               try { rt = store.readTopic(topicRef); } catch (eR) { return JSON.stringify({ ok: false, code: "NOT_FOUND", message: "主题不存在：" + topicRef }); }
-               const stR = String((rt && rt.state) || "");
-               if (stR !== "needs_review") return JSON.stringify({ ok: false, code: "BAD_STATE", message: "该主题 state=" + stR + "，不在待审队列（无需裁决）" });
-               const srcId = String(rt.id || "");
-               const srcName = String(rt.name || "");
-               const srcSents = (rt.sentences || []);
-               const srcChars = srcSents.reduce((n, s) => n + String((s && s.text) || "").length, 0);
-               if (verdict === "keep") {
-                 store.setState(srcId, "active", { actor: "runtime", reason: "dream-review-keep" + (note ? ": " + note.slice(0, 120) : "") });
-                 DREAM_REVIEW_ROUND += 1;
-                 LAST_DREAM_WROTE_AT = Date.now();   // 只裁决不写正文的一轮也算「有落盘」，否则 settleDream 判失败 → 2h 重试
-                 // 口径一致：终态行「本轮落盘主题」要能列出只做裁决（不改正文）的主题，否则又会谎报「未落盘」
-                 try { if (DREAM_WRITTEN_TOPICS) DREAM_WRITTEN_TOPICS.add(srcId); } catch (eT) {}
-                 try { topicDbGraphInvalidate(); } catch (eG) {}
-                 try { topicDbHealthTick(true, null, store); } catch (eH) {}
-                 try { monitorEvent("dream", "review keep " + srcId + " " + srcChars + "字 " + note.slice(0, 40)); } catch (eM) {}
-                 return JSON.stringify({ ok: true, action: "keep", topic: srcId, name: srcName, chars: srcChars, state: "active", note: note || null });
-               }
-               const intoRef = String(a.into || "").trim();
-               if (!intoRef) return JSON.stringify({ ok: false, code: "BAD_ARG", message: "verdict=merge 时必须给 into（并入哪个主题）" });
-               const dst = resolveTopicRefByStore(store, intoRef);
-               if (!dst) return JSON.stringify({ ok: false, code: "TARGET_NOT_FOUND", message: "目标主题不存在或名字有歧义：" + intoRef });
-               const dstId = String(dst.id || "");
-               if (dstId === srcId) return JSON.stringify({ ok: false, code: "BAD_TARGET", message: "into 不能是源主题自己" });
-               if (String(dst.state || "") === "archived") return JSON.stringify({ ok: false, code: "BAD_TARGET", message: "目标主题已归档，不能并入" });
-               // [4.5.2 P0 · C4' 守卫] merge 的 into 不得是笔记主题（appendSentence 会真写入笔记、bump writeCount）
-               if (isNoteTopicName(dst.name)) return JSON.stringify({ ok: false, code: "NOTE_TOPIC_DREAM_FORBIDDEN", message: "into 不能是会话笔记主题「" + String(dst.name) + "」（append-only，只由插件收敛流程改写）" });
-                // [4.5.13 M'-5][CRA② V-8 实锤] merge 的 into 不得是 P2.5 会话检查点主题：否则 appendSentence
-                //   会把「恒 1 句」写成 2 句（不可自愈——下次压缩只覆盖第 1 句，第 2 句永久残留）。
-                //   在 append/归档任何副作用之前返回 ⇒ 整批不落盘。
-                try {
-                  const _rvG = p25SessionTopicWriteGuard(store, dstId);
-                  if (_rvG && _rvG.blocked) return JSON.stringify({ ok: false, code: "P25_SESSION_TOPIC", message: "into 不能是 P2.5 会话检查点主题「" + String(dst.name) + "」（每会话恒 1 句、由插件覆盖写入；dream 只读）" });
-                  // [4.5.13 I'-7] merge 的 into 不得是日记忆（D8）只读族（日期流水/线/域）
-                  const _rvD = isDailyMemoryTopic(store, dstId);
-                  if (_rvD && _rvD.readonly) return JSON.stringify({ ok: false, code: "DAILY_MEMORY_READONLY", message: "into 不能是日记忆（D8）只读族「" + String(dst.name) + "」（按天流水由插件维护；dream 只读）" });
-                } catch (eRvG) { /* 守卫失败按放行（护栏绝不阻断正常写入） */ }
-               let dt = null;
-               try { dt = store.readTopic(dstId); } catch (eD) { return JSON.stringify({ ok: false, code: "TARGET_NOT_FOUND", message: "目标主题读取失败：" + dstId }); }
-               const dstSents = (dt && dt.sentences) || [];
-               const dstChars = dstSents.reduce((n, s) => n + String((s && s.text) || "").length, 0);
-               const have = new Set(dstSents.map((s) => String((s && s.text) || "")));
-               const fresh = [];
-               for (const s of srcSents) {
-                 const tx = String((s && s.text) || "");
-                 if (!tx.trim() || have.has(tx)) continue;
-                 fresh.push(tx);
-               }
-               const addChars = fresh.reduce((n, x) => n + x.length, 0);
-               let lvM = "";
-               try { lvM = store.levelOf(dstId) || ""; } catch (eL) { lvM = ""; }
-               const isIndexM = INDEX_TOPIC_NAME_RE.test(String(dst.name || ""));
-               const tierM = isIndexM ? "index" : (lvM === "detail" ? "detail" : "main");
-               const limitM = tierM === "index" ? INDEX_TOPIC_CHAR_LIMIT : (tierM === "detail" ? DETAIL_TOPIC_CHAR_LIMIT : PROJECT_CHAR_HARD);
-               if (dstChars + addChars > limitM) {
-                 return JSON.stringify({ ok: false, code: "MERGE_OVERFLOW", message: "目标 " + dstId + " 并入后 " + (dstChars + addChars) + " 字符 > 本档上限 " + limitM + "；请先收敛该主题，或改用 keep" });
-               }
-               let added = 0;
-               try {
-                 for (const tx of fresh) {
-                   store.appendSentence({ topic: dstId, text: tx, src: "dream-review-merge:" + srcId, actor: "runtime" });
-                   added += 1;
-                 }
-               } catch (eAp) {
-                 return JSON.stringify({ ok: false, code: "MERGE_APPEND_FAILED", message: "并入中断（已写 " + added + "/" + fresh.length + " 句，源主题**未归档**，内容未丢）：" + String(eAp && eAp.message ? eAp.message : eAp) });
-               }
-               store.archiveTopic(srcId, {
-                 actor: "runtime",
-                 reason: "merged-into " + dstId + " (" + added + " 句并入 / " + (srcSents.length - added) + " 句目标已存在)" + (note ? ": " + note.slice(0, 100) : ""),
-                 pointer: "已并入 " + dstId + "「" + String(dst.name || "") + "」"
-               });
-               DREAM_REVIEW_ROUND += 1;
-               LAST_DREAM_WROTE_AT = Date.now();
-               // 口径一致：merge 的落点是目标主题（源已归档），记目标才反映「本轮动过谁」
-               try { if (DREAM_WRITTEN_TOPICS) DREAM_WRITTEN_TOPICS.add(dstId); } catch (eT) {}
-               try { topicDbGraphInvalidate(); } catch (eG) {}
-               try { topicDbHealthTick(true, null, store); } catch (eH) {}
-               try { monitorEvent("dream", "review merge " + srcId + "→" + dstId + " +" + added + "句/" + addChars + "字 dup=" + (srcSents.length - added) + " " + note.slice(0, 40)); } catch (eM) {}
-               return JSON.stringify({ ok: true, action: "merge", topic: srcId, name: srcName, into: dstId, intoName: String(dst.name || ""), movedSentences: added, skippedDuplicate: srcSents.length - added, addedChars: addChars, srcChars: srcChars, dstCharsAfter: dstChars + addChars, state: "archived", note: note || null });
+               if (isDream && (!store || typeof store.readTopic !== "function")) return topicDbUnavailable();
+               const res = await dshCreateCore({
+                 store,
+                 authAdapter: createHostAuth(() => (isDream
+                   ? { allowed: true, actor: "runtime", role: "dream", convId: sidR }
+                   : { allowed: false, code: "DREAM_ONLY", message: "memory_review_topic 仅 dream 整合子代理可用" })),
+                 quotaHooks: dshDreamQuotaHooks(),
+                 onMetric(ev, d) {
+                   if (ev === "review" && d) {
+                     LAST_DREAM_WROTE_AT = Date.now();
+                     const trackId = d.action === "merge" ? d.into : d.topic;
+                     try { if (DREAM_WRITTEN_TOPICS && trackId) DREAM_WRITTEN_TOPICS.add(String(trackId)); } catch (eT) {}
+                     try { topicDbGraphInvalidate(); } catch (eG) {}
+                     try { topicDbHealthTick(true, null, store); } catch (eH) {}
+                     try {
+                       if (d.action === "keep") monitorEvent("dream", "review keep " + d.topic + " " + d.srcChars + "字 " + String(d.note || "").slice(0, 40));
+                       else monitorEvent("dream", "review merge " + d.topic + "→" + d.into + " +" + d.movedSentences + "句/" + d.addChars + "字 dup=" + d.skippedDuplicate + " " + String(d.note || "").slice(0, 40));
+                     } catch (eM) {}
+                   }
+                 },
+               }).callTool("memory_review_topic", args);
+               return res.text;
              } catch (e) { return JSON.stringify(topicDbMemErr(e)); }
            }
          });
@@ -22988,36 +22613,23 @@ if (toolSvc !== undefined && typeof toolSvc.register === "function") {
               else if (args && typeof args === "object") { const v = Object.values(args).find((x) => Array.isArray(x)); if (v) patches = v; }
             } catch (e) {}
             if (!Array.isArray(patches)) return JSON.stringify({ ok: false, mode: "bad-schema", wrote: 0, errors: ["参数必须是 { patches: [...] } 数组"] });
-            const r = applyPatches(patches, { allowDangling: !!(args && typeof args === "object" && !Array.isArray(args) && args.allowDangling === true), agent: (exec && exec.agent) || null });   // v2.6.4：指针闭合校验的显式逃生口 + [task-55] 调用方身份（闸1 判据）
-            // [4.5.44 修 ★误判] 「整批严格成功」与「有实际落盘」必须分开：
-            //   原文 `if (r.ok && r.wrote > 0)` 把「任一条冲突 ⇒ ok=false」升级成「整轮零落盘」，
-            //   真机实证 2026-11-27 23:14：10 条 append + 1 条 delete 全部成功落库（audit 有记录），
-            //   但因同批另有 conflict 致 ok=false ⇒ LAST_DREAM_WROTE_AT 不更新
-            //   ⇒ settleDream 判 doneOk=false ⇒ 10 个笔记主题全 compact-skip（笔记收敛被整批跳过）、
-            //     置 lastFailAt 2h 重试、overlimit-track written=0（熔断拿不到真实写入数据）。
-            //   正确语义：只要 wrote>0 就是「本轮有落盘」；ok 只用于「是否有条目失败」的措辞与后续提示。
-            //   作者在 split（L22090）/ review（L22273）路径早就单独设过时间戳，注释明写
-            //   「只拆分/只裁决的一轮也算有落盘，否则 settleDream 判失败 → 2h 重试死循环」——主路径漏了这层。
+            const allowDangling = !!(args && typeof args === "object" && !Array.isArray(args) && args.allowDangling === true);
+            const execRes = await dshCreateCore({
+              store: TOPICDB.store || null,
+              authAdapter: createHostAuth(() => ({ allowed: true, actor: "dream", role: "dream" })),
+              dreamPatchHandler: ({ patches: ps, allowDangling: ad }) => applyPatches(ps, { allowDangling: ad, agent: (exec && exec.agent) || null }),
+            }).callTool("memory_dream_patch", { patches, allowDangling });
+            let r = null;
+            try { r = JSON.parse(execRes.text); } catch { return execRes.text; }
+            // [4.5.44 修 ★误判] 只要 wrote>0 就是「本轮有落盘」
             if (Number(r && r.wrote) > 0) LAST_DREAM_WROTE_AT = Date.now();
-            // [4.5.40 修 P0-2] 记录本轮写入的主题（供 settleDream 统计 written 数）。
-            //   ⚠ 原实现读 `r.applied[i].topicId` —— **applied 是字符串数组**（`"topic:T-0390(replace 逐句 diff −3/+1)"`），
-            //     取 .topicId 恒 undefined ⇒ 100% 静默跳过。改用返回体已有的 `r.topicIds`（内部 topicHits 一直在维护）。
-            // [4.5.41 修 H-2] **删除 _compressN 采集块**：原实现把 applied 里的压缩动作总数**广播给每个写入主题**
-            //   （因 applied 不含 topicId 无法逐主题归因）⇒ 纯 append 主题也被记 replace ⇒ 本该熔断的被误清零。
-            //   现在熔断判据改为「该主题自身字数净减 ≥10%」（见 bumpOverLimitTracks），
-            //   完全不需要动作类型 ⇒ 不再采集，也不再需要 DREAM_ROUND_REPLACE。零契约风险（不动 applyDreamPatchesToDb）。
+            // [4.5.40 修 P0-2] + [4.5.41 H-2] + [4.5.44]：记录本轮写入主题（wrote>0 即记）
             try {
-              // [4.5.44 修 ★误判] 采集门同步放宽：原 `r && r.ok && r.wrote > 0` 在「部分冲突」时
-              //   连写入轨迹都丢弃 ⇒ DREAM_ROUND_WRITTEN 空 ⇒ overlimit-track 见 written=0
-              //   ⇒ 4.5.41 的熔断判据（按主题字数降幅）拿不到「本轮写过谁」⇒ 熔断实际失效。
-              //   改为只看 wrote>0：写了就算写过，与整批是否全成功无关。
               if (r && Number(r.wrote) > 0) {
                 const _ids = (Array.isArray(r.topicIds) && r.topicIds.length)
                   ? r.topicIds.map(String)
                   : (Array.isArray(r.topicId) ? r.topicId.map(String) : (r.topicId ? [String(r.topicId)] : []));
                 for (const _tid of _ids) { if (_tid) DREAM_ROUND_WRITTEN.add(_tid); }
-                // 兜底：内部返回体没给 topicIds（如 md 通道 / 老路径）时，从 applied 标签解析 `topic:<ref>`
-                //   —— applied 形如 "topic:T-0390(replace 逐句 diff −3/+1)"，正则取 T-\d+ 即可。
                 if (!DREAM_ROUND_WRITTEN.size) {
                   for (const _a of (Array.isArray(r.applied) ? r.applied : [])) {
                     const _m = /^topic:(T-\d+)/.exec(String(_a));
@@ -23026,11 +22638,6 @@ if (toolSvc !== undefined && typeof toolSvc.register === "function") {
                 }
               }
             } catch (eTR1) { /* 轨迹采集失败不影响写入 */ }
-            // [topicdb] v3.5.1（task-10 B2）→ [task-43 P3] 语义已升级：flag 开时 patch **直接写主题库**；
-            //   只有 unmapped（文件映射不到主题）/ CAS 冲突 / 库不可用 才回落 md。返回里按 channel 给不同提示：
-            //   · channel="db" ⇒ 已入库，无需同步；
-            //   · channel="md" ⇒ 本次回落 md，md 变更仍需导入/`--retrigger` 同步。
-            //   flag 关 ⇒ 不加这个键（返回逐字一致）。
             if (TOPICDB.enabled) {
               try {
                 if (r && typeof r === "object") {

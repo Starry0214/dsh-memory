@@ -57,11 +57,11 @@ async function run() {
       'T4 Issue #9：memory-core tools.mjs memory_forget 工具层传 sel.sentenceId 而非 sel.id 且 index.js 已委派');
 
     // === Issue #8: dream topic/rel edit 零半写 + 幂等检查 ===
-    // T5: 源码不再存在 whole === 0 时先 doAppend 再 deleteSentence 的半写路径
-    const hasUnsafeHalfWrite = idxSrc.includes('edit→append+delete') || /else if \(whole === 0\) \{\s*(?:\/\/[^\n]*\n\s*)*(?:let addedId|if \(newS\.trim\(\)\))/.test(idxSrc);
-    const hasSafeReject = idxSrc.includes('检测到该文本仅为 s#') && idxSrc.includes('edit→dedup-delete-old');
+    // T5: 共享 applyDbTopicPatchOp (packages/memory-core/src/tools.mjs) 已移除半写路径并接入 s#id 子串提示与 edit→dedup-delete-old，且 index.js 委派给 applyDbTopicPatchOp
+    const hasUnsafeHalfWrite = idxSrc.includes('edit→append+delete') || toolsSrc.includes('edit→append+delete') || /else if \(whole === 0\) \{\s*(?:\/\/[^\n]*\n\s*)*(?:let addedId|if \(newS\.trim\(\)\))/.test(idxSrc);
+    const hasSafeReject = toolsSrc.includes('检测到该文本仅为 s#') && toolsSrc.includes('edit→dedup-delete-old') && idxSrc.includes('applyDbTopicPatchOp(');
     ok(!hasUnsafeHalfWrite && hasSafeReject,
-      'T5 Issue #8：index.js topic:/rel: 两条 edit 分支均已移除先 append 后 delete 半写逻辑并接入子串提示与幂等删旧');
+      'T5 Issue #8：memory-core + index.js topic:/rel: edit 分支已收敛移除半写逻辑并接入子串提示与幂等删旧');
 
     // T6: 版本号三处同步
     const pkgVer = JSON.parse(fs.readFileSync(path.resolve('package.json'), 'utf8')).version;

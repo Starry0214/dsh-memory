@@ -28,7 +28,9 @@ import { pathToFileURL, fileURLToPath } from "node:url";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN = path.resolve(process.argv[2] || path.join(here, "..", "index.js"));
 const FIXTURE = path.join(here, "..", "_fixture-ctx.mjs");
+const TOOLS_CORE = path.join(path.dirname(PLUGIN), "packages", "memory-core", "src", "tools.mjs");
 const src = fs.readFileSync(PLUGIN, "utf8");
+const toolsSrc = fs.existsSync(TOOLS_CORE) ? fs.readFileSync(TOOLS_CORE, "utf8") : "";
 
 let pass = 0;
 const fails = [];
@@ -62,10 +64,10 @@ ok(/code: "DREAM_ONLY"/.test(src), "C 工具内二次身份闸");
 //   故断言改为检查动态额度结构，并保留「每轮清零」这条不变式。
 ok(/const _BASE_CAP = 2, _BURST_CAP = 4;/.test(src) && /DREAM_SPLIT_ROUND >= _roundCap/.test(src), "D 单轮上限动态（基础2/冲刺4）");
 ok(/DREAM_SPLIT_ROUND = 0;/.test(src), "D2 每轮开始清零");
-ok(/const limit9 = tier9 === "index" \? INDEX_TOPIC_CHAR_LIMIT : \(tier9 === "detail" \? DETAIL_TOPIC_CHAR_LIMIT : PROJECT_CHAR_HARD\);/.test(src), "E 按本档上限判超限");
-ok(/movedChars < minMove/.test(src) && /Math\.floor\(limit9 \* 0\.10\)/.test(src), "F 移动量 ≥ 本档上限 10%");
-ok(/code: "WOULD_EMPTY"/.test(src), "G 至少留 1 句");
-ok(/code: "TEXT_NOT_FOUND"/.test(src) && /code: "TEXT_NOT_UNIQUE"/.test(src), "H 文本精确唯一匹配");
+ok(/tierLimitForTopic\(ctx\.store, rt\)/.test(toolsSrc || src), "E 按本档上限判超限");
+ok(/movedChars < minMove/.test(toolsSrc || src) && /Math\.floor\(limit \* 0\.1\)/.test(toolsSrc || src), "F 移动量 ≥ 本档上限 10%");
+ok(/code: "WOULD_EMPTY"/.test(toolsSrc || src), "G 至少留 1 句");
+ok(/code: "TEXT_NOT_FOUND"/.test(toolsSrc || src) && /code: "TEXT_NOT_UNIQUE"/.test(toolsSrc || src), "H 文本精确唯一匹配");
 ok(/LAST_DREAM_WROTE_AT = Date\.now\(\);/.test(src) && /DREAM_SPLIT_ROUND \+= 1;/.test(src), "I 拆分成功置 LAST_DREAM_WROTE_AT");
 ok(/topicDbGraphInvalidate\(\);[\s\S]{0,200}topicDbHealthTick\(true/.test(src), "J 成功后失效图缓存");
 ok(/调 memory_split_topic\(\{ topic, name, sentence_texts, reason \}\)/.test(src) && !/建议插件 splitTopic（/.test(src), "K 任务书已改用 memory_split_topic");
@@ -81,7 +83,7 @@ ok(/调 memory_split_topic\(\{ topic, name, sentence_texts, reason \}\)/.test(sr
 // [2026-11-04 starry 裁决] 原 M 项断言「needs_review 主题拒绝（人工裁决队列）」——该硬拒已移除：
 //   needs_review 是内容质量判定（seed 名字级近重复），超限是容量问题，两者正交；真机 T-0436/T-0481 两样都占
 //   ⇒ 拆分被永久阻断、只能烂在队列里。现在放开拆分（不改语义、不丢内容），state 由 memory_review_topic 裁决。
-ok(!/code: "NEEDS_REVIEW"/.test(src) && /needs_review 是\*\*内容质量\*\*判定/.test(src), "M needs_review 主题**允许**拆分（2026-11-04 放开，原硬拒已移除）");
+ok(!/code: "NEEDS_REVIEW"/.test(src) && !/code: "NEEDS_REVIEW"/.test(toolsSrc || ""), "M needs_review 主题**允许**拆分（2026-11-04 放开，原硬拒已移除）");
 
 // ── 库层端到端（N）：隔离库真跑 splitTopic ──
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-memory-splittool-"));

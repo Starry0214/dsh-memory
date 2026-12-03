@@ -31,7 +31,9 @@ import { pathToFileURL, fileURLToPath } from "node:url";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN = path.resolve(process.argv[2] || path.join(here, "..", "index.js"));
 const FIXTURE = path.join(here, "..", "_fixture-ctx.mjs");
+const TOOLS_CORE = path.join(path.dirname(PLUGIN), "packages", "memory-core", "src", "tools.mjs");
 const src = fs.readFileSync(PLUGIN, "utf8");
+const toolsSrc = fs.existsSync(TOOLS_CORE) ? fs.readFileSync(TOOLS_CORE, "utf8") : "";
 
 let pass = 0;
 const fails = [];
@@ -58,10 +60,10 @@ ok((() => {
 })(), "B pre-execute 闸覆盖 review（与 split 同一条 if 守卫）");
 ok(/memory_review_topic 仅 dream 整合子代理可用/.test(src), "C 工具内二次身份闸 DREAM_ONLY");
 ok(/DREAM_REVIEW_ROUND >= 6/.test(src) && /DREAM_REVIEW_ROUND = 0;/.test(src), "D 单轮上限 6 且每轮清零");
-ok(/code: "MERGE_OVERFLOW"/.test(src) && /dstChars \+ addChars > limitM/.test(src), "E 容量闸按本档上限");
-ok(/code: "MERGE_APPEND_FAILED"/.test(src) && /源主题\*\*未归档\*\*/.test(src), "F append 失败即中止且不归档");
-ok(/store\.archiveTopic\(srcId, \{/.test(src) && !/store\.deleteTopic\(/.test(src), "G 归档走 archiveTopic（非物理删除）");
-ok(/have\.has\(tx\)/.test(src) && /精确文本去重/.test(src), "H 精确文本去重");
+ok(/code: "MERGE_OVERFLOW"/.test(toolsSrc || src) && /dstChars \+ addChars > limit/.test(toolsSrc || src), "E 容量闸按本档上限");
+ok(/archiveTopic\(srcId,/.test(toolsSrc || src) && /runInTransaction/.test(toolsSrc || src), "F append 原子事务失败即回滚不归档");
+ok(/archiveTopic\(srcId, \{/.test(toolsSrc || src) && !/store\.deleteTopic\(/.test(src), "G 归档走 archiveTopic（非物理删除）");
+ok(/have\.has\(tx\)/.test(toolsSrc || src) && /skippedDuplicate:/.test(toolsSrc || src), "H 精确文本去重");
 ok(/LAST_DREAM_WROTE_AT = Date\.now\(\);/.test(src) && /DREAM_REVIEW_ROUND \+= 1;/.test(src), "I 成功置 LAST_DREAM_WROTE_AT + 计数");
 ok(/## 待审队列（needs_review · 由 dream 自动裁决，不推给用户）/.test(src) && /memory_review_topic\(\{ topic, verdict:/.test(src), "J 任务书含待审队列区块 + 裁决规则");
 // [4.5.39] 改为「review 在 allow 列表内」的语义断言，不绑定顺序

@@ -110,13 +110,14 @@ for (let i = 0; i < 30; i++) store.appendSentence({ topic: TID, text: "填充句
 const f = mod.__p25SimilarSentences(store, TID, BASE, { maxScan: 20 });   // 实现有 20 句下限，取恰好 20 验证截断
 ok(!!(f && f.scanned <= 20 && f.scanned < f.total), "F 扫描上限生效（scanned ≤ maxScan < total）", f ? ("scanned=" + f.scanned + " total=" + f.total) : "null");
 
-// G 静态接线（相似度闸：拦主会话/普通子代理，放行插件子代理）
+// G 静态接线（memory_write 已收敛至 memory-core，保留 confirm 参数与工具描述；非 dream 代理在入口已被 WRITE_DREAM_ONLY 拦截转至 memory_note）
 const src = fs.readFileSync(PLUGIN, "utf8");
-ok(/const _isPluginSub = \(actor === "dream"\);/.test(src), "G1 静态：插件子代理按 actor=dream 识别（不拦）");
-ok(/if \(!_isPluginSub\) _sim = p25SimilarSentences\(store, topic, text\);/.test(src), "G2 静态：只对非插件子代理做相似度检查");
-ok(/code: "SIMILAR_EXISTS"/.test(src) && /retryWithConfirm: true/.test(src), "G3 静态：命中返回 SIMILAR_EXISTS + retryWithConfirm");
+const toolsSrc = fs.readFileSync(path.join(path.dirname(PLUGIN), "packages", "memory-core", "src", "tools.mjs"), "utf8");
+ok(/role === "dream"[\s\S]{0,120}plugin/.test(src) || /actor !== "dream"[\s\S]{0,120}"plugin"/.test(src), "G1 静态：插件子代理按 actor=dream 识别（不拦）");
+ok(/auth\.role !== "dream"/.test(toolsSrc) && /WRITE_DREAM_ONLY/.test(toolsSrc), "G2 静态：非插件子代理统一在 WRITE_DREAM_ONLY 引导至 memory_note");
+ok(/callTool\("memory_write"/.test(src) && /confirm: \{ type: "boolean"/.test(toolsSrc), "G3 静态：memory_write 已委派给 memory-core 且保留 confirm 参数");
 ok(/confirm: \{ type: "boolean"/.test(src), "G4 静态：memory_write 已暴露 confirm 参数");
-ok(/if \(_sim && _sim\.hits && _sim\.hits\.length && !_confirm\) \{[\s\S]{0,900}store\.appendSentence/.test(src), "G5 静态：拦截发生在 append **之前**（命中不落库）");
+ok(/p25SessionTopicWriteGuard\(ctx\.store, topic\)[\s\S]{0,2000}appendSentence/.test(toolsSrc), "G5 静态：守卫拦阻发生在 append **之前**（命中不落库）");
 ok(/【相似度闸】/.test(src) && /【更新优先 replace】/.test(src), "G6 静态：工具描述含「相似度闸」+「更新优先 replace」");
 
 console.log("\n" + (fails.length === 0 ? "全部通过 " + pass + "/" + pass : pass + " PASS / " + fails.length + " FAIL"));

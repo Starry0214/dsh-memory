@@ -458,6 +458,74 @@ try {
     assert.match(subRead.sentences[0].src, /:subagent$/);
     assert.match(subRead.sentences[0].text, /\[非主会话备注-dream\]:/);
   });
+
+  await runTest("T8: Batch 3 parity (dream edit exact/dedup/s#hint zero half-write & drift guard)", async () => {
+    const t3 = storeCtx.runWrite(() => {
+      const r = storeCtx.store.createTopic({ name: "Batch3 编辑与漂移守卫测试", triggers: ["b3"], actor: "dream" });
+      storeCtx.store.setState(r.id, "active", { actor: "runtime", reason: "seed" });
+      const s1 = storeCtx.store.appendSentence({ topic: r.id, text: "整句甲：端口改为 8443", src: "docs/b3.md", actor: "dream" });
+      const s2 = storeCtx.store.appendSentence({ topic: r.id, text: "整句乙：统一走 Caddy 反代", src: "docs/b3.md", actor: "dream" });
+      const sDel = storeCtx.store.appendSentence({ topic: r.id, text: "并发已删句子丙", src: "docs/b3.md", actor: "dream" });
+      const sKeep = storeCtx.store.appendSentence({ topic: r.id, text: "保留正文句子丁", src: "docs/b3.md", actor: "dream" });
+      storeCtx.store.deleteSentence(r.id, { sentenceId: sDel.sentenceId }, { actor: "dream", reason: "sim-drift" });
+      return { id: r.id, s1: s1.sentenceId, s2: s2.sentenceId, sDel: sDel.sentenceId, sKeep: sKeep.sentenceId };
+    });
+
+    const b3Core = createMemoryCore({
+      storeContext: storeCtx,
+      memoryRoot,
+      authAdapter: {
+        mode: "local",
+        async authorize() {
+          return { allowed: true, actor: "dream", role: "dream" };
+        },
+      },
+    });
+    // 1) Issue #8: substring edit rejects with s#<id> hint and performs ZERO append/delete
+    const subEditRes = parseJsonResult(
+      await b3Core.callTool(
+        "memory_dream_patch",
+        {
+          patches: [{ topic: t3.id, action: "edit", old_string: "端口改为 8443", new_string: "端口改为 9443" }],
+        }
+      )
+    );
+    assert.equal(subEditRes.ok, false);
+    assert.equal(subEditRes.code, "SENTENCE_NOT_FOUND");
+    assert.match(subEditRes.message, new RegExp(`s#${t3.s1}`));
+
+    // 2) Issue #8: editing into an already-live sentence triggers dedup-delete-old
+    const dedupEdit = parseJsonResult(
+      await b3Core.callTool(
+        "memory_dream_patch",
+        {
+          patches: [{ topic: t3.id, action: "edit", old_string: "整句甲：端口改为 8443", new_string: "整句乙：统一走 Caddy 反代" }],
+        }
+      )
+    );
+    assert.equal(dedupEdit.ok, true);
+    const liveAfterDedup = storeCtx.store.readTopic(t3.id).sentences;
+    assert.equal(liveAfterDedup.some((s) => s.id === t3.s1), false);
+    assert.equal(liveAfterDedup.some((s) => s.id === t3.s2), true);
+
+    // 3) Issue #5: resolveIdsWithDriftGuard tolerates <=20% deleted.index drift cleanly
+    const { resolveIdsWithDriftGuard } = await import("../src/tools.mjs");
+    // Construct 5-id probe where 1 (20%) is in deleted.index and 4 are live
+    const extraSents = storeCtx.runWrite(() => {
+      const ids = [t3.s2, t3.sKeep];
+      for (const tx of ["句子戊", "句子己", "句子庚"]) {
+        ids.push(storeCtx.store.appendSentence({ topic: t3.id, text: tx, src: "docs/b3.md", actor: "dream" }).sentenceId);
+      }
+      return ids;
+    });
+    const curSents = storeCtx.store.readTopic(t3.id).sentences;
+    const drOk = resolveIdsWithDriftGuard(storeCtx.store, t3.id, [...extraSents.slice(0, 4), t3.sDel], curSents);
+    assert.equal(drOk.ok, true);
+    assert.equal(drOk.skippedDriftedIds.length, 1);
+    const drUnknown = resolveIdsWithDriftGuard(storeCtx.store, t3.id, [t3.s2, 999999], curSents);
+    assert.equal(drUnknown.ok, false);
+    assert.equal(drUnknown.code, "SENTENCE_NOT_FOUND");
+  });
 } finally {
   storeCtx.close();
   fs.rmSync(tmpRoot, { recursive: true, force: true });

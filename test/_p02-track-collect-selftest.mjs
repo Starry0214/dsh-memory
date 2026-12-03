@@ -21,6 +21,8 @@ import { fileURLToPath } from "node:url";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const PLUG = path.resolve(process.argv[2] || path.join(here, "..", "index.js"));
 const src = fs.readFileSync(PLUG, "utf8");
+const toolsPath = path.join(path.dirname(PLUG), "packages", "memory-core", "src", "tools.mjs");
+const toolsSrc = fs.existsSync(toolsPath) ? fs.readFileSync(toolsPath, "utf8") : "";
 const R = { pass: 0, fail: 0 };
 const ok = (c, n, d) => { if (c) { R.pass++; console.log("PASS  " + n + (d ? "  — " + d : "")); } else { R.fail++; console.log("FAIL  " + n + (d ? "  — " + d : "")); } };
 
@@ -43,11 +45,11 @@ ok(!/_compressN/.test(collectCode), "P4 代码已删除 _compressN 动作计数�
 ok(!/DREAM_ROUND_REPLACE/.test(collectCode), "P4b 代码不再引用 DREAM_ROUND_REPLACE（H-2）");
 ok(!/DREAM_ROUND_REPLACE = new Map/.test(src), "P4c DREAM_ROUND_REPLACE 声明已整个移除（H-2）");
 ok(/lastDropRatio/.test(src), "P4d 改用字数降幅记账 lastDropRatio（H-1）");
-// applied.push 的全部格式
+// applied.push 的全部格式（含已收敛至 memory-core applyDbTopicPatchOp 的返回标记）
 const pushFmts = [...src.matchAll(/applied\.push\((.{0,120}?)\);/g)].map((m) => m[1]);
-ok(pushFmts.length >= 5, "P2a applied.push 共 " + pushFmts.length + " 处", pushFmts.length + " 处");
-const hasReplaceMark = pushFmts.some((x) => x.includes("(replace 逐句 diff"));
-const hasEditMark = pushFmts.filter((x) => x.includes("(edit")).length;
+ok(pushFmts.length >= 4, "P2a applied.push 共 " + pushFmts.length + " 处", pushFmts.length + " 处");
+const hasReplaceMark = pushFmts.some((x) => x.includes("(replace 逐句 diff")) || toolsSrc.includes("(replace 逐句 diff");
+const hasEditMark = pushFmts.filter((x) => x.includes("(edit")).length + (toolsSrc.match(/applied:\s*`\$\{label\}\(edit→/g) || []).length;
 ok(hasReplaceMark, "P2b 存在 `(replace 逐句 diff` 标记");
 ok(hasEditMark >= 2, "P2c 存在 `(edit→` 标记（" + hasEditMark + " 处）");
 
