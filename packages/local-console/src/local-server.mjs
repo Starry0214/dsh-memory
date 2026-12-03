@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
@@ -72,6 +73,10 @@ export function createLocalConsoleServer(opts = {}) {
   const host = opts.host || "127.0.0.1";
   const port = opts.port !== undefined ? Number(opts.port) : Number(process.env.LOCAL_CONSOLE_PORT || 3848);
   const log = opts.log || ((msg) => process.stderr.write(`[local-console] ${msg}\n`));
+  const authToken = String(
+    opts.authToken || process.env.LOCAL_CONSOLE_AUTH_TOKEN || crypto.randomBytes(24).toString("hex")
+  );
+  let activePort = port;
 
   let config = loadLocalConfig(paths.configPath);
   let storeCtx = null;
@@ -209,31 +214,108 @@ export function createLocalConsoleServer(opts = {}) {
   rebuildCore();
   rescheduleAutoSync();
 
+  function getAllowedSameOrigins() {
+    const p = activePort || port;
+    const set = new Set([`http://127.0.0.1:${p}`, `http://localhost:${p}`]);
+    if (host && host !== "127.0.0.1" && host !== "localhost") {
+      set.add(`http://${host}:${p}`);
+    }
+    return set;
+  }
+
+  function isTauriOrigin(origin) {
+    return origin === "tauri://localhost" || origin === "http://tauri.localhost" || origin === "https://tauri.localhost";
+  }
+
+  function isTokenValid(req) {
+    const headerTok = String(req.headers["x-local-console-token"] || "").trim();
+    const authHdr = String(req.headers.authorization || "").trim();
+    const bearerTok = authHdr.toLowerCase().startsWith("bearer ") ? authHdr.slice(7).trim() : "";
+    const candidate = headerTok || bearerTok;
+    if (!candidate) return false;
+    const a = Buffer.from(candidate, "utf8");
+    const b = Buffer.from(authToken, "utf8");
+    if (a.length !== b.length) return false;
+    return crypto.timingSafeEqual(a, b);
+  }
+
+  function checkMutationRequestSecurity(req, res) {
+    const fetchSite = String(req.headers["sec-fetch-site"] || "").trim().toLowerCase();
+    if (fetchSite && fetchSite !== "same-origin" && fetchSite !== "none") {
+      sendJson(res, 403, { ok: false, code: "FORBIDDEN_CROSS_SITE", message: "拒绝跨站写请求" });
+      return false;
+    }
+    const origin = String(req.headers.origin || "").trim();
+    if (origin && !getAllowedSameOrigins().has(origin)) {
+      sendJson(res, 403, { ok: false, code: "FORBIDDEN_ORIGIN", message: "拒绝非本机控制台来源请求" });
+      return false;
+    }
+    if (!isTokenValid(req)) {
+      sendJson(res, 401, { ok: false, code: "UNAUTHORIZED", message: "缺少或无效的本机控制台认证令牌" });
+      return false;
+    }
+    return true;
+  }
+
   const server = http.createServer(async (req, res) => {
     try {
-      res.setHeader("Access-Control-Allow-Origin", "*");
-      res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-      res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
-
       const urlObj = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
       const pathname = urlObj.pathname;
       const method = (req.method || "GET").toUpperCase();
+      const reqOrigin = String(req.headers.origin || "").trim();
+      const sameOrigins = getAllowedSameOrigins();
+      const allowOrigin =
+        reqOrigin && (sameOrigins.has(reqOrigin) || (pathname === "/api/local/overview" && isTauriOrigin(reqOrigin)))
+          ? reqOrigin
+          : "";
+
+      if (allowOrigin) {
+        res.setHeader("Access-Control-Allow-Origin", allowOrigin);
+        res.setHeader("Vary", "Origin");
+        res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+        res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Local-Console-Token");
+      }
 
       if (method === "OPTIONS") {
+        if (reqOrigin && !allowOrigin) {
+          return sendJson(res, 403, { ok: false, code: "FORBIDDEN_ORIGIN", message: "CORS 预检拒绝" });
+        }
         res.writeHead(204);
         res.end();
         return;
       }
 
       if (method === "GET" && (pathname === "/" || pathname === "/ui" || pathname === "/ui/")) {
-        const html = fs.readFileSync(UI_INDEX_PATH, "utf8");
+        const rawHtml = fs.readFileSync(UI_INDEX_PATH, "utf8");
+        const tokenMeta = `<meta name="local-console-token" content="${authToken}" />`;
+        const html = rawHtml.includes("</head>")
+          ? rawHtml.replace("</head>", `  ${tokenMeta}\n</head>`)
+          : `${tokenMeta}\n${rawHtml}`;
         res.writeHead(200, {
           "Content-Type": "text/html; charset=utf-8",
           "Content-Length": Buffer.byteLength(html),
-          "Cache-Control": "no-cache",
+          "Cache-Control": "no-store",
+          "X-Frame-Options": "DENY",
+          "Content-Security-Policy": "frame-ancestors 'none'",
+          "X-Content-Type-Options": "nosniff",
         });
         res.end(html);
         return;
+      }
+
+      if (pathname.startsWith("/api/local/") && method === "GET") {
+        const fetchSite = String(req.headers["sec-fetch-site"] || "").trim().toLowerCase();
+        const isOverviewTauri = pathname === "/api/local/overview" && reqOrigin && isTauriOrigin(reqOrigin);
+        if (!isOverviewTauri && fetchSite && fetchSite !== "same-origin" && fetchSite !== "none") {
+          return sendJson(res, 403, { ok: false, code: "FORBIDDEN_CROSS_SITE", message: "拒绝跨站读取请求" });
+        }
+        if (reqOrigin && !allowOrigin) {
+          return sendJson(res, 403, { ok: false, code: "FORBIDDEN_ORIGIN", message: "拒绝非本机控制台来源读取请求" });
+        }
+      }
+
+      if (method === "POST") {
+        if (!checkMutationRequestSecurity(req, res)) return;
       }
 
       if (method === "GET" && pathname === "/api/local/overview") {
@@ -377,12 +459,24 @@ export function createLocalConsoleServer(opts = {}) {
           contextBlocks.length ? contextBlocks.join("\n\n") : searchText.slice(0, 6000),
         ].join("\n");
 
+        const configuredMaxOut = Number(llmCfg.maxOutputTokens) || 0;
+        const reqMaxOut = Number(body.maxTokens) || 0;
+        const askMaxTokens =
+          reqMaxOut > 0
+            ? Math.max(512, Math.min(131_072, Math.round(reqMaxOut)))
+            : configuredMaxOut > 0
+              ? configuredMaxOut
+              : llmCfg.thinkingEnabled
+                ? 16384
+                : 8192;
+
         const llmResult = await callChatCompletion(
           {
             url: llmCfg.url,
             model: llmCfg.model,
             apiKey: llmCfg.apiKey,
-            maxTokens: llmCfg.thinkingEnabled ? 2800 : 1400,
+            maxTokens: askMaxTokens,
+            timeoutMs: 120000,
             thinkingEnabled: Boolean(llmCfg.thinkingEnabled),
             reasoningEffort: llmCfg.reasoningEffort || "medium",
             messages: [
@@ -597,19 +691,55 @@ export function createLocalConsoleServer(opts = {}) {
 
       if (method === "POST" && pathname === "/api/local/dream/apply") {
         const body = await readJson(req);
-        const session = body.sessionId ? dreamManager.getSession(String(body.sessionId)) : null;
-        const operations = Array.isArray(body.operations) ? body.operations : session?.plan?.operations || [];
-        const sourceNoteIds = Array.isArray(body.sourceNoteIds)
-          ? body.sourceNoteIds
-          : session?.sourceNoteIds || [];
+        const sid = String(body.sessionId || "").trim();
+        if (!sid) {
+          return sendJson(res, 400, {
+            ok: false,
+            code: "MISSING_SESSION_ID",
+            message: "缺少 sessionId，拒绝执行未绑定会话的操作清单。",
+          });
+        }
+        const session = dreamManager.getSession(sid);
+        const saved = loadLastDreamPlan(paths);
+        const serverPlan =
+          session?.plan || (saved && String(saved.sessionId || "") === sid ? saved.plan : null);
+        if (!serverPlan || !Array.isArray(serverPlan.operations)) {
+          return sendJson(res, 400, {
+            ok: false,
+            code: "PLAN_NOT_FOUND",
+            message: "未找到对应 sessionId 的已生成方案（可能已过期或被丢弃），请重新生成后再应用。",
+          });
+        }
+
+        let pickMap = null;
+        if (Array.isArray(body.selectedOpIds)) {
+          const idSet = new Set(body.selectedOpIds.map((x) => String(x)));
+          pickMap = new Map(serverPlan.operations.map((op) => [String(op.opId || ""), idSet.has(String(op.opId || ""))]));
+        } else if (Array.isArray(body.operations)) {
+          pickMap = new Map();
+          for (const clientOp of body.operations) {
+            if (clientOp && clientOp.opId) {
+              pickMap.set(String(clientOp.opId), clientOp.checked !== false);
+            }
+          }
+        }
+
+        const boundOperations = serverPlan.operations.map((op) => {
+          const checked = pickMap ? Boolean(pickMap.get(String(op.opId || ""))) : op.checked !== false;
+          return { ...op, checked };
+        });
+
         const result = await applyDreamPlan({
           paths,
+          sessionId: sid,
           enhancerMemtopicDir: resolveEnhancerMemtopicDir(paths.memtopicDir, opts.enhancerMemtopicDir),
-          operations,
-          sourceNoteIds,
-          summary: String(body.summary || session?.plan?.summary || ""),
+          operations: boundOperations,
+          sourceNoteIds: serverPlan.sourceNoteIds || session?.sourceNoteIds || [],
+          sourceNoteHashes: serverPlan.sourceNoteHashes || session?.sourceNoteHashes || {},
+          noteSnapshots: serverPlan.noteSnapshots || session?.noteSnapshots || null,
+          summary: String(serverPlan.summary || ""),
         });
-        if (result.ok) {
+        if (result.succeeded > 0) {
           resetStore();
         }
         return sendJson(res, result.ok ? 200 : 400, result);
@@ -746,9 +876,11 @@ export function createLocalConsoleServer(opts = {}) {
         server.once("error", reject);
         server.listen(port, host, () => {
           const addr = server.address();
+          const resolvedPort = typeof addr === "object" && addr ? addr.port : port;
+          activePort = resolvedPort;
           resolve({
             host: typeof addr === "object" && addr ? addr.address : host,
-            port: typeof addr === "object" && addr ? addr.port : port,
+            port: resolvedPort,
           });
         });
       });

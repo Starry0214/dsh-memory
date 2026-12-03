@@ -39,6 +39,7 @@ export function defaultLocalConfig() {
         thinkingEnabled: false,
         reasoningEffort: "medium",
         contextWindow: 128000,
+        maxOutputTokens: 0,
       },
     },
     dream: {
@@ -109,6 +110,11 @@ function deepMergeConfig(base, patch) {
       8192,
       Math.min(2_000_000, Number(out.enhancers.assistantLlm.contextWindow) || 128_000)
     );
+    const rawMaxOut = Number(
+      pLlm.maxOutputTokens !== undefined ? pLlm.maxOutputTokens : bLlm.maxOutputTokens
+    );
+    out.enhancers.assistantLlm.maxOutputTokens =
+      Number.isFinite(rawMaxOut) && rawMaxOut > 0 ? Math.max(512, Math.min(131_072, Math.round(rawMaxOut))) : 0;
   }
 
   const bDream = b.dream && typeof b.dream === "object" ? b.dream : {};
@@ -186,6 +192,7 @@ export function maskConfigForUi(cfg) {
         thinkingEnabled: Boolean(c.enhancers.assistantLlm?.thinkingEnabled),
         reasoningEffort: c.enhancers.assistantLlm?.reasoningEffort || "medium",
         contextWindow: Number(c.enhancers.assistantLlm?.contextWindow) || 128000,
+        maxOutputTokens: Number(c.enhancers.assistantLlm?.maxOutputTokens) || 0,
       },
     },
     dream: {
