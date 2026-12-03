@@ -698,6 +698,68 @@ try {
       storeCtx.close();
     }
   });
+
+  await runTest("T11: applyDreamPlan create succeeds for active/draft and gray-zone confirm without actor:dream setState error", async () => {
+    const applyCreateRes = await fetch(`${localUrl}/api/local/dream/apply`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        operations: [
+          {
+            opId: "op-create-active",
+            type: "create",
+            name: "半自动 Dream 新建主题验收",
+            triggers: ["Dream新建主题"],
+            text: "- 第一条长期结论\n- 第二条长期结论",
+            checked: true,
+            reason: "测试新建主题默认为 active",
+          },
+          {
+            opId: "op-create-draft",
+            type: "create",
+            name: "离线草稿策略验证",
+            triggers: ["离线草稿策略"],
+            text: "仅保存为 draft 的结论。",
+            targetState: "draft",
+            checked: true,
+            reason: "测试显式保留 draft",
+          },
+          {
+            opId: "op-create-gray",
+            type: "create",
+            name: "独立式本地桌面控制台验证",
+            triggers: ["控制台桌面核验"],
+            text: "灰区确认后建为 draft 并正常落盘句子。",
+            checked: true,
+            reason: "测试灰区 confirm:true 建主题",
+          },
+        ],
+      }),
+    }).then((r) => r.json());
+
+    assert.equal(applyCreateRes.ok, true);
+    assert.equal(applyCreateRes.succeeded, 3);
+    assert.equal(applyCreateRes.failed, 0);
+
+    const activeItem = applyCreateRes.results.find((r) => r.opId === "op-create-active");
+    const draftItem = applyCreateRes.results.find((r) => r.opId === "op-create-draft");
+    const grayItem = applyCreateRes.results.find((r) => r.opId === "op-create-gray");
+    assert.ok(activeItem?.ok && activeItem.topicId);
+    assert.ok(draftItem?.ok && draftItem.topicId);
+    assert.ok(grayItem?.ok && grayItem.topicId);
+
+    const activeTopic = await fetch(`${localUrl}/api/local/topic/${encodeURIComponent(activeItem.topicId)}`).then((r) => r.json());
+    assert.equal(activeTopic.topic.state, "active");
+    assert.equal(activeTopic.sentences.length, 2);
+
+    const draftTopic = await fetch(`${localUrl}/api/local/topic/${encodeURIComponent(draftItem.topicId)}`).then((r) => r.json());
+    assert.equal(draftTopic.topic.state, "draft");
+    assert.equal(draftTopic.sentences.length, 1);
+
+    const grayTopic = await fetch(`${localUrl}/api/local/topic/${encodeURIComponent(grayItem.topicId)}`).then((r) => r.json());
+    assert.equal(grayTopic.topic.state, "draft");
+    assert.equal(grayTopic.sentences.length, 1);
+  });
 } finally {
   await localApp.close();
   await cloudApp.close();

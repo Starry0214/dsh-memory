@@ -1062,12 +1062,20 @@ export async function applyDreamPlan({
             .map((l) => l.replace(/^\s*-\s+/, "").trim())
             .filter(Boolean);
           if (!name || !lines.length) throw new Error("create 缺少新主题名或句子");
+          const desiredState = op.targetState === "draft" ? "draft" : "active";
           const created = writeStoreCtx.runWrite(() => {
-            const cr = writeStoreCtx.store.createTopic({ name, triggers, actor: "dream" });
-            writeStoreCtx.store.setState(cr.id, op.targetState === "draft" ? "draft" : "active", {
-              actor: "dream",
-              reason: op.reason || "local-console semi-auto dream",
-            });
+            // Confirm gray-zone creation since user explicitly reviewed & clicked "Confirm Apply";
+            // createTopic records actor:"dream" in audit, and active promotion uses actor:"user" (decision 15/17).
+            const cr = writeStoreCtx.store.createTopic({ name, triggers, actor: "dream", confirm: true });
+            if (!cr?.id) {
+              throw new Error(cr?.reason || `创建主题「${name}」未返回有效 ID`);
+            }
+            if (cr.how === "created" && cr.zone !== "gray" && desiredState !== cr.state) {
+              writeStoreCtx.store.setState(cr.id, desiredState, {
+                actor: "user",
+                reason: op.reason || "local-console semi-auto dream",
+              });
+            }
             for (const line of lines) {
               writeStoreCtx.store.appendSentence({
                 topic: cr.id,
@@ -1076,11 +1084,14 @@ export async function applyDreamPlan({
                 actor: "dream",
               });
             }
-            return cr;
+            return {
+              ...cr,
+              finalState: cr.zone === "gray" ? cr.state : cr.how === "created" ? desiredState : cr.state,
+            };
           });
           item.ok = true;
           item.topicId = created.id;
-          item.detail = `新建 ${created.id}「${name}」（写入 ${lines.length} 句）`;
+          item.detail = `新建 ${created.id}「${name}」（${created.finalState}，写入 ${lines.length} 句）`;
         } else if (op.type === "append") {
           const out = await dreamCore.callTool("memory_write", {
             topic: op.topicId,
