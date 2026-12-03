@@ -75,6 +75,7 @@ async function run() {
 
     // T6: index.js 集成挂点与版本号三处同步检查
     const idxSrc = fs.readFileSync(path.resolve('index.js'), 'utf8');
+    const toolsSrc = fs.readFileSync(path.resolve('packages/memory-core/src/tools.mjs'), 'utf8');
     const pkgVer = JSON.parse(fs.readFileSync(path.resolve('package.json'), 'utf8')).version;
     const txtVer = fs.readFileSync(path.resolve('version.txt'), 'utf8').trim();
     ok(idxSrc.includes('import * as dreamPendingInstr from "./src/dream-pending-instructions.js";')
@@ -92,10 +93,11 @@ async function run() {
 
     // T8 (P1-a + P1-c): memory_note description & AGENTS.template.md 含用法说明；主会话鉴权与 prompt 防越权提示到位
     const agTpl = fs.readFileSync(path.resolve('AGENTS.template.md'), 'utf8');
-    ok(idxSrc.includes('请以 `@dream: 对 T-xxxx 执行…`')
+    ok(toolsSrc.includes('请以 `@dream: 对 T-xxxx 执行…`')
         && agTpl.includes('@dream: 对 T-0794 执行旧口径整句替换')
-        && idxSrc.includes('if (_isTopForNote && dreamPendingInstr.isPendingDreamInstruction(text))')
-        && idxSrc.includes('if (_isTopForNote && dreamPendingInstr.isPendingDreamInstruction(body))')
+        && toolsSrc.includes('if (isTopLevel && pendingInstructions.isPendingDreamInstruction(text))')
+        && toolsSrc.includes('if (isTopLevel && pendingInstructions.isPendingDreamInstruction(body))')
+        && idxSrc.includes('.callTool("memory_note"')
         && pb.block.includes('来源=主会话笔记') && pb.block.includes('严禁越权或盲目删改'),
       'T8 P1-a/P1-c：可发现性文档、仅主会话入队闸与任务书防越权标注全部到位');
 
@@ -145,7 +147,7 @@ async function run() {
         ], 'T-0888');
         const pendSub = q.listPendingInstructions(fxSub.store, { status: 'pending' });
         ok(!q.isPendingDreamInstruction(sanitized) && prom1.length === 0 && pendSub.length === 0
-            && idxSrc.includes('sanitizeSubagentInstructionText(text)') && idxSrc.includes('":subagent"'),
+            && toolsSrc.includes('sanitizeSubagentInstructionText(text)') && toolsSrc.includes(':subagent'),
           'T10b P1-c：子代理来源句经 sanitize 与 note-compact 升格后 pending 严格保持 0', `prom=${prom1.length}`);
       } finally {
         fxSub.cleanup();

@@ -115,13 +115,14 @@ async function run() {
         && !plugin.__conflictMarkRe.test('请更新到新版插件'),
       'T6 CONFLICT_MARK_RE 覆盖改版/新接口/新版接口且过滤「新版 skill/插件」非冲突噪声');
 
-    // T7: index.js 全链路剥离挂点 + 版本号三处同步检查
+    // T7: index.js + memory-core 全链路剥离挂点 + 版本号三处同步检查
     const idxSrc = fs.readFileSync(path.resolve('index.js'), 'utf8');
+    const toolsSrc = fs.readFileSync(path.resolve('packages/memory-core/src/tools.mjs'), 'utf8');
     const pkgVer = JSON.parse(fs.readFileSync(path.resolve('package.json'), 'utf8')).version;
     const txtVer = fs.readFileSync(path.resolve('version.txt'), 'utf8').trim();
     ok(idxSrc.includes('const stripAll = (x) => stripMemoryLineDecorations(x);')
         && idxSrc.includes('oldText: stripMemoryLineDecorations(a.old_text)')
-        && idxSrc.includes('sel.text = stripMemoryLineDecorations(a.text);')
+        && toolsSrc.includes('sel.text = stripMemoryLineDecorations(a.text);')
         && idxSrc.includes('const oldS = stripMemoryLineDecorations(v.old_string);')
         && Boolean(txtVer) && idxSrc.includes(`const PLUGIN_VERSION = "${txtVer}";`)
         && pkgVer === txtVer,

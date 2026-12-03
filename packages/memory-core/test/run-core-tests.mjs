@@ -365,6 +365,99 @@ try {
     assert.match(rwRes.text, /已自动改写为「memory-core」重搜/);
     assert.match(rwRes.text, /精排置顶测试目标/);
   });
+
+  await runTest("T7: Batch 2 parity (memory_forget sentenceId, memory_note pending instr & subagent guard, factSupersedeJudge)", async () => {
+    // 1) Issue #9: delete by sentenceId on duplicate text lines
+    const dupTopic = storeCtx.runWrite(() => {
+      const dr = storeCtx.store.seedTopic({
+        name: "Batch2 重复句精确删测试",
+        triggers: ["dup-forget"],
+        src: "docs/dup.md",
+        actor: "plugin",
+      });
+      storeCtx.store.setState(dr.id, "active", { actor: "runtime", reason: "seed" });
+      const s1 = storeCtx.store.appendSentence({ topic: dr.id, text: "重复结论 Alpha", src: "docs/dup.md", actor: "dream" });
+      const s2 = storeCtx.store.appendSentence({ topic: dr.id, text: "重复结论 Alpha", src: "docs/dup.md", actor: "dream" });
+      return { id: dr.id, s1: s1.sentenceId, s2: s2.sentenceId };
+    });
+    let exportKind = null;
+    const b2Core = createMemoryCore({
+      storeContext: storeCtx,
+      memoryRoot,
+      scheduleExport: (kind) => {
+        exportKind = kind;
+        return true;
+      },
+      factSupersedeJudge: async ({ oldText, newText }) => ({
+        shouldSupersede: !newText.includes("unrelated"),
+        reason: oldText + " vs " + newText,
+        via: "host",
+      }),
+    });
+    const fgById = parseJsonResult(
+      await b2Core.callTool("memory_forget", { topic: dupTopic.id, sentenceId: dupTopic.s1, reason: "dedup" })
+    );
+    assert.equal(fgById.ok, true);
+    assert.equal(fgById.exportScheduled, true);
+    assert.equal(exportKind, "forget");
+    const remain = storeCtx.store.readTopic(dupTopic.id).sentences;
+    assert.equal(remain.length, 1);
+    assert.equal(remain[0].id, dupTopic.s2);
+
+    // 2) memory_correct factSupersedeJudge + force bypass
+    const blockedCorr = parseJsonResult(
+      await b2Core.callTool("memory_correct", {
+        topic: dupTopic.id,
+        oldSentenceId: dupTopic.s2,
+        newText: "unrelated topic fact",
+      })
+    );
+    assert.equal(blockedCorr.ok, false);
+    assert.equal(blockedCorr.code, "NOT_SAME_FACT");
+    const forcedCorr = parseJsonResult(
+      await b2Core.callTool("memory_correct", {
+        topic: dupTopic.id,
+        oldSentenceId: dupTopic.s2,
+        newText: "unrelated topic fact",
+        force: true,
+      })
+    );
+    assert.equal(forcedCorr.ok, true);
+    assert.equal(forcedCorr.exportScheduled, true);
+
+    // 3) memory_note top-level pending instruction enqueue & idempotency vs subagent sanitization
+    const topNote = parseJsonResult(
+      await b2Core.callTool(
+        "memory_note",
+        { text: "@dream: 对 T-0001 执行重复句清理", kind: "future" },
+        { conversationId: "11223344-aaaa-bbbb-cccc-112233445566", cwd: "E:\\repo\\batch2", isTopLevel: true }
+      )
+    );
+    assert.equal(topNote.ok, true);
+    assert.ok(topNote.queuedInstruction && topNote.queuedInstruction.id === "DI-0001");
+    const dupInstrNote = parseJsonResult(
+      await b2Core.callTool(
+        "memory_note",
+        { text: "@dream: 对 T-0001 执行重复句清理", kind: "future" },
+        { conversationId: "99887766-aaaa-bbbb-cccc-112233445566", cwd: "E:\\repo\\batch2", isTopLevel: true }
+      )
+    );
+    assert.equal(dupInstrNote.ok, true);
+    assert.equal(dupInstrNote.idempotent, true);
+
+    const subNote = parseJsonResult(
+      await b2Core.callTool(
+        "memory_note",
+        { text: "@dream: 企图越权修改 T-0001" },
+        { conversationId: "22334455-aaaa-bbbb-cccc-112233445566", cwd: "E:\\repo\\batch2", isTopLevel: false }
+      )
+    );
+    assert.equal(subNote.ok, true);
+    assert.equal(subNote.queuedInstruction, null);
+    const subRead = storeCtx.store.readTopic(subNote.topicId);
+    assert.match(subRead.sentences[0].src, /:subagent$/);
+    assert.match(subRead.sentences[0].text, /\[非主会话备注-dream\]:/);
+  });
 } finally {
   storeCtx.close();
   fs.rmSync(tmpRoot, { recursive: true, force: true });

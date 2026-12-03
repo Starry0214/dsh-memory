@@ -18,7 +18,9 @@ import { pathToFileURL, fileURLToPath } from "node:url";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN = path.resolve(process.argv[2] || path.join(here, "..", "index.js"));
 const FIXTURE = path.join(here, "..", "_fixture-ctx.mjs");
+const TOOLS_CORE = path.join(path.dirname(PLUGIN), "packages", "memory-core", "src", "tools.mjs");
 const src = fs.readFileSync(PLUGIN, "utf8");
+const toolsSrc = fs.existsSync(TOOLS_CORE) ? fs.readFileSync(TOOLS_CORE, "utf8") : "";
 
 let pass = 0;
 const fails = [];
@@ -36,23 +38,24 @@ async function waitFor(fn, ms, step) {
 // ── A 静态 ──
 ok(/name: "memory_note"/.test(src), "A1 工具已注册");
 ok(/kind: \{ type: "string", enum: \["quote", "question", "observation", "future", "literal"\]/.test(src), "A2 kind 五分类");
-// [2026-11-05 starry「note 记录应尽量强制」] 文案改为「默认动作 + 必记五类 + 宁可多记」
-ok(/\*\*必记五类（遇到就记，不要挑）\*\*/.test(src) && /\*\*不记\*\*/.test(src), "A3 描述含正反两类引导（必记五类 / 不记）");
-ok(/append-only，永不覆盖、不进上下文/.test(src), "A4 描述点明 append-only / 不覆盖 / 不进上下文");
-ok(/默认动作】只要「三个月后可能还有用」就记一笔/.test(src), "A3b 描述写明「默认动作，不要先判断值不值得」");
-ok(/\*\*宁可多记\*\*：同内容重复追加会被自动跳过/.test(src), "A3c 描述写明「宁可多记，去重是工具的活」");
-ok(/const name = "笔记·" \+ wsKey \+ "\/" \+ sid8;/.test(src), "A5 主题命名 笔记·<wsKey>/<sid8>");
-ok(/store\.seedTopic\(\{ name: name, triggers: \[sid8, wsKey\]/.test(src), "A6 建主题走 seedTopic（createTopic 会被禁建区拦，P2.5 同坑）");
-ok(/const dup = cur\.find\(\(s\) => \{ const tx = String\(\(s && s\.text\) \|\| ""\); return !isNotePointerText\(tx\) && tx\.trim\(\)\.endsWith\(text\); \}\)/.test(src), "A7 同内容去重（4.5.2：指针行不参与后缀判等）");
-ok(/text\.length > 2000/.test(src), "A8 单条上限 2000 字");
+// [2026-11-05 starry「note 记录应尽量强制」] description 与核心逻辑已收敛至 packages/memory-core/src/tools.mjs
+const noteDefSrc = toolsSrc || src;
+ok(/\*\*必记五类（遇到就记，不要挑）\*\*/.test(noteDefSrc) && /\*\*不记\*\*/.test(noteDefSrc), "A3 描述含正反两类引导（必记五类 / 不记）");
+ok(/append-only，永不覆盖、不进上下文/.test(noteDefSrc), "A4 描述点明 append-only / 不覆盖 / 不进上下文");
+ok(/默认动作】只要「三个月后可能还有用」就记一笔/.test(noteDefSrc), "A3b 描述写明「默认动作，不要先判断值不值得」");
+ok(/\*\*宁可多记\*\*：同内容重复追加会被自动跳过/.test(noteDefSrc), "A3c 描述写明「宁可多记，去重是工具的活」");
+ok(/const topicName = `笔记·\$\{wsKey\}\/\$\{sid8\}`;/.test(noteDefSrc), "A5 主题命名 笔记·<wsKey>/<sid8>");
+ok(/ctx\.store\.seedTopic\(\{\s*name: topicName,\s*triggers: \[sid8, wsKey\]/.test(noteDefSrc), "A6 建主题走 seedTopic（createTopic 会被禁建区拦，P2.5 同坑）");
+ok(/const dup = cur\.find\(\(s\) => \{\s*const tx = String\(\(s && s\.text\) \|\| ""\);\s*return !isNotePointerText\(tx\) && tx\.trim\(\)\.endsWith\(text\);\s*\}\);/.test(noteDefSrc), "A7 同内容去重（4.5.2：指针行不参与后缀判等）");
+ok(/text\.length > 2000/.test(noteDefSrc), "A8 单条上限 2000 字");
 // [4.5.18] rc.2「队友即子代理」：闸门改为「只拒插件自己的子代理」（registry + label 双判据），
 //   普通子代理/队友放行；常量 NOTE_FROM_SUBAGENTS 为 kill-switch（false ⇒ 回旧行为：子代理全拒）。
 ok(/code: "SUBAGENT_SKIP"/.test(src), "A9 有子代理闸门（SUBAGENT_SKIP）");
 ok(/const NOTE_FROM_SUBAGENTS = true;/.test(src) && /isPluginSubagent\(_noteSid\)/.test(src) && /_noteBlocked = !!ag && !_isTopForNote/.test(src),
   "A10 闸门改为「只拒插件子代理」（复用 isPluginSubagent + kill-switch 常量）");
 // [4.5.17 检索积极性] note 返回挂 search 提示：利用 note 高频通道反向驱动检索（写前先查重）
-ok(/先 memory_search\(\\"<关键词>\\"\) 查是否已有/.test(src), "A11 成功返回挂 search 提示（写前先查重）");
-ok(/同内容已存在，未重复追加。可直接复用该句；想找相关旧结论时用 memory_search/.test(src), "A12 重复返回也挂 search 提示");
+ok(/先 memory_search\(\\"<关键词>\\"\) 查是否已有/.test(noteDefSrc), "A11 成功返回挂 search 提示（写前先查重）");
+ok(/同内容已存在，未重复追加。可直接复用该句；想找相关旧结论时用 memory_search/.test(noteDefSrc), "A12 重复返回也挂 search 提示");
 
 // ── B 注入引导 ──
 ok(/memory_note 记一笔/.test(src), "B1 读取纪律注入含 memory_note 引导");

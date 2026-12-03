@@ -352,7 +352,8 @@ import {
   topicDbRenderSearch as coreTopicDbRenderSearch,
   topicDbRenderSearchAsync as coreTopicDbRenderSearchAsync,
 } from "./packages/memory-core/src/search.mjs";
-import { createMemoryCore } from "./packages/memory-core/src/tools.mjs";
+import { createMemoryCore, TOOL_DEFINITIONS as CORE_TOOL_DEFS, resolveOldSentenceText as coreResolveOldSentenceText } from "./packages/memory-core/src/tools.mjs";
+import { createHostAuth } from "./packages/memory-core/src/auth.mjs";
 // v2.0.9(M3): zstd 能力守卫——Node<22.17 无 zlib.zstdDecompressSync，消息流提取必失败，
 // silent 模式会走 skippedNoFlow 照常消号=批量静默丢失；探测失败则 silent 强制降级 remind（只提醒不消号）。
 const ZSTD_OK = typeof zlib.zstdDecompressSync === "function";
@@ -14909,12 +14910,14 @@ function dshCoreStoreContext(store) {
     readonly: false,
     schemaMismatch: false,
     normalizeName: normFn,
+    assertWritable: () => {},
     runWrite: (fn) => (typeof store.runInTransaction === "function" ? store.runInTransaction(fn) : fn()),
   };
 }
 function dshCreateCore({
   store = null,
   memoryTopicDbEnabled = !!(TOPICDB && TOPICDB.enabled),
+  authAdapter = null,
   isDreamActive,
   fallbackSearch,
   sizePreviewHandler,
@@ -14922,6 +14925,8 @@ function dshCreateCore({
   semanticProvider,
   rerankProvider,
   zeroHitRewriteProvider,
+  factSupersedeJudge = null,
+  scheduleExport = null,
   onMetric,
   onHitRenew,
 } = {}) {
@@ -14932,6 +14937,7 @@ function dshCreateCore({
     readonly: false,
     memoryTopicDbEnabled,
     storeContext: store ? dshCoreStoreContext(store) : null,
+    ...(authAdapter ? { authAdapter } : {}),
     isDreamActive,
     fallbackSearch,
     sizePreviewHandler,
@@ -14939,6 +14945,8 @@ function dshCreateCore({
     semanticProvider,
     rerankProvider,
     zeroHitRewriteProvider,
+    factSupersedeJudge,
+    scheduleExport,
     onMetric,
     onHitRenew: onHitRenew || ((why, count) => {
       if (count) { try { monitorEvent("intent", "hit-renew " + String(why || "") + " n=" + count); } catch { /* noop */ } }
@@ -15260,87 +15268,39 @@ function topicDbRegisterTools(toolSvc, deps = {}) {
     async execute(args) {
       const store = await readStore();
       if (!store) return topicDbUnavailable();
-      try {
-        const a = (args && typeof args === "object") ? args : {};
-        const sel = {};
-        if (a.sentenceId != null) sel.sentenceId = Number(a.sentenceId);
-        if (typeof a.text === "string" && a.text.trim()) sel.text = stripMemoryLineDecorations(a.text);
-        const r = store.deleteSentence(a.topic, sel, { actor: "runtime", reason: typeof a.reason === "string" ? a.reason : "user-forget" });
-        let exportScheduled = false;
-        try { exportScheduled = topicDbScheduleAutoExport("forget") === true; } catch (eX) { }
-        return JSON.stringify({ ok: true, result: r, exportScheduled });
-      } catch (e) { return JSON.stringify(Object.assign(topicDbMemErr(e), { ok: false })); }
+      const res = await dshCreateCore({
+        store,
+        scheduleExport: () => { try { return topicDbScheduleAutoExport("forget") === true; } catch { return false; } },
+      }).callTool("memory_forget", args);
+      return res.text;
     },
   });
   return true;
 }
 
 // [topicdb] 暴露给回归脚本（与 __maintenanceInjectReminder 同款做法：行为断言必须能直调）
-// [4.5.47] memory_correct 旧句原文解析（优先用公开 readTopic API；仅在 ④开启且未 force 时调用，关闭时零查询开销）
-function resolveOldSentenceText(store, topic, oldSentenceId, oldText) {
-  try {
-    if (typeof oldText === "string" && oldText.trim()) return stripMemoryLineDecorations(oldText);
-    if (oldSentenceId == null) return "";
-    if (store && typeof store.readTopic === "function") {
-      const rt = store.readTopic(topic);
-      const live = (rt && Array.isArray(rt.sentences)) ? rt.sentences : [];
-      const hit = live.find((r) => r && r.id === Number(oldSentenceId));
-      if (hit) return String(hit.text || "");
-    }
-    return "";
-  } catch { return ""; }
-}
+// [4.5.47] memory_correct 旧句原文解析（已收敛至 packages/memory-core/src/tools.mjs）
+const resolveOldSentenceText = coreResolveOldSentenceText;
 
 // [4.5.47] memory_correct 主执行函数（独立抽离便于真生产代码单测；C1 关闭零开销 / C2 失败放行 / C3 3s超时上限 / C4 force逃生门）
 const MAINT_SUPERSEDE_TIMEOUT_MS = 3000;
+function dshFactSupersedeJudge(maintCfg, deps) {
+  if (!(maintCfg && maintCfg.enabled === true)) return null;
+  return ({ oldText, newText }) => {
+    const effCfg = {
+      ...maintCfg,
+      timeoutMs: Math.min(Number(maintCfg.timeoutMs) || MAINT_SUPERSEDE_TIMEOUT_MS, MAINT_SUPERSEDE_TIMEOUT_MS),
+    };
+    return cloudLlm.judgeFactSupersedeViaHost(deps || HOST_AI_DEPS(), effCfg, { oldText, newText });
+  };
+}
 async function executeMemoryCorrect(store, args, opts = {}) {
-  try {
-    const a = (args && typeof args === "object") ? args : {};
-    const maintCfg = opts.maintCfg;
-    let guard = { shouldSupersede: true, reason: "", via: "disabled" };
-    let oldTextResolved = "";
-    if (maintCfg && maintCfg.enabled === true && a.force !== true) {
-      oldTextResolved = resolveOldSentenceText(store, a.topic, a.oldSentenceId, a.oldText);
-      const newText = String(a.newText || "");
-      if (oldTextResolved && newText) {
-        const effCfg = {
-          ...maintCfg,
-          timeoutMs: Math.min(Number(maintCfg.timeoutMs) || MAINT_SUPERSEDE_TIMEOUT_MS, MAINT_SUPERSEDE_TIMEOUT_MS),
-        };
-        try {
-          guard = await cloudLlm.judgeFactSupersedeViaHost(opts.deps || HOST_AI_DEPS(), effCfg, {
-            oldText: oldTextResolved,
-            newText,
-          });
-        } catch {
-          guard = { shouldSupersede: true, reason: "", via: "error" };
-        }
-      }
-    }
-    if (guard && guard.via === "host" && guard.shouldSupersede === false) {
-      return JSON.stringify({
-        ok: false,
-        code: "NOT_SAME_FACT",
-        reason: guard.reason || "",
-        hint: "④后台维护模型判定这不是同一事实的更新。若确认要覆盖，请带 force:true 重试。",
-        oldText: oldTextResolved,
-        newText: String(a.newText || ""),
-      });
-    }
-    const r = store.supersedeSentence({
-      topic: a.topic,
-      oldSentenceId: a.oldSentenceId != null ? Number(a.oldSentenceId) : null,
-      oldText: typeof a.oldText === "string" ? a.oldText : null,
-      newText: a.newText,
-      reason: typeof a.reason === "string" ? a.reason : "user-correct",
-      actor: "runtime",
-    });
-    let exportScheduled = false;
-    try { exportScheduled = typeof opts.scheduleExport === "function" ? opts.scheduleExport() === true : false; } catch { }
-    return JSON.stringify({ ok: true, ...r, exportScheduled });
-  } catch (e) {
-    return JSON.stringify(Object.assign(topicDbMemErr(e), { ok: false }));
-  }
+  const res = await dshCreateCore({
+    store,
+    factSupersedeJudge: dshFactSupersedeJudge(opts.maintCfg, opts.deps),
+    scheduleExport: opts.scheduleExport,
+  }).callTool("memory_correct", args);
+  return res.text;
 }
 
 export { executeMemoryCorrect as __executeMemoryCorrect, resolveOldSentenceText as __resolveOldSentenceText };
@@ -22907,16 +22867,10 @@ compatOn(ctx, "session/event", (session, event) => {
      //   （P2.5 建日期主题踩过同一个坑，见 9250 行注释）。
      if (toolSvc !== undefined && typeof toolSvc.register === "function") {
        try {
+         const coreNoteDef = CORE_TOOL_DEFS.find((d) => d.name === "memory_note") || {};
          compatTool(toolSvc, {
            name: "memory_note",
-           description: "【会话笔记·默认动作】只要「三个月后可能还有用」就记一笔，**不要先判断值不值得**——"
-             + "这是唯一的会话级暂存区（append-only，永不覆盖、不进上下文）。"
-             + "**必记五类（遇到就记，不要挑）**：① 用户原话/口径（verbatim 逐字，不要改写）② 未解问题（发现了但本轮不处理）"
-             + "③ 跨项目观察（「X 项目也这么干过」）④ 给未来自己的上下文（几周后才重要）⑤ 精确字面量（端口/路径/命令/ID/文号）。"
-             + "**不记**：任务内的普通进展、临时变量名、可从代码/日志直接查到的东西。"
-             + "**宁可多记**：同内容重复追加会被自动跳过（不报错）——去重是工具的活，不是你的负担。"
-             + "dream 整合时会读本会话笔记并提炼进长期记忆库；提炼完成后由插件**收敛**（旧句压缩成一条指针行，笔记正文仍 append-only，你不需要也不要自己标 marker）。"
-             + "【待 dream 执行指令语法】主会话如需排队让 dream 后台执行长期库改动（如改口径/去重/拆主题），请以 `@dream: 对 T-xxxx 执行…` 或 `【待 dream 执行·T-xxxx】…` 开头写入（仅主会话入队持久化并要求 dream 回执，普通子代理/引用句不触发）。",
+           description: coreNoteDef.description || "【会话笔记·默认动作】记一笔 append-only 会话暂存（≤2000 字）",
            parameters: {
              type: "object",
              properties: {
@@ -22930,109 +22884,58 @@ compatOn(ctx, "session/event", (session, event) => {
              try {
                const store = TOPICDB.store;
                if (!store || typeof store.seedTopic !== "function") return topicDbUnavailable();
-               const a = (args && typeof args === "object") ? args : {};
-               const text = String(a.text || "").trim();
-               if (!text) return JSON.stringify({ ok: false, code: "BAD_ARG", message: "text 必填" });
-               if (text.length > 2000) return JSON.stringify({ ok: false, code: "TOO_LONG", message: "单条 note 上限 2000 字（当前 " + text.length + "）；长内容请拆条或写进正式主题" });
                const ag = exec && exec.agent;
                const _noteSid = String((ag && ag.session && ag.session.id) || "");
-               // ═══ [4.5.18] rc.2「队友即子代理」：旧闸「非顶层即拒」会把 rc.2 队友一并拒掉 ═══
-               // 旧口径（对齐 MiMo 2026-11-05）：notes 是主 agent 唯一暂存区，子代理用 final report 回传。
-               //   —— 当时 teammate 是**独立顶层会话**（origin≠subagent），所以不受闸影响；
-               //   rc.2 起 teammate 就是子代理（header.origin=subagent）⇒ 旧闸会误伤。
-               // 新口径：只拒**插件自己 spawn 的子代理**（registry + label 前缀双判据），普通子代理/队友放行。
-               //   ★ 本闸 ≠ 提醒类别闸（hintKindOf 仍只给 top 发 A 类提醒）——两者口径刻意不同，勿混改。
-               // 回滚：NOTE_FROM_SUBAGENTS=false 即回旧行为（常量 kill-switch，非配置项）。
+               // ═══ [4.5.18] rc.2「队友即子代理」：只拒插件自己 spawn 的子代理，普通子代理/队友放行 ═══
                const _hdrForNote = (ag && ((ag.session && ag.session.header) || ag.header)) || {};
                const _isTopForNote = (_hdrForNote.origin === "subagent")
-                 ? false   // 显式 subagent 标记优先（宿主 session.header.origin；兼容测试/旧形态 agent.header）
+                 ? false
                  : ((typeof isTopLevelSession === "function") ? isTopLevelSession(ag) : true);
                const _isPluginSpawn = isPluginSubagent(_noteSid)
                  || /^dsh-memory-/.test(String((ag && ag.options && ag.options.label) || ""));
                const _noteBlocked = !!ag && !_isTopForNote && (
-                 !NOTE_FROM_SUBAGENTS          // kill-switch 关闭 ⇒ 旧行为：子代理全拒
-                 || !_noteSid                  // 空 sid：无法判定 ⇒ 保守拒（防插件子代理漏拒）
-                 || _isPluginSpawn             // 插件自己的子代理：永远拒
+                 !NOTE_FROM_SUBAGENTS
+                 || !_noteSid
+                 || _isPluginSpawn
                );
-               if (_noteBlocked) {
-                 return JSON.stringify({
-                   ok: false, code: "SUBAGENT_SKIP",
-                   message: "插件子代理不写会话笔记（对齐 MiMo）：把值得沉淀的发现写进你的最终报告（Findings worth promoting 那类字段），由主会话决定是否 memory_note"
-                 });
-               }
-               try { if (!_isTopForNote && NOTE_FROM_SUBAGENTS) monitorEvent("note", "from-subagent sid8=" + _noteSid.slice(0, 8)); } catch (eNS) {}
-               const sid = String((ag && ag.session && ag.session.id) || "");
-               // [审计 F1 修复 2026-11-04] 宿主 Agent **只有 `agent.session.header.cwd`**（审计实测宿主 asar：
-               //   `agent.session.header.cwd` 6 处 / `agent.header` 0 处 / `agent.cwd` 0 处）。
-               //   原写法 `ag.header.cwd || ag.cwd` 恒空 ⇒ 真机必回 NO_CWD，notes 写入通道等于不存在。
-               //   保留 agent.header/agent.cwd 作兜底（防未来宿主形状变化），但**主路径必须是 session.header.cwd**。
+               // [审计 F1 修复 2026-11-04] 主路径取 agent.session.header.cwd
                const cwd = String(
                  (ag && ag.session && ((ag.session.header && ag.session.header.cwd) || ag.session.cwd))
                  || (ag && ((ag.header && ag.header.cwd) || ag.cwd))
                  || ""
                );
-               if (!sid) return JSON.stringify({ ok: false, code: "NO_SESSION", message: "拿不到会话 id" });
-               const sid8 = (typeof p25Topics.sid8Of === "function") ? String(p25Topics.sid8Of(sid) || "") : "";
-               const wsKey = (typeof p25Topics.normalizeWorkspace === "function") ? String(p25Topics.normalizeWorkspace(cwd) || "") : "";
-               if (!sid8 || !wsKey) return JSON.stringify({ ok: false, code: "NO_CWD", message: "拿不到工作目录（cwd 为空或非法），无法定位本会话笔记" });
-               const name = "笔记·" + wsKey + "/" + sid8;
-               let t = null;
-               try { t = (store.topics() || []).find((x) => String(x.name || "") === name) || null; } catch (eT) { t = null; }
-               let created = false;
-               if (!t) {
-                 let r = null;
-                 try { r = store.seedTopic({ name: name, triggers: [sid8, wsKey], src: "note:" + sid8, actor: "plugin" }); }
-                 catch (eC) { return JSON.stringify({ ok: false, code: "CREATE_FAILED", message: "建笔记主题失败：" + String((eC && eC.message) || eC) }); }
-                 const id = r && (r.id || (r.topic && r.topic.id));
-                 if (!id) return JSON.stringify({ ok: false, code: "CREATE_FAILED", message: "建笔记主题未返回 id" });
-                 created = r.created === true;
-                 try { store.setState(id, "active", { actor: "runtime", reason: "session-note" }); } catch (eS) { /* 置 active 失败不影响写入 */ }
-                 t = { id: String(id), name: name };
-               }
-               // 去重：同文本已存在 ⇒ 不重复追加（对齐 MiMo「substantially similar 时写 see entry above」的纪律）
-               let cur = [];
-               try { cur = (store.readTopic(t.id).sentences || []); } catch (eR) { cur = []; }
-               // [4.5.2 C1'] 指针行不参与后缀判等（否则新 note 文本碰巧以指针结尾会被误判重复）
-               if (_isTopForNote && dreamPendingInstr.isPendingDreamInstruction(text)) {
-                 const _qPre = dreamPendingInstr.listPendingInstructions(store).find((r) => r && r.key === dreamPendingInstr.normalizeInstructionKey(text));
-                 if (_qPre && (_qPre.status === "done" || _qPre.status === "pending")) {
-                   return JSON.stringify({ ok: true, duplicate: true, idempotent: true, topicId: String(t.id), topicName: name, queuedInstruction: { id: _qPre.id, status: _qPre.status, targetTopicId: _qPre.targetTopicId, receipt: _qPre.receipt || null }, note: _qPre.status === "done" ? "该「待 dream 执行」指令此前已执行完成（幂等跳过，不会重复执行）" : "该「待 dream 执行」指令已在待执行队列中（幂等跳过）" });
-                 }
-               }
-               const dup = cur.find((s) => { const tx = String((s && s.text) || ""); return !isNotePointerText(tx) && tx.trim().endsWith(text); });
-               if (dup) return JSON.stringify({ ok: true, duplicate: true, topicId: String(t.id), topicName: name, sentenceId: dup.id, note: "同内容已存在，未重复追加。可直接复用该句；想找相关旧结论时用 memory_search(\"<关键词>\")" });
-               // [4.5.6 ③] archived 主题：**写路径先复活再 append**（方案 B；读/搜不复活）。
-               //   为什么：memory_note 是默认动作，archived 在 TRANSITIONS 里是终点、无公开恢复路径 ⇒
-               //   直接拒绝会把用户卡死在只读。这里只在实际 append 前复活；失败则 fail-closed 绝不写进 archived。
-               if (String(t.state || "") === "archived") {
-                 try {
-                   const rv = store.reviveTopic(t.id, { actor: "runtime", reason: "session-note-write" });
-                   if (!rv || rv.ok === false) {
-                     return JSON.stringify({ ok: false, code: "NOTE_TOPIC_ARCHIVED", topicId: String(t.id), topicName: name,
-                       message: "本会话笔记主题已归档，复活失败，未写入（可 memory_read " + t.id + " 读回原文）：" + ((rv && rv.why) || "unknown") });
+               const core = dshCreateCore({
+                 store,
+                 authAdapter: createHostAuth(() => (_noteBlocked ? {
+                   allowed: false,
+                   code: "SUBAGENT_SKIP",
+                   message: "插件子代理不写会话笔记（对齐 MiMo）：把值得沉淀的发现写进你的最终报告（Findings worth promoting 那类字段），由主会话决定是否 memory_note",
+                 } : {
+                   allowed: true,
+                   actor: "dsh",
+                   role: _isTopForNote ? "standard" : "subagent",
+                   isTopLevel: _isTopForNote,
+                   noteSrcPrefix: "note:",
+                   convId: _noteSid,
+                   cwd,
+                 })),
+                 onMetric(ev, data) {
+                   if (ev === "note" && data && !data.rejected && !data.duplicate && data.topicId) {
+                     if (data.revivedFrom) { try { monitorEvent("note", "revive " + String(data.topicId) + " " + data.revivedFrom); } catch {} }
+                     try { monitorEvent("note", "append " + String(data.topicId) + " " + Number(data.chars || 0) + "字"); } catch {}
                    }
-                   try { monitorEvent("note", "revive " + String(t.id) + " " + (rv.from || "archived")); } catch (eM) { /* 忽略 */ }
-                   t = Object.assign({}, t, { state: "active" });   // 复活已重置 updatedAt/stateSince（30 天计时重新开始）
-                 } catch (eRv) {
-                   return JSON.stringify({ ok: false, code: "NOTE_TOPIC_ARCHIVED", topicId: String(t.id), topicName: name,
-                     message: "本会话笔记主题已归档，复活异常，未写入（可 memory_read " + t.id + " 读回原文）：" + String((eRv && eRv.message) || eRv) });
-                 }
+                 },
+               });
+               if (!_noteBlocked && !_isTopForNote && NOTE_FROM_SUBAGENTS) {
+                 try { monitorEvent("note", "from-subagent sid8=" + _noteSid.slice(0, 8)); } catch {}
                }
-               const d = new Date();
-               const stamp = pad(d.getHours()) + ":" + pad(d.getMinutes());
-               const _safeNoteText = _isTopForNote ? text : dreamPendingInstr.sanitizeSubagentInstructionText(text);
-               const body = "[" + stamp + "]" + (a.kind ? "(" + String(a.kind) + ") " : " ") + _safeNoteText;
-               const _noteSrc = "note:" + sid8 + (_isTopForNote ? "" : ":subagent");
-               const wr = store.appendSentence({ topic: t.id, text: body, src: _noteSrc, actor: "runtime" });
-               let _queuedInstr = null;
-               try {
-                 if (_isTopForNote && dreamPendingInstr.isPendingDreamInstruction(body)) {
-                   const _eq = dreamPendingInstr.enqueuePendingInstruction(store, { text: body, noteTopicId: String(t.id), noteSentenceId: wr && wr.sentenceId, source: "memory_note" });
-                   if (_eq && _eq.ok && _eq.record) _queuedInstr = { id: _eq.record.id, status: _eq.record.status, targetTopicId: _eq.record.targetTopicId };
-                 }
-               } catch (eEq) { /* 入队异常不阻断笔记落盘 */ }
-               try { monitorEvent("note", "append " + String(t.id) + " " + body.length + "字"); } catch (eM) { /* 监控失败不影响结果 */ }
-               return JSON.stringify({ ok: true, topicId: String(t.id), topicName: name, sentenceId: wr && wr.sentenceId, created: created, chars: body.length, total: cur.length + 1, queuedInstruction: _queuedInstr, note: _queuedInstr ? ("已入队待 dream 执行指令 " + _queuedInstr.id + "（持久化队列，不会被 note-compact 静默删除）") : "已追加到本会话笔记；dream 整合时会提炼。若这条与既有结论相关，先 memory_search(\"<关键词>\") 查是否已有——避免重复记录或漏掉更早结论" });
+               const res = await core.callTool("memory_note", args, {
+                 conversationId: _noteSid,
+                 cwd,
+                 isTopLevel: _isTopForNote,
+                 noteSrcPrefix: "note:",
+               });
+               return res.text;
              } catch (e) { return JSON.stringify(topicDbMemErr(e)); }
            }
          });

@@ -48,11 +48,13 @@ async function run() {
     ok(delRes2 && delRes2.ok && !fx.store.readTopic(tDup.id).sentences.some((x) => x.id === d3.sentenceId),
       'T3 deleteSentence 兼容 selector.id 兜底不抛 SENTENCE_NOT_FOUND');
 
-    // T4: index.js memory_forget 工具层已修复为 sel.sentenceId = Number(a.sentenceId)
+    // T4: memory_forget 工具层已收敛至 packages/memory-core/src/tools.mjs，且传 sel.sentenceId = Number(a.sentenceId)
     const idxSrc = fs.readFileSync(path.resolve('index.js'), 'utf8');
-    ok(idxSrc.includes('if (a.sentenceId != null) sel.sentenceId = Number(a.sentenceId);')
-        && !idxSrc.includes('if (a.sentenceId != null) sel.id = Number(a.sentenceId);'),
-      'T4 Issue #9：index.js memory_forget 工具层传 sel.sentenceId 而非 sel.id');
+    const toolsSrc = fs.readFileSync(path.resolve('packages/memory-core/src/tools.mjs'), 'utf8');
+    ok(toolsSrc.includes('if (a.sentenceId != null) sel.sentenceId = Number(a.sentenceId);')
+        && !toolsSrc.includes('if (a.sentenceId != null) sel.id = Number(a.sentenceId);')
+        && idxSrc.includes('.callTool("memory_forget", args)'),
+      'T4 Issue #9：memory-core tools.mjs memory_forget 工具层传 sel.sentenceId 而非 sel.id 且 index.js 已委派');
 
     // === Issue #8: dream topic/rel edit 零半写 + 幂等检查 ===
     // T5: 源码不再存在 whole === 0 时先 doAppend 再 deleteSentence 的半写路径

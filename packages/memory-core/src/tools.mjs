@@ -12,6 +12,7 @@ import {
   formatTopicDateTag,
 } from "./render.mjs";
 import * as p25Topics from "./p25-topics.mjs";
+import * as pendingInstructions from "./pending-instructions.mjs";
 import {
   TOPIC_STATE_LABEL,
   INDEX_TOPIC_NAME_RE,
@@ -283,6 +284,22 @@ function simulateStablePatch(existing, patch) {
   return { ok: false, code: "BAD_OP", message: `Unsupported action: ${act}` };
 }
 
+export function resolveOldSentenceText(store, topic, oldSentenceId, oldText) {
+  try {
+    if (typeof oldText === "string" && oldText.trim()) return stripMemoryLineDecorations(oldText);
+    if (oldSentenceId == null) return "";
+    if (store && typeof store.readTopic === "function") {
+      const rt = store.readTopic(topic);
+      const live = rt && Array.isArray(rt.sentences) ? rt.sentences : [];
+      const hit = live.find((r) => r && r.id === Number(oldSentenceId));
+      if (hit) return String(hit.text || "");
+    }
+    return "";
+  } catch {
+    return "";
+  }
+}
+
 export const TOOL_DEFINITIONS = [
   {
     name: "memory_bootstrap",
@@ -400,7 +417,14 @@ export const TOOL_DEFINITIONS = [
   {
     name: "memory_note",
     description:
-      "【会话笔记·默认写入口】记一笔 append-only 会话暂存（≤2000 字，自动去重，不进长期库；DSH/AGY Dream 整合时提炼）。必记：用户原话/口径、未解问题、跨项目观察、未来上下文、精确字面量。需要宿主 PreToolUse 自动注入 _ctx。",
+      "【会话笔记·默认动作】只要「三个月后可能还有用」就记一笔，**不要先判断值不值得**——" +
+      "这是唯一的会话级暂存区（append-only，永不覆盖、不进上下文）。" +
+      "**必记五类（遇到就记，不要挑）**：① 用户原话/口径（verbatim 逐字，不要改写）② 未解问题（发现了但本轮不处理）" +
+      "③ 跨项目观察（「X 项目也这么干过」）④ 给未来自己的上下文（几周后才重要）⑤ 精确字面量（端口/路径/命令/ID/文号）。" +
+      "**不记**：任务内的普通进展、临时变量名、可从代码/日志直接查到的东西。" +
+      "**宁可多记**：同内容重复追加会被自动跳过（不报错）——去重是工具的活，不是你的负担。" +
+      "dream 整合时会读本会话笔记并提炼进长期记忆库；提炼完成后由插件**收敛**（旧句压缩成一条指针行，笔记正文仍 append-only，你不需要也不要自己标 marker）。" +
+      "【待 dream 执行指令语法】主会话如需排队让 dream 后台执行长期库改动（如改口径/去重/拆主题），请以 `@dream: 对 T-xxxx 执行…` 或 `【待 dream 执行·T-xxxx】…` 开头写入（仅主会话入队持久化并要求 dream 回执，普通子代理/引用句不触发）。",
     inputSchema: {
       type: "object",
       properties: {
@@ -408,7 +432,7 @@ export const TOOL_DEFINITIONS = [
         kind: {
           type: "string",
           enum: ["quote", "question", "observation", "future", "literal"],
-          description: "可选分类",
+          description: "可选分类：quote=引文/口径 question=未解问题 observation=跨项目观察 future=给未来自己 literal=精确字面量",
         },
         _ctx: { type: "string", description: "由宿主 PreToolUse 注入的授权票据，勿手动伪造" },
       },
@@ -622,6 +646,8 @@ export function createMemoryCore(deps = {}) {
     fallbackSearch = null,
     sizePreviewHandler = null,
     onboardHandler = null,
+    factSupersedeJudge = null,
+    scheduleExport = null,
     isDreamActive = null,
     quotaHooks = null,
     onMetric = () => {},
@@ -1157,6 +1183,7 @@ export function createMemoryCore(deps = {}) {
         mode,
       });
       if (!auth || !auth.allowed) {
+        if (name === "memory_note") onMetric("note", { rejected: true });
         return jsonText({
           ok: false,
           code: (auth && auth.code) || "UNAUTHORIZED",
@@ -1267,13 +1294,29 @@ export function createMemoryCore(deps = {}) {
         const rawCwd = auth.cwd || (callCtx && callCtx.cwd) || a.cwd || "";
         const sid8 = p25Topics.sid8Of(rawConvId) || (auth.actor === "local-mcp" ? "mcp" : "");
         const wsKey = p25Topics.normalizeWorkspace(rawCwd) || (auth.actor === "local-mcp" ? "local" : "");
-        if (!sid8 || !wsKey) {
+        if (!sid8) {
           return jsonText({
             ok: false,
             code: "NO_SESSION",
-            message: `无法定位会话笔记（convId=${rawConvId || "empty"}, cwd=${rawCwd || "empty"}），fail-closed 拒写。`,
+            message: "拿不到会话 id",
           });
         }
+        if (!wsKey) {
+          return jsonText({
+            ok: false,
+            code: "NO_CWD",
+            message: "拿不到工作目录（cwd 为空或非法），无法定位本会话笔记",
+          });
+        }
+
+        const isTopLevel =
+          callCtx && callCtx.isTopLevel !== undefined
+            ? Boolean(callCtx.isTopLevel)
+            : (auth.isTopLevel !== undefined ? Boolean(auth.isTopLevel) : auth.role !== "subagent");
+        const noteSrcPrefix =
+          (callCtx && typeof callCtx.noteSrcPrefix === "string" && callCtx.noteSrcPrefix) ||
+          (auth && typeof auth.noteSrcPrefix === "string" && auth.noteSrcPrefix) ||
+          "note:agy:";
 
         const topicName = `笔记·${wsKey}/${sid8}`;
         const result = ctx.runWrite(() => {
@@ -1303,6 +1346,30 @@ export function createMemoryCore(deps = {}) {
           } catch {
             cur = [];
           }
+          if (isTopLevel && pendingInstructions.isPendingDreamInstruction(text)) {
+            const qPre = pendingInstructions
+              .listPendingInstructions(ctx.store)
+              .find((r) => r && r.key === pendingInstructions.normalizeInstructionKey(text));
+            if (qPre && (qPre.status === "done" || qPre.status === "pending")) {
+              return {
+                ok: true,
+                duplicate: true,
+                idempotent: true,
+                topicId: String(t.id),
+                topicName,
+                queuedInstruction: {
+                  id: qPre.id,
+                  status: qPre.status,
+                  targetTopicId: qPre.targetTopicId,
+                  receipt: qPre.receipt || null,
+                },
+                note:
+                  qPre.status === "done"
+                    ? "该「待 dream 执行」指令此前已执行完成（幂等跳过，不会重复执行）"
+                    : "该「待 dream 执行」指令已在待执行队列中（幂等跳过）",
+              };
+            }
+          }
           const dup = cur.find((s) => {
             const tx = String((s && s.text) || "");
             return !isNotePointerText(tx) && tx.trim().endsWith(text);
@@ -1314,10 +1381,11 @@ export function createMemoryCore(deps = {}) {
               topicId: String(t.id),
               topicName,
               sentenceId: dup.id,
-              note: "同内容已存在，未重复追加。",
+              note: "同内容已存在，未重复追加。可直接复用该句；想找相关旧结论时用 memory_search(\"<关键词>\")",
             };
           }
 
+          let revivedFrom = null;
           if (String(t.state || "") === "archived") {
             const rv = ctx.store.reviveTopic(t.id, { actor: "runtime", reason: "session-note-write" });
             if (!rv || rv.ok === false) {
@@ -1326,20 +1394,43 @@ export function createMemoryCore(deps = {}) {
                 code: "NOTE_TOPIC_ARCHIVED",
                 topicId: String(t.id),
                 topicName,
-                message: `笔记主题已归档且复活失败：${(rv && rv.why) || "unknown"}`,
+                message: `本会话笔记主题已归档，复活失败，未写入（可 memory_read ${t.id} 读回原文）：${(rv && rv.why) || "unknown"}`,
               };
             }
+            revivedFrom = rv.from || "archived";
           }
 
           const d = new Date();
           const stamp = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
-          const body = `[${stamp}]${a.kind ? `(${String(a.kind)}) ` : " "}${text}`;
+          const safeNoteText = isTopLevel ? text : pendingInstructions.sanitizeSubagentInstructionText(text);
+          const body = `[${stamp}]${a.kind ? `(${String(a.kind)}) ` : " "}${safeNoteText}`;
+          const noteSrc = `${noteSrcPrefix}${sid8}${isTopLevel ? "" : ":subagent"}`;
           const wr = ctx.store.appendSentence({
             topic: t.id,
             text: body,
-            src: `note:agy:${sid8}`,
+            src: noteSrc,
             actor: "runtime",
           });
+          let queuedInstruction = null;
+          try {
+            if (isTopLevel && pendingInstructions.isPendingDreamInstruction(body)) {
+              const eq = pendingInstructions.enqueuePendingInstruction(ctx.store, {
+                text: body,
+                noteTopicId: String(t.id),
+                noteSentenceId: wr && wr.sentenceId,
+                source: "memory_note",
+              });
+              if (eq && eq.ok && eq.record) {
+                queuedInstruction = {
+                  id: eq.record.id,
+                  status: eq.record.status,
+                  targetTopicId: eq.record.targetTopicId,
+                };
+              }
+            }
+          } catch {
+            // 入队异常不阻断笔记落盘
+          }
           return {
             ok: true,
             topicId: String(t.id),
@@ -1348,7 +1439,11 @@ export function createMemoryCore(deps = {}) {
             created,
             chars: body.length,
             total: cur.length + 1,
-            note: "已追加到共享会话笔记；Dream 整合时会自动提炼。",
+            queuedInstruction,
+            ...(revivedFrom ? { revivedFrom } : {}),
+            note: queuedInstruction
+              ? `已入队待 dream 执行指令 ${queuedInstruction.id}（持久化队列，不会被 note-compact 静默删除）`
+              : "已追加到本会话笔记；dream 整合时会提炼。若这条与既有结论相关，先 memory_search(\"<关键词>\") 查是否已有——避免重复记录或漏掉更早结论",
           };
         });
         if (result && result.ok) {
@@ -1356,6 +1451,8 @@ export function createMemoryCore(deps = {}) {
             created: Boolean(result.created),
             duplicate: Boolean(result.duplicate),
             chars: Number(result.chars || 0),
+            topicId: result.topicId,
+            revivedFrom: result.revivedFrom || null,
           });
           onFollowup(sid8, "note");
         } else {
@@ -2030,6 +2127,30 @@ export function createMemoryCore(deps = {}) {
         if (!topicRef || !newText.trim()) {
           return jsonText({ ok: false, code: "BAD_ARG", message: "topic 与 newText 必填" });
         }
+        const effectiveJudge = (callCtx && callCtx.factSupersedeJudge) ?? factSupersedeJudge;
+        let guard = { shouldSupersede: true, reason: "", via: "disabled" };
+        let oldTextResolved = "";
+        if (typeof effectiveJudge === "function" && a.force !== true) {
+          oldTextResolved = resolveOldSentenceText(ctx.store, topicRef, a.oldSentenceId, a.oldText);
+          if (oldTextResolved && newText) {
+            try {
+              const gRes = await effectiveJudge({ oldText: oldTextResolved, newText });
+              if (gRes && typeof gRes === "object") guard = gRes;
+            } catch {
+              guard = { shouldSupersede: true, reason: "", via: "error" };
+            }
+          }
+        }
+        if (guard && guard.via === "host" && guard.shouldSupersede === false) {
+          return jsonText({
+            ok: false,
+            code: "NOT_SAME_FACT",
+            reason: guard.reason || "",
+            hint: "④后台维护模型判定这不是同一事实的更新。若确认要覆盖，请带 force:true 重试。",
+            oldText: oldTextResolved,
+            newText,
+          });
+        }
         const r = ctx.runWrite(() =>
           ctx.store.supersedeSentence({
             topic: topicRef,
@@ -2040,7 +2161,14 @@ export function createMemoryCore(deps = {}) {
             actor: "runtime",
           })
         );
-        return jsonText({ ok: true, ...r });
+        const effectiveExport = (callCtx && callCtx.scheduleExport) ?? scheduleExport;
+        let exportScheduled = false;
+        try {
+          exportScheduled = typeof effectiveExport === "function" ? effectiveExport("correct") === true : false;
+        } catch {
+          exportScheduled = false;
+        }
+        return jsonText({ ok: true, ...r, exportScheduled });
       }
 
       if (name === "memory_forget") {
@@ -2049,7 +2177,7 @@ export function createMemoryCore(deps = {}) {
           return jsonText({ ok: false, code: "BAD_ARG", message: "topic 必填" });
         }
         const sel = {};
-        if (a.sentenceId != null) sel.id = Number(a.sentenceId);
+        if (a.sentenceId != null) sel.sentenceId = Number(a.sentenceId);
         if (typeof a.text === "string" && a.text.trim()) sel.text = stripMemoryLineDecorations(a.text);
         const r = ctx.runWrite(() =>
           ctx.store.deleteSentence(topicRef, sel, {
@@ -2057,7 +2185,14 @@ export function createMemoryCore(deps = {}) {
             reason: typeof a.reason === "string" ? a.reason : "user-forget",
           })
         );
-        return jsonText({ ok: true, result: r });
+        const effectiveExport = (callCtx && callCtx.scheduleExport) ?? scheduleExport;
+        let exportScheduled = false;
+        try {
+          exportScheduled = typeof effectiveExport === "function" ? effectiveExport("forget") === true : false;
+        } catch {
+          exportScheduled = false;
+        }
+        return jsonText({ ok: true, result: r, exportScheduled });
       }
 
       return jsonText({ ok: false, code: "UNKNOWN_TOOL", message: `Unknown tool: ${name}` }, true);
