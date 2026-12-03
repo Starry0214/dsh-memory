@@ -1,6 +1,6 @@
 [package]
 name = "dsh-memory-desktop"
-version = "5.1.2"
+version = "5.2.0"
 description = "DSH Memory Local Console Desktop App"
 authors = ["Starry0214"]
 edition = "2021"

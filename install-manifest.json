@@ -1,6 +1,6 @@
 {
-  "version": "5.1.2",
-  "generatedAt": "2026-12-02T15:45:33.721Z",
+  "version": "5.2.0",
+  "generatedAt": "2026-12-03T04:40:25.974Z",
   "files": [
     {
       "path": "AGENTS.template.md",
@@ -24,8 +24,8 @@
     },
     {
       "path": "index.js",
-      "bytes": 1916778,
-      "sha256": "0a4d8a979f8eb77ebc13fca75ebca867c75fa6836fc0c06c54719d6639864d9a"
+      "bytes": 1830728,
+      "sha256": "f69ad0fff21824ff62fd5d7b2b7606127b096044d3ac3b7d0b74837d131ecffd"
     },
     {
       "path": "memtopic/src/backend-ledger.mjs",
@@ -130,7 +130,7 @@
     {
       "path": "package.json",
       "bytes": 626,
-      "sha256": "44c623736483a6128df2c869f84d997d6bc59a0a6a36c6e0c334a63eaf13f524"
+      "sha256": "c93c5ee38b877328c3834207f5c4f2adb2a3273ac1482728153b90260c0e53f5"
     },
     {
       "path": "packages/memory-core/src/auth.mjs",
@@ -154,8 +154,8 @@
     },
     {
       "path": "packages/memory-core/src/index.mjs",
-      "bytes": 1264,
-      "sha256": "4c43aa756d6f02e8fed363aecefb4488263e80c04b1c26df0c8d217d8cffc986"
+      "bytes": 1337,
+      "sha256": "c488ce9b16da1d6b320ad38f321f2825c9b232104aca5a97e2ec314997b2bbad"
     },
     {
       "path": "packages/memory-core/src/p25-topics.mjs",
@@ -163,14 +163,19 @@
       "sha256": "6920e6ddc90161d2ebfaf30a57b373ea0046d0c382ad09ebb30e8ec0e880903d"
     },
     {
+      "path": "packages/memory-core/src/pending-instructions.mjs",
+      "bytes": 14876,
+      "sha256": "dacf48c32904c55280f975eef0a297bed7bade1c02c1cffcd137c9a6a3705b47"
+    },
+    {
       "path": "packages/memory-core/src/render.mjs",
-      "bytes": 3470,
-      "sha256": "cfe2524f65d1e29aea4a90b5354189722d8bcf58ff810782e14b8538cf0cc81c"
+      "bytes": 6037,
+      "sha256": "5dfbc3899c188cab48761758f50610aab219ab2ef427d3fd2cbe75318c6ffb56"
     },
     {
       "path": "packages/memory-core/src/search.mjs",
-      "bytes": 27827,
-      "sha256": "e3e7f516f2f455c12de048e5ec30c96d944ba68e840c81f23f5c91c38643208e"
+      "bytes": 28131,
+      "sha256": "c4656616284337d68330dd89dc0895dda143a3f9e93b07f5accb2e0758192401"
     },
     {
       "path": "packages/memory-core/src/store.mjs",
@@ -179,8 +184,8 @@
     },
     {
       "path": "packages/memory-core/src/tools.mjs",
-      "bytes": 87921,
-      "sha256": "bad1863cf5d37c4310dbd7db8440186d439c2b223090864800434f8a24ea4a2b"
+      "bytes": 112132,
+      "sha256": "76fa12b03507045a9de1ef03711a57e84df6c5793e452695ca8ece7ad9c1065f"
     },
     {
       "path": "panel-snapshot.js",
@@ -199,8 +204,8 @@
     },
     {
       "path": "src/dream-pending-instructions.js",
-      "bytes": 14860,
-      "sha256": "099497efc143b5098459d368113a9a2871f85cd2c7e87b4b567bd37c99f03d0a"
+      "bytes": 280,
+      "sha256": "2ea07c703b729d41b0eaeed610a4bad6ec39431d55f9c9235b8421f71c3145a4"
     },
     {
       "path": "src/search-helpers.js",
@@ -235,13 +240,13 @@
     },
     {
       "path": "version.txt",
-      "bytes": 5,
-      "sha256": "4fd46b37e9bb58e50f9c16e6d24b44e1007323229a475e24e59c6f159ff5bb99"
+      "bytes": 6,
+      "sha256": "e791457c25b99d69f3d5ca028f6a7f6d88f7e2d85af5162a92a8c5f3aecf59b0"
     }
   ],
   "zip": {
-    "name": "dsh-memory-5.1.2.zip",
-    "bytes": 1872109,
-    "sha256": "eac0e34eb39519afb983b1783938b1be6c944adb83952d63ae3733e0d23cae61"
+    "name": "dsh-memory-5.2.0.zip",
+    "bytes": 1852462,
+    "sha256": "ada3b82a0791e7ff8e7ea0648c6dfc635f1bbf6f0b809d8c79c83eaf4abddcd9"
   }
 }
