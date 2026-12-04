@@ -9448,8 +9448,15 @@ function hashListIntegrateCandidates(st0) {
 }
 
 // 整合成功后记账：全部相关文件当前 hash（已 dream 即记；未变的下次 hash 相同自动跳过）
+// [desktop-align] 保留桌面端半自动 Dream 写入的 `topic:*` 笔记摘要键，避免宿主整合后将其整体抹掉。
 function recordDreamedHashes(st0) {
   const dreamed = {};
+  const prev = st0 && st0.dreamed && typeof st0.dreamed === "object" ? st0.dreamed : null;
+  if (prev) {
+    for (const k of Object.keys(prev)) {
+      if (k.startsWith("topic:")) dreamed[k] = prev[k];
+    }
+  }
   const scan = (relDir, isSession) => {
     const d = portable(MEMORY_ROOT + "/" + relDir);
     let entries = [];
@@ -23441,6 +23448,18 @@ if (toolSvc !== undefined && typeof toolSvc.register === "function") {
             }
           }
           if (Array.isArray(disk.archivedSessions)) state.archivedSessions = Array.from(new Set([...disk.archivedSessions, ...(state.archivedSessions || [])])).slice(-LEDGER_CAP);
+          // [desktop-align] 合并磁盘侧新增或更新的 `dreamed["topic:*"]` 键，防止桌面端半自动 Dream 记账被旧内存态覆盖
+          if (disk.dreamed && typeof disk.dreamed === "object") {
+            if (!state.dreamed || typeof state.dreamed !== "object") state.dreamed = Object.assign({}, disk.dreamed);
+            else {
+              const diskNewer = Number(disk.updatedAt || 0) > Number(state.updatedAt || 0);
+              for (const dk of Object.keys(disk.dreamed)) {
+                if (dk.startsWith("topic:") && (!(dk in state.dreamed) || diskNewer)) {
+                  state.dreamed[dk] = disk.dreamed[dk];
+                }
+              }
+            }
+          }
           // v2.8.4（T4·**外部补账不得被插件写洗掉**）：超限账本可由**外部工具**写入（如一次性下沉脚本
           //   `_apply-sink-stuck.mjs` 记 `overLimitStuck`），而本进程的内存态可能是它**之前**读的 ⇒ 整对象写回会抹掉它。
           //   语义与实现见模块级 `mergeLedgerExternalKeys`（纯函数，门直测）。
@@ -24812,9 +24831,24 @@ DREAM_ROUND_WROTE = null;   // v2.4.15(lesson-settle-hard): 证据缓冲同步�
         else return "进程内在途，自 " + new Date(DREAM_TRACK.since).toLocaleTimeString();
       }
       try {
+        const dbFile = portable(process.env.MEMTOPIC_DB || path.join(MEMORY_ROOT, ".memtopic", "mem.db"));
+        const lockFile = portable(path.join(path.dirname(dbFile), ".dream.lock"));
+        if (fs.existsSync(lockFile)) {
+          const info = JSON.parse(fs.readFileSync(lockFile, "utf8"));
+          const touch = Math.max(Number(info && info.updatedAt) || 0, Number(info && info.startedAt) || 0);
+          if (!touch || Date.now() - touch <= DREAM_STALE_PERSIST_MS) {
+            return "外部 Dream 锁占用（" + String((info && (info.holder || info.owner)) || "external") + "，PID=" + String((info && info.pid) || "?") + "）";
+          }
+        }
+      } catch (eL) { /* 读不到按未上锁处理 */ }
+      try {
         const p = (readIntegrateState() || {}).progress;
-        if (p && p.status === "running" && p.startedAt && Date.now() - p.startedAt < DREAM_STALE_PERSIST_MS)
-          return "进度账本显示在途（startedAt " + new Date(p.startedAt).toLocaleTimeString() + "，或为重启前残留）";
+        if (p && p.status === "running") {
+          const touch = Math.max(Number(p.updatedAt) || 0, Number(p.startedAt) || 0);
+          if (touch && Date.now() - touch < DREAM_STALE_PERSIST_MS) {
+            return "进度账本显示在途（startedAt " + new Date(p.startedAt || touch).toLocaleTimeString() + "，或为重启前残留）";
+          }
+        }
       } catch (e) { /* 读不到按空闲处理 */ }
       return null;
     }

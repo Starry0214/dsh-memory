@@ -102,29 +102,77 @@ export async function callChatCompletion(
     if (toolChoice) baseBody.tool_choice = toolChoice;
   }
 
+  function isTransientNetworkError(err) {
+    if (!err) return false;
+    if (err.code === "LLM_TIMEOUT") return true;
+    const msg = String(err.message || "").toLowerCase();
+    const causeCode = String(err.cause?.code || "").toUpperCase();
+    if (
+      ["UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT", "UND_ERR_SOCKET", "ECONNRESET", "ETIMEDOUT", "EAI_AGAIN", "ECONNREFUSED"].includes(
+        causeCode
+      )
+    ) {
+      return true;
+    }
+    return msg.includes("fetch failed") || msg.includes("network") || msg.includes("socket");
+  }
+
   async function postOnce(extraFields, overrideMaxTokens = null) {
     const bodyPayload = { ...baseBody, ...extraFields };
     if (overrideMaxTokens) bodyPayload.max_tokens = overrideMaxTokens;
-    const ac = new AbortController();
-    const onAbort = () => ac.abort();
-    if (signal) {
-      if (signal.aborted) ac.abort();
-      else signal.addEventListener("abort", onAbort, { once: true });
+
+    const maxAttempts = 3;
+    let lastErr = null;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      if (signal?.aborted) {
+        throw Object.assign(new Error("请求已被中止"), { name: "AbortError", code: "CANCELLED" });
+      }
+      const ac = new AbortController();
+      let timedOut = false;
+      const onAbort = () => ac.abort();
+      if (signal) {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+      const timer = setTimeout(() => {
+        timedOut = true;
+        ac.abort();
+      }, timeoutMs);
+      try {
+        const resp = await fetchImpl(endpoint, {
+          method: "POST",
+          headers,
+          body: JSON.stringify(bodyPayload),
+          signal: ac.signal,
+        });
+        const rawText = await resp.text();
+        if ((resp.status === 429 || resp.status >= 500) && attempt < maxAttempts && !signal?.aborted) {
+          await new Promise((r) => setTimeout(r, 350 * attempt));
+          continue;
+        }
+        return { ok: resp.ok, status: resp.status, rawText };
+      } catch (err) {
+        if (signal?.aborted) {
+          throw Object.assign(new Error("请求已被中止"), { name: "AbortError", code: "CANCELLED" });
+        }
+        if (timedOut) {
+          lastErr = Object.assign(new Error(`LLM 请求超时（>${timeoutMs}ms）`), {
+            code: "LLM_TIMEOUT",
+            cause: err,
+          });
+        } else {
+          lastErr = err;
+        }
+        if (attempt < maxAttempts && isTransientNetworkError(lastErr)) {
+          await new Promise((r) => setTimeout(r, 350 * attempt));
+          continue;
+        }
+        throw lastErr;
+      } finally {
+        clearTimeout(timer);
+        if (signal) signal.removeEventListener("abort", onAbort);
+      }
     }
-    const timer = setTimeout(() => ac.abort(), timeoutMs);
-    try {
-      const resp = await fetchImpl(endpoint, {
-        method: "POST",
-        headers,
-        body: JSON.stringify(bodyPayload),
-        signal: ac.signal,
-      });
-      const rawText = await resp.text();
-      return { ok: resp.ok, status: resp.status, rawText };
-    } finally {
-      clearTimeout(timer);
-      if (signal) signal.removeEventListener("abort", onAbort);
-    }
+    throw lastErr || new Error("LLM 请求失败");
   }
 
   let res = await postOnce(thinkingFields);

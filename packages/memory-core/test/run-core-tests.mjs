@@ -13,6 +13,9 @@ import {
   topicDbSearchTopics,
   topicDbRenderSearch,
   TOOL_DEFINITIONS,
+  noteTakeDreamSnapshots,
+  noteTopicCompact,
+  isStrictNotePointer,
 } from "../src/index.mjs";
 
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "memory-core-test-"));
@@ -525,6 +528,61 @@ try {
     const drUnknown = resolveIdsWithDriftGuard(storeCtx.store, t3.id, [t3.s2, 999999], curSents);
     assert.equal(drUnknown.ok, false);
     assert.equal(drUnknown.code, "SENTENCE_NOT_FOUND");
+  });
+
+  await runTest("T9: noteTakeDreamSnapshots + noteTopicCompact enforces C2' and preserves post-snapshot notes", async () => {
+    const setup = storeCtx.runWrite(() => {
+      const target = storeCtx.store.createTopic({ name: "收敛目标正式主题", triggers: ["目标主题"], actor: "dream" });
+      storeCtx.store.setState(target.id, "active", { actor: "runtime", reason: "test" });
+      storeCtx.store.appendSentence({ topic: target.id, text: "初始句子", src: "test.md", actor: "dream" });
+
+      const note = storeCtx.store.createTopic({ name: "笔记·test-ws/1234abcd", triggers: ["笔记"], actor: "plugin" });
+      storeCtx.store.setState(note.id, "active", { actor: "runtime", reason: "test" });
+      storeCtx.store.appendSentence({ topic: note.id, text: "待提炼笔记句一", src: "note", actor: "runtime" });
+      storeCtx.store.appendSentence({ topic: note.id, text: "待提炼笔记句二", src: "note", actor: "runtime" });
+      return { targetId: target.id, noteId: note.id };
+    });
+
+    const snaps = noteTakeDreamSnapshots(storeCtx.store, [setup.noteId]);
+    assert.equal(snaps.snap[setup.noteId].count, 2);
+
+    // 1) Without target writeCount bump, C2' validation rejects compaction
+    const rejected = storeCtx.runWrite(() =>
+      noteTopicCompact(storeCtx.store, setup.noteId, {
+        targets: [setup.targetId],
+        baseline: snaps.baseline,
+        snapshot: snaps.snap[setup.noteId],
+        doneOk: true,
+        spawnAt: snaps.createdAt,
+      })
+    );
+    assert.equal(rejected.ok, false);
+    assert.equal(rejected.code, "VALIDATION_FAILED");
+
+    // 2) Simulate concurrent write to target & new note arrival after snapshot
+    storeCtx.runWrite(() => {
+      storeCtx.store.appendSentence({ topic: setup.targetId, text: "从笔记提炼的新结论", src: "dream", actor: "dream" });
+      storeCtx.store.appendSentence({ topic: setup.noteId, text: "快照后新到达的笔记句", src: "note", actor: "runtime" });
+    });
+
+    const okRes = storeCtx.runWrite(() =>
+      noteTopicCompact(storeCtx.store, setup.noteId, {
+        targets: [setup.targetId],
+        baseline: snaps.baseline,
+        snapshot: snaps.snap[setup.noteId],
+        doneOk: true,
+        spawnAt: snaps.createdAt,
+      })
+    );
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.deleted.length, 2);
+    assert.equal(isStrictNotePointer(okRes.pointerText), true);
+    assert.match(okRes.pointerText, /sid8=1234abcd/);
+
+    const noteAfter = storeCtx.store.readTopic(setup.noteId).sentences.map((s) => s.text);
+    assert.equal(noteAfter.length, 2);
+    assert.equal(noteAfter[0], "快照后新到达的笔记句");
+    assert.equal(noteAfter[1], okRes.pointerText);
   });
 } finally {
   storeCtx.close();

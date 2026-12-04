@@ -1828,8 +1828,17 @@ export function createMemoryCore(deps = {}) {
           // let store handle unknown topic
         }
 
+        const writeSrc =
+          typeof a.src === "string" && a.src.trim()
+            ? a.src.trim()
+            : auth?.client === "local-console-dream"
+              ? "local-console-dream"
+              : null;
+
         if (op === "append") {
-          const r = ctx.runWrite(() => ctx.store.appendSentence({ topic, text, actor: "dream" }));
+          const r = ctx.runWrite(() =>
+            ctx.store.appendSentence({ topic, text, ...(writeSrc ? { src: writeSrc } : {}), actor: "dream" })
+          );
           onMetric("write", { ok: true, op, topic: r.topic, store: ctx.store });
           return jsonText({
             ok: true,
@@ -1849,6 +1858,7 @@ export function createMemoryCore(deps = {}) {
               oldSentenceId: a.oldSentenceId != null ? Number(a.oldSentenceId) : null,
               oldText: typeof a.oldText === "string" ? stripMemoryLineDecorations(a.oldText) : null,
               newText: a.newText || text,
+              ...(writeSrc ? { src: writeSrc } : {}),
               reason: typeof a.reason === "string" ? a.reason : "dream-supersede",
               actor: "dream",
             })

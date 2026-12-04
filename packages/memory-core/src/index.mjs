@@ -57,5 +57,21 @@ export { createEnvSearchEnhancers } from "./cloud-enhance.mjs";
 
 export * from "./guards.mjs";
 export * as p25Topics from "./p25-topics.mjs";
+export {
+  NOTE_POINTER_LOOSE_RE,
+  NOTE_POINTER_STRICT_RE,
+  NOTE_COMPACT_TTL_MS,
+  isAnyNotePointerText,
+  isStrictNotePointer,
+  notePointerTargets,
+  noteFormatPointer,
+  noteTakeSnapshot,
+  noteTakeTargetBaseline,
+  noteTakeDreamSnapshots,
+  notePendingList,
+  noteCompactValidate,
+  noteTopicCompact,
+  noteCompactReplayPending,
+} from "./note-compact.mjs";
 
 export { TOOL_DEFINITIONS, createMemoryCore, createToolExecutor } from "./tools.mjs";
