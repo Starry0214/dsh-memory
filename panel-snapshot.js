@@ -37,6 +37,7 @@
  * @module @dsh-local/view-f1f34574-f617-4e4a-a3cc-9fad96a92cea
  */
 
+import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { get as httpGet } from 'node:http'
 import { homedir } from 'node:os'
@@ -66,8 +67,8 @@ const CHECKPOINT_LINE_PREFIX = '会话检查点·'
 /** Topic name prefix of the per-session note topics. */
 const NOTE_PREFIX = '笔记·'
 
-/** stats.json loopback budget (audit② S'-5: 1500 ms timeout, 30 s TTL). */
-const STATS_TIMEOUT_MS = 1500
+/** stats.json loopback budget (5000 ms timeout, 30 s TTL). */
+const STATS_TIMEOUT_MS = 5000
 const STATS_TTL_MS = 30000
 
 /** Upper bound for the stats.json body (the live payload is ~500 KB). */
@@ -453,7 +454,7 @@ function makeLevelResolver(parents, explicit, ids) {
  * @param {number} now - epoch milliseconds.
  * @returns {object} derived sections.
  */
-function collectDatabase(db, now) {
+function collectDatabase(db, now, dreamedMapArg) {
   const all = (sql, ...params) => db.prepare(sql).all(...params)
   const one = (sql, ...params) => db.prepare(sql).get(...params)
 
@@ -545,10 +546,22 @@ function collectDatabase(db, now) {
     if (!noteBodies.has(key)) noteBodies.set(key, [])
     noteBodies.get(key).push(String(row.body == null ? '' : row.body))
   }
+  const dreamedMap = dreamedMapArg && typeof dreamedMapArg === 'object' ? dreamedMapArg : null
+  const digestedIds = new Set()
   const unrefinedItems = []
   let unrefinedSentences = 0
   for (const topic of noteTopics) {
     const bodies = noteBodies.get(String(topic.id)) || []
+    if (dreamedMap) {
+      const expected = dreamedMap[`topic:${topic.id}`]
+      if (expected) {
+        const digest = createHash('sha256').update(`${topic.id}\n${bodies.join('\n')}`, 'utf8').digest('hex')
+        if (digest === expected) {
+          digestedIds.add(String(topic.id))
+          continue
+        }
+      }
+    }
     let unrefined = bodies.length
     for (let index = bodies.length - 1; index >= 0; index -= 1) {
       if (NOTE_POINTER_RE.test(bodies[index])) {
@@ -648,6 +661,7 @@ function collectDatabase(db, now) {
     checkpointRows,
     noteRows,
     noteTopicCount: noteTopics.length,
+    digestedIds,
     noteUnrefined,
     reviewQueue,
     overLimit,
@@ -680,7 +694,7 @@ async function readDatabase(root, options) {
       return { ok: false, code: classifyDbError(error), message: dbErrorMessage(error) }
     }
     try {
-      return Object.assign({ ok: true, dbPath: '.memtopic/mem.db' }, collectDatabase(db, now))
+      return Object.assign({ ok: true, dbPath: '.memtopic/mem.db' }, collectDatabase(db, now, opts.dreamedMap || null))
     } catch (error) {
       lastError = error
       if (attempt === 0) continue
@@ -734,7 +748,7 @@ function buildDream(ledger, config, now) {
     status: String(raw.status || ''),
     reason: String(raw.reason || ''),
     steps: num(raw.steps),
-    elapsedMin: num(raw.elapsedMin),
+    elapsedMin: num(raw.elapsedMin !== undefined ? raw.elapsedMin : raw.durMin),
     summary: String(raw.summary || ''),
     health: String(raw.health || ''),
     dangling: String(raw.dangling || ''),
@@ -1114,7 +1128,8 @@ export async function buildSnapshot(options) {
     })
   }
 
-  const db = await readDatabase(root, opts)
+  const dreamedMap = ledger && ledger.dreamed && typeof ledger.dreamed === 'object' ? ledger.dreamed : null
+  const db = await readDatabase(root, { ...opts, dreamedMap })
   if (!db.ok && stats === null) {
     // Both sources are gone: keep the historical error contract for the Client.
     return {
@@ -1127,6 +1142,11 @@ export async function buildSnapshot(options) {
   }
 
   const safe = db.ok ? db : null
+  const digestedIds = safe && safe.digestedIds instanceof Set ? safe.digestedIds : new Set()
+  if (safe && Array.isArray(safe.overLimit) && ledger && ledger.overLimitStuck && typeof ledger.overLimitStuck === 'object') {
+    const activeOverIds = new Set(safe.overLimit.map((item) => String((item && item.id) || '')))
+    healthBase.overLimitStuck = Object.keys(ledger.overLimitStuck).filter((k) => activeOverIds.has(k)).length
+  }
   const topicdbCount = (key) => (topicdb && Number.isFinite(Number(topicdb[key])) ? Number(topicdb[key]) : null)
   const overview = {
     topics: topicdbCount('topics') !== null ? topicdbCount('topics') : safe ? safe.topicCount : 0,
@@ -1135,12 +1155,11 @@ export async function buildSnapshot(options) {
     checkpointSentences: safe ? safe.checkpointSentenceCount : 0,
     noteTopics:
       topicdbCount('noteTopics') !== null ? topicdbCount('noteTopics') : safe ? safe.noteTopicCount : 0,
-    unrefinedNotes:
-      topicdb && topicdb.noteUnrefined && Number.isFinite(Number(topicdb.noteUnrefined.topics))
+    unrefinedNotes: safe
+      ? safe.noteUnrefined.topics
+      : topicdb && topicdb.noteUnrefined && Number.isFinite(Number(topicdb.noteUnrefined.topics))
         ? Number(topicdb.noteUnrefined.topics)
-        : safe
-          ? safe.noteUnrefined.topics
-          : 0,
+        : 0,
     needsReview:
       topicdbCount('needsReview') !== null ? topicdbCount('needsReview') : safe ? safe.reviewQueue.length : 0,
     unmapped:
@@ -1166,12 +1185,13 @@ export async function buildSnapshot(options) {
       : safe
         ? safe.reviewQueue
         : []
-  const unrefinedSource =
+  const rawUnrefinedSource =
     topicdb && topicdb.noteUnrefined && Array.isArray(topicdb.noteUnrefined.items) && topicdb.noteUnrefined.items.length
       ? topicdb.noteUnrefined.items
       : safe
         ? safe.noteUnrefined.items
         : []
+  const unrefinedSource = rawUnrefinedSource.filter((item) => !digestedIds.has(String((item && item.id) || '')))
   const unrefinedIds = new Set(unrefinedSource.map((item) => String((item && item.id) || '')))
 
   const snapshot = {

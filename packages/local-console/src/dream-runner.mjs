@@ -1,11 +1,15 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import {
   createMemoryCore,
   createHostAuth,
   openMemoryStore,
   stripMemoryLineDecorations,
+  isAnyNotePointerText,
+  noteTakeDreamSnapshots,
+  noteTopicCompact,
 } from "../../memory-core/src/index.mjs";
 import {
   collectOverlimitTopicsFromStore,
@@ -19,10 +23,9 @@ import {
 } from "../../../src/dream-pending-instructions.js";
 import { callChatCompletion } from "./llm-client.mjs";
 
-const DREAM_LOCK_TTL_MS = 20 * 60 * 1000;
+const DREAM_LOCK_TTL_MS = 40 * 60 * 1000;
 const DEFAULT_MAX_TOKENS = 2_000_000;
 const DEFAULT_MAX_STEPS = 24;
-const NOTE_POINTER_RE = /(已提炼\s*→\s*T-\d+)|(^\d{4}-\d{2}-\d{2} 已提炼 \d+ 句 → T-\d+)/;
 
 export function getLastPlanPath(paths) {
   return path.join(path.dirname(paths.dbPath), ".dream-last-plan.json");
@@ -84,15 +87,16 @@ export function readDreamLockStatus(paths) {
   const now = Date.now();
   if (fs.existsSync(lockPath)) {
     const info = readJsonSafe(lockPath, null);
-    const startedAt = Number(info?.startedAt || info?.updatedAt || 0);
-    if (!startedAt || now - startedAt <= DREAM_LOCK_TTL_MS) {
+    const lastTouch = Math.max(Number(info?.updatedAt || 0), Number(info?.startedAt || 0));
+    if (!lastTouch || now - lastTouch <= DREAM_LOCK_TTL_MS) {
       return {
         locked: true,
         source: "dream-lock",
         lockPath,
         holder: String(info?.holder || info?.owner || "unknown"),
         pid: info?.pid || null,
-        startedAt,
+        startedAt: Number(info?.startedAt || lastTouch || 0),
+        updatedAt: lastTouch,
       };
     }
   }
@@ -112,7 +116,7 @@ export function readDreamLockStatus(paths) {
         source: "dsh-integrate",
         lockPath,
         integratePath,
-        holder: "DSH 宿主 Dream",
+        holder: String(prog.source || "DSH 宿主 Dream"),
         reason: String(prog.reason || ""),
         steps: Number(prog.steps) || 0,
         lastTool: String(prog.lastTool || ""),
@@ -125,27 +129,67 @@ export function readDreamLockStatus(paths) {
   return { locked: false, lockPath };
 }
 
+export function touchDreamLock(paths, holder = "local-console-dream") {
+  const lockPath = getDreamLockPath(paths);
+  try {
+    const cur = readJsonSafe(lockPath, null);
+    if (!cur || cur.pid !== process.pid) return false;
+    const next = { ...cur, holder: cur.holder || holder, updatedAt: Date.now() };
+    writeJsonAtomic(lockPath, next);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function buildLockBusyError(status) {
+  const detail =
+    status.source === "dsh-integrate"
+      ? `第 ${status.steps || 0} 步 · ${status.lastTool || "running"}`
+      : `PID=${status.pid || "?"}`;
+  const err = new Error(`当前已有 Dream 正在运行（${status.holder}，${detail}），请等待其完成后再试。`);
+  err.code = "DREAM_LOCKED";
+  err.statusCode = 409;
+  return err;
+}
+
 export function acquireDreamLock(paths, holder = "local-console-dream") {
   const status = readDreamLockStatus(paths);
   if (status.locked) {
-    const detail =
-      status.source === "dsh-integrate"
-        ? `第 ${status.steps || 0} 步 · ${status.lastTool || "running"}`
-        : `PID=${status.pid || "?"}`;
-    const err = new Error(`当前已有 Dream 正在运行（${status.holder}，${detail}），请等待其完成后再试。`);
-    err.code = "DREAM_LOCKED";
-    err.statusCode = 409;
-    throw err;
+    throw buildLockBusyError(status);
   }
   const lockPath = status.lockPath;
   fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+  const now = Date.now();
   const payload = {
     holder,
     pid: process.pid,
-    startedAt: Date.now(),
-    updatedAt: Date.now(),
+    startedAt: now,
+    updatedAt: now,
   };
-  fs.writeFileSync(lockPath, JSON.stringify(payload, null, 2), "utf8");
+  const body = JSON.stringify(payload, null, 2);
+  try {
+    fs.writeFileSync(lockPath, body, { encoding: "utf8", flag: "wx" });
+  } catch (err) {
+    if (err && err.code === "EEXIST") {
+      const recheck = readDreamLockStatus(paths);
+      if (recheck.locked) throw buildLockBusyError(recheck);
+      // Stale lock file left behind after crash: remove and retry atomic exclusive create once
+      try {
+        fs.rmSync(lockPath, { force: true });
+      } catch {}
+      try {
+        fs.writeFileSync(lockPath, body, { encoding: "utf8", flag: "wx" });
+      } catch (err2) {
+        if (err2 && err2.code === "EEXIST") {
+          throw buildLockBusyError(readDreamLockStatus(paths));
+        }
+        throw err2;
+      }
+    } else {
+      throw err;
+    }
+  }
   return () => {
     try {
       const cur = readJsonSafe(lockPath, null);
@@ -195,7 +239,7 @@ export async function scanDreamCandidates({ ctx, core, paths, maxNotes = 12, pre
 
     // Skip notes already compacted to a refined pointer line ("已提炼 N 句 -> T-xxxx")
     const lastSentText = String(sents[sents.length - 1]?.text || "").trim();
-    if (NOTE_POINTER_RE.test(lastSentText)) {
+    if (isAnyNotePointerText(lastSentText)) {
       refinedNotesSkipped += 1;
       continue;
     }
@@ -285,14 +329,15 @@ export async function scanDreamCandidates({ ctx, core, paths, maxNotes = 12, pre
   const draftTopics = allTopics
     .filter((t) => {
       const cnt = Number(t?.sentences ?? t?.sentenceCount ?? 0);
-      return t && t.state === "draft" && !isSystemSpecialTopicName(t.name) && cnt > 0;
+      return t && (t.state === "draft" || t.state === "needs_review") && !isSystemSpecialTopicName(t.name) && cnt > 0;
     })
     .sort((a, b) => (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0))
     .slice(0, 20)
     .map((t) => ({
       id: t.id,
       name: t.name,
-      sentenceCount: Number(t.sentences ?? t.sentenceCount ?? 0),
+      state: t.state,
+      sentenceCount: Number(t.sentences ?? t?.sentenceCount ?? 0),
       charCount: Number(t.chars ?? t.charCount ?? 0),
       updatedAt: Number(t.updatedAt) || 0,
     }));
@@ -382,17 +427,19 @@ const READONLY_DREAM_TOOLS = [
               properties: {
                 type: {
                   type: "string",
-                  enum: ["append", "create", "replace", "forget", "split", "rename", "review", "ack_instruction"],
+                  enum: ["append", "create", "replace", "supersede", "forget", "split", "rename", "move", "review", "ack_instruction"],
                 },
                 topicId: { type: "string", description: "目标或源主题 ID（create 除外）" },
+                targetTopicId: { type: "string", description: "move 必填：迁入的目标主题 ID；或 review(verdict=merge) 必填：并入的目标主题 ID" },
                 name: { type: "string", description: "create/split 必填：新主题名" },
                 newName: { type: "string", description: "split/rename 必填：新主题名" },
                 triggers: { type: "array", items: { type: "string" }, description: "create 可选触发词数组" },
                 text: { type: "string", description: "append/create/forget 的句子内容（create 多句可用换行分隔）" },
-                oldText: { type: "string", description: "replace 必填：从 memory_read 复制的逐字原句（不含句首装饰）" },
-                newText: { type: "string", description: "replace 必填：替换后的新句子" },
-                sentenceIds: { type: "array", items: { type: "string" }, description: "split 可选：要拆出去的句子 ID 列表" },
-                targetState: { type: "string", enum: ["active", "dormant", "archived"], description: "review 时的目标状态" },
+                oldText: { type: "string", description: "replace/supersede 必填：从 memory_read 复制的逐字原句（不含句首装饰）" },
+                newText: { type: "string", description: "replace/supersede 必填：替换或取代后的新句子" },
+                sentenceIds: { type: "array", items: { type: "string" }, description: "move 必填 / split 可选：要迁移或拆出的句子 ID 列表" },
+                verdict: { type: "string", enum: ["keep", "merge"], description: "review(needs_review) 裁决：keep（转 active）或 merge（并入 targetTopicId 并归档源主题）" },
+                targetState: { type: "string", enum: ["active", "dormant", "archived"], description: "review(draft) 时的目标状态" },
                 instructionId: { type: "string", description: "ack_instruction 必填：DI-xxxx" },
                 receipt: { type: "string", description: "ack_instruction 回执说明" },
                 sourceNoteIds: { type: "array", items: { type: "string" }, description: "本操作消化了哪些笔记主题 ID（如 T-0817）" },
@@ -411,10 +458,10 @@ const READONLY_DREAM_TOOLS = [
 function buildInitialDreamPrompt(selection = {}, extraPrompt = "") {
   const parts = [
     "你是 DSH Memory 桌面端「半自动 Dream 整理助手」。当前阶段为【只读探索与方案规划阶段】：",
-    "1. 请先根据下方预扫描材料，使用 `memory_search` 和 `memory_read` 核查目标正式主题（核实是否有更匹配的已有主题、里面是否已有过时句子需要 `replace` 或需要 `split` 拆分）。",
+    "1. 请先根据下方预扫描材料，使用 `memory_search` 和 `memory_read` 核查目标正式主题（核实是否有更匹配的已有主题、里面是否已有过时句子需要 `supersede`/`replace` 或需要 `split` 拆分；超过 8 句的笔记下方仅预览最近 8 句，请用 `memory_read` 读全）。",
     "2. 原则：禁止将普通对话笔记原封不动堆进正式主题；请提炼成高密度长期结论（精确路径、命令、ID、决策原话务必逐字保留）。",
-    "3. 禁止使用 `append`/`replace` 修改 `笔记·*` 正文，也无需把 `笔记·*` 设成 `archived`（在操作中用 `sourceNoteIds` 标注消化了哪个笔记主题 ID 即可，应用时会自动同步 `.integrate.json` 账本）。",
-    "4. `replace` 操作必须先用 `memory_read` 读出目标主题原句，`oldText` 必须与原句一致（勿带 [2026-xx-xx] 或 ⟪src⟫ 装饰）。",
+    "3. 禁止使用 `append`/`replace` 修改 `笔记·*` 正文，也无需把 `笔记·*` 设成 `archived`（在每条操作中用 `sourceNoteIds` 精准标注该操作消化了哪个笔记主题 ID，应用时会自动按成功操作记账到 `.integrate.json`）。",
+    "4. `replace`/`supersede` 操作必须先用 `memory_read` 读出目标主题原句，`oldText` 必须与原句一致（勿带 [2026-xx-xx] 或 ⟪src⟫ 装饰）；若需取代过时结论并保留演进链，优先使用 `supersede`。",
     "5. 核查完毕后，必须调用 `submit_dream_plan` 提交结构化操作清单；切勿只在纯文本回答而不调用 `submit_dream_plan`。",
     "",
   ];
@@ -456,9 +503,9 @@ function buildInitialDreamPrompt(selection = {}, extraPrompt = "") {
 
   const drafts = Array.isArray(selection.drafts) ? selection.drafts : [];
   if (drafts.length) {
-    parts.push(`## 四、待转正 draft 主题（${drafts.length} 个，可用 review -> active 转正或整理）`);
+    parts.push(`## 四、待转正/待裁决主题（${drafts.length} 个，draft 可用 review->active 转正，needs_review 可用 review verdict=keep 或 verdict=merge + targetTopicId 合并）`);
     for (const d of drafts) {
-      parts.push(`- ${d.id}「${d.name}」（${d.sentenceCount} 句 / ${d.charCount} 字）`);
+      parts.push(`- ${d.id}「${d.name}」[${d.state || "draft"}]（${d.sentenceCount} 句 / ${d.charCount} 字）`);
     }
     parts.push("");
   }
@@ -501,7 +548,7 @@ export function validatePlanOperations(store, operations = []) {
     const type = String(op.type || "").trim();
     const tid = String(op.topicId || "").trim();
 
-    if (["append", "replace", "forget", "split", "rename", "review"].includes(type)) {
+    if (["append", "replace", "supersede", "forget", "split", "rename", "move", "review"].includes(type)) {
       if (!tid) {
         checkOk = false;
         checkWarn = "缺少 topicId";
@@ -509,23 +556,35 @@ export function validatePlanOperations(store, operations = []) {
         try {
           const topic = store.readTopic(tid);
           op.topicName = topic.name;
-          if (type === "replace") {
+          if (type === "replace" || type === "supersede") {
             const targetOld = stripMemoryLineDecorations(op.oldText || "");
+            const targetNew = String(op.newText || op.text || "").trim();
             const matched = (topic.sentences || []).some(
               (s) => stripMemoryLineDecorations(s.text || "") === targetOld || String(s.text || "").includes(targetOld)
             );
             if (!targetOld) {
               checkOk = false;
-              checkWarn = "replace 缺少 oldText";
+              checkWarn = `${type} 缺少 oldText`;
+            } else if (!targetNew) {
+              checkOk = false;
+              checkWarn = `${type} 缺少新句子 newText`;
             } else if (!matched) {
               checkOk = false;
               checkWarn = "在目标主题中未找到逐字匹配的 oldText（建议取消或手工微调）";
             }
           } else if (type === "forget") {
             const targetOld = stripMemoryLineDecorations(op.text || op.oldText || "");
+            const matched = targetOld
+              ? (topic.sentences || []).some(
+                  (s) => stripMemoryLineDecorations(s.text || "") === targetOld || String(s.text || "").includes(targetOld)
+                )
+              : false;
             if (!targetOld) {
               checkOk = false;
               checkWarn = "forget 缺少要作废的句子原文";
+            } else if (!matched) {
+              checkOk = false;
+              checkWarn = "在目标主题中未找到要作废的句子原文";
             }
           } else if (type === "split") {
             const newName = String(op.newName || op.name || "").trim();
@@ -536,6 +595,47 @@ export function validatePlanOperations(store, operations = []) {
             if (!Array.isArray(op.sentenceIds) || !op.sentenceIds.length) {
               checkWarn = "未显式指定 sentenceIds，执行时将按安全边界自动切片";
             }
+          } else if (type === "move") {
+            const dstId = String(op.targetTopicId || "").trim();
+            const sids = Array.isArray(op.sentenceIds) ? op.sentenceIds.map((x) => String(x).replace(/^#/, "").trim()).filter(Boolean) : [];
+            if (!dstId) {
+              checkOk = false;
+              checkWarn = "move 缺少目标主题 targetTopicId";
+            } else if (dstId === tid) {
+              checkOk = false;
+              checkWarn = "move 源主题与目标主题不能相同";
+            } else if (!sids.length) {
+              checkOk = false;
+              checkWarn = "move 缺少要迁移的 sentenceIds";
+            } else {
+              try {
+                const dstTopic = store.readTopic(dstId);
+                op.targetTopicName = dstTopic.name;
+              } catch {
+                checkOk = false;
+                checkWarn = `未找到目标主题 ${dstId}`;
+              }
+            }
+          } else if (type === "review" && String(op.verdict || "").trim() === "merge") {
+            const dstId = String(op.targetTopicId || "").trim();
+            if (!dstId) {
+              checkOk = false;
+              checkWarn = "review(merge) 缺少目标主题 targetTopicId";
+            } else if (dstId === tid) {
+              checkOk = false;
+              checkWarn = "review(merge) 源主题与目标主题不能相同";
+            } else if (topic.state !== "needs_review") {
+              checkOk = false;
+              checkWarn = `仅 needs_review 主题支持 merge（当前 state=${topic.state}）`;
+            } else {
+              try {
+                const dstTopic = store.readTopic(dstId);
+                op.targetTopicName = dstTopic.name;
+              } catch {
+                checkOk = false;
+                checkWarn = `未找到目标主题 ${dstId}`;
+              }
+            }
           }
         } catch {
           checkOk = false;
@@ -543,9 +643,20 @@ export function validatePlanOperations(store, operations = []) {
         }
       }
     } else if (type === "create") {
-      if (!String(op.name || "").trim() || !String(op.text || "").trim()) {
+      const cname = String(op.name || "").trim();
+      const ctext = String(op.text || "").trim();
+      if (!cname || !ctext) {
         checkOk = false;
         checkWarn = "create 缺少新主题名 name 或内容 text";
+      } else {
+        try {
+          const norm = (s) => String(s || "").trim().toLowerCase();
+          const dup = (store.topics() || []).find((t) => norm(t.name) === norm(cname) && t.state !== "archived");
+          if (dup) {
+            checkOk = false;
+            checkWarn = `已存在同名主题 ${dup.id}「${dup.name}」（建议改用 append 或检查是否重复）`;
+          }
+        } catch {}
       }
     } else if (type === "ack_instruction") {
       if (!String(op.instructionId || op.id || "").trim()) {
@@ -582,11 +693,21 @@ function tryExtractPlanFromText(text) {
   return null;
 }
 
+function messageCharSize(m) {
+  let len = String(m?.content || "").length + String(m?.reasoning_content || "").length;
+  if (Array.isArray(m?.tool_calls)) {
+    for (const tc of m.tool_calls) {
+      len += String(tc?.function?.name || "").length + String(tc?.function?.arguments || "").length;
+    }
+  }
+  return len;
+}
+
 export function compactOldToolMessages(messages, { lastPromptTokens = 0, contextWindow = 128_000 } = {}) {
   const ctxWin = Math.max(8192, Math.min(2_000_000, Number(contextWindow) || 128_000));
   const thresholdTokens = Math.floor(ctxWin * 0.7);
   const charThreshold = Math.floor(thresholdTokens * 1.4);
-  const totalChars = messages.reduce((sum, m) => sum + String(m?.content || "").length, 0);
+  const totalChars = messages.reduce((sum, m) => sum + messageCharSize(m), 0);
 
   if (lastPromptTokens < thresholdTokens && totalChars < charThreshold) {
     return { compacted: 0, savedChars: 0, contextWindow: ctxWin, thresholdTokens };
@@ -599,18 +720,100 @@ export function compactOldToolMessages(messages, { lastPromptTokens = 0, context
   for (const keepBoundary of boundaries) {
     for (let i = 2; i < keepBoundary; i += 1) {
       const m = messages[i];
-      if (m && m.role === "tool" && typeof m.content === "string" && m.content.length > 700 && !m._compacted) {
+      if (!m) continue;
+      if (m.role === "tool" && typeof m.content === "string" && m.content.length > 700 && !m._compacted) {
         const origLen = m.content.length;
         const head = m.content.slice(0, 400);
         m.content = `${head}\n...(已自动折叠较早工具返回，原长 ${origLen} 字；如需详情请重调 memory_read)`;
         m._compacted = true;
         savedChars += origLen - m.content.length;
         compacted += 1;
+      } else if (
+        m.role === "assistant" &&
+        typeof m.reasoning_content === "string" &&
+        m.reasoning_content.length > 400 &&
+        !m._reasoningCompacted
+      ) {
+        const origLen = m.reasoning_content.length;
+        m.reasoning_content = `${m.reasoning_content.slice(0, 200)}...(已折叠历史思考 ${origLen} 字)`;
+        m._reasoningCompacted = true;
+        savedChars += origLen - m.reasoning_content.length;
+        compacted += 1;
       }
     }
-    if (compacted > 0) break;
+    if (compacted > 0 && totalChars - savedChars < charThreshold) break;
   }
   return { compacted, savedChars, contextWindow: ctxWin, thresholdTokens };
+}
+
+function formatErrorWithCause(err) {
+  const msg = String(err?.message || err || "未知错误");
+  const cause = err?.cause;
+  if (!cause) return msg;
+  const causeCode = cause.code ? `[${cause.code}] ` : "";
+  const causeMsg = String(cause.message || cause);
+  if (msg.includes(causeMsg)) return msg;
+  return `${msg}（${causeCode}${causeMsg}）`;
+}
+
+function recordLocalDreamCost(paths, { ok = false, usage = {}, durMs = 0, sessionId = "", note = "" } = {}) {
+  if (!paths || !paths.memoryRoot) return;
+  try {
+    const monPath = path.join(paths.memoryRoot, ".monitor.json");
+    const mon = readJsonSafe(monPath, {}) || {};
+    if (!mon.cost || typeof mon.cost !== "object") mon.cost = { version: 1, since: 0, totals: {}, daily: {}, events: [] };
+    if (!mon.cost.totals || typeof mon.cost.totals !== "object") mon.cost.totals = {};
+    if (!mon.cost.daily || typeof mon.cost.daily !== "object") mon.cost.daily = {};
+    if (!Array.isArray(mon.cost.events)) mon.cost.events = [];
+
+    const inTok = Number(usage.promptTokens) || 0;
+    const outTok = Number(usage.completionTokens) || 0;
+    const cacheTok = Number(usage.cachedTokens) || 0;
+    const totalTok = Number(usage.totalTokens) || inTok + outTok;
+    const now = Date.now();
+    const d = new Date(now);
+    const today = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+
+    const bumpDream = (bucket) => {
+      if (!bucket.dream || typeof bucket.dream !== "object") {
+        bucket.dream = { n: 0, inTokens: 0, outTokens: 0, cacheReadTokens: 0, totalTokens: 0, durMs: 0, ok: 0 };
+      }
+      const r = bucket.dream;
+      r.n = (Number(r.n) || 0) + 1;
+      r.inTokens = (Number(r.inTokens) || 0) + inTok;
+      r.outTokens = (Number(r.outTokens) || 0) + outTok;
+      r.cacheReadTokens = (Number(r.cacheReadTokens) || 0) + cacheTok;
+      r.totalTokens = (Number(r.totalTokens) || 0) + totalTok;
+      r.durMs = (Number(r.durMs) || 0) + Math.max(0, Number(durMs) || 0);
+      r.ok = (Number(r.ok) || 0) + (ok ? 1 : 0);
+    };
+
+    if (!mon.cost.since) mon.cost.since = now;
+    bumpDream(mon.cost.totals);
+    if (!mon.cost.daily[today] || typeof mon.cost.daily[today] !== "object") mon.cost.daily[today] = {};
+    bumpDream(mon.cost.daily[today]);
+
+    mon.cost.events.push({
+      t: now,
+      kind: "dream",
+      sid: String(sessionId || "").slice(0, 64),
+      trigger: "desktop",
+      d: today,
+      n: 1,
+      inTokens: inTok,
+      outTokens: outTok,
+      cacheReadTokens: cacheTok,
+      totalTokens: totalTok,
+      durMs: Math.max(0, Number(durMs) || 0),
+      ok: ok ? 1 : 0,
+      ...(note ? { note: String(note).slice(0, 200) } : {}),
+    });
+    if (mon.cost.events.length > 500) {
+      mon.cost.events.splice(0, mon.cost.events.length - 500);
+    }
+    mon.updatedAt = now;
+    writeJsonAtomic(monPath, mon);
+  } catch {}
 }
 
 export class DreamSessionManager {
@@ -675,6 +878,11 @@ export class DreamSessionManager {
     const stepLimit = Math.max(4, Math.min(60, Number(maxSteps) || DEFAULT_MAX_STEPS));
     const sessionId = `drm-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 
+    const sourceNoteHashes = {};
+    for (const n of selection.notes || []) {
+      if (n && n.id && n.hash) sourceNoteHashes[n.id] = n.hash;
+    }
+
     const session = {
       id: sessionId,
       status: "running",
@@ -691,6 +899,7 @@ export class DreamSessionManager {
       plan: null,
       error: null,
       sourceNoteIds: (selection.notes || []).map((n) => n.id),
+      sourceNoteHashes,
     };
 
     this.sessions.set(sessionId, session);
@@ -710,8 +919,19 @@ export class DreamSessionManager {
       try {
         const ctx = await ensureStore();
         core.swapStoreContext(ctx);
+        const rawSnap = noteTakeDreamSnapshots(ctx.store, session.sourceNoteIds);
+        session.noteSnapshots = {
+          snap: rawSnap.snap,
+          baseline: rawSnap.baseline,
+          createdAt: rawSnap.createdAt,
+        };
 
-        const contextWindow = Math.max(8192, Math.min(2_000_000, Number(llmCfg.contextWindow) || 128_000));
+        const rawCtxWin = Math.max(8192, Math.min(2_000_000, Number(llmCfg.contextWindow) || 128_000));
+        const modelLower = String(llmCfg.model || "").toLowerCase();
+        const contextWindow =
+          (modelLower === "deepseek-chat" || modelLower === "deepseek-reasoner") && rawCtxWin > 131_072
+            ? 128_000
+            : rawCtxWin;
         const thresholdTokens = Math.floor(contextWindow * 0.7);
         const initialPrompt = buildInitialDreamPrompt(selection, extraPrompt);
         this.emit(session, "session_start", {
@@ -932,6 +1152,8 @@ export class DreamSessionManager {
           summary: submittedPlan.summary,
           operations: validatedOps,
           sourceNoteIds: session.sourceNoteIds,
+          sourceNoteHashes: session.sourceNoteHashes,
+          noteSnapshots: session.noteSnapshots || null,
         };
         session.status = "ready";
         session.finishedAt = Date.now();
@@ -942,6 +1164,13 @@ export class DreamSessionManager {
             plan: session.plan,
             usage: { ...session.usage },
           });
+          recordLocalDreamCost(paths, {
+            ok: true,
+            usage: session.usage,
+            durMs: session.finishedAt - session.createdAt,
+            sessionId: session.id,
+            note: `plan_ready ops=${validatedOps.length}`,
+          });
         }
         this.emit(session, "plan_ready", {
           plan: session.plan,
@@ -949,15 +1178,33 @@ export class DreamSessionManager {
           durMs: session.finishedAt - session.createdAt,
         });
       } catch (err) {
-        if (session.cancelled || err?.name === "AbortError" || err?.code === "CANCELLED") {
+        session.finishedAt = Date.now();
+        const isCancelled = Boolean(session.cancelled || err?.code === "CANCELLED");
+        if (isCancelled) {
           session.status = "cancelled";
           session.error = "用户已取消本次 Dream 规划";
-          session.finishedAt = Date.now();
+          if (paths) {
+            recordLocalDreamCost(paths, {
+              ok: false,
+              usage: session.usage,
+              durMs: session.finishedAt - session.createdAt,
+              sessionId: session.id,
+              note: "cancelled",
+            });
+          }
           this.emit(session, "cancelled", { message: session.error });
         } else {
           session.status = "error";
-          session.error = err?.message || String(err);
-          session.finishedAt = Date.now();
+          session.error = formatErrorWithCause(err);
+          if (paths) {
+            recordLocalDreamCost(paths, {
+              ok: false,
+              usage: session.usage,
+              durMs: session.finishedAt - session.createdAt,
+              sessionId: session.id,
+              note: `error:${session.error.slice(0, 120)}`,
+            });
+          }
           this.emit(session, "error", { message: session.error });
         }
       } finally {
@@ -977,16 +1224,35 @@ function backupMemDbBeforeDream(paths) {
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
   const dest = path.join(backupDir, `mem.db.pre-dream-${stamp}`);
   if (fs.existsSync(paths.dbPath)) {
-    fs.copyFileSync(paths.dbPath, dest);
+    let backedUp = false;
+    let db = null;
+    try {
+      db = new DatabaseSync(paths.dbPath, { readOnly: false });
+      db.exec(`VACUUM INTO '${dest.replace(/'/g, "''")}'`);
+      backedUp = true;
+    } catch {
+      try {
+        db?.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+      } catch {}
+    } finally {
+      try {
+        db?.close();
+      } catch {}
+    }
+    if (!backedUp) {
+      fs.copyFileSync(paths.dbPath, dest);
+    }
   }
   try {
-    const files = fs
+    const baseFiles = fs
       .readdirSync(backupDir)
-      .filter((f) => f.startsWith("mem.db.pre-dream-"))
+      .filter((f) => f.startsWith("mem.db.pre-dream-") && !f.endsWith("-wal") && !f.endsWith("-shm"))
       .sort()
       .reverse();
-    for (const f of files.slice(10)) {
+    for (const f of baseFiles.slice(10)) {
       fs.rmSync(path.join(backupDir, f), { force: true });
+      fs.rmSync(path.join(backupDir, `${f}-wal`), { force: true });
+      fs.rmSync(path.join(backupDir, `${f}-shm`), { force: true });
     }
   } catch {}
   return dest;
@@ -994,26 +1260,52 @@ function backupMemDbBeforeDream(paths) {
 
 /**
  * Step 3: Deterministic transaction executor after user confirms the previewed plan.
- * Acquires .dream.lock, backs up mem.db, executes through temporary Dream AuthAdapter,
- * syncs .integrate.json ledger, and releases the lock.
+ * Acquires .dream.lock, marks .integrate.json running state, backs up consistent WAL snapshot,
+ * re-validates ops against live DB, executes idempotently, syncs .integrate.json ledger, and releases lock.
  */
 export async function applyDreamPlan({
   paths,
+  sessionId = "",
   enhancerMemtopicDir,
   operations = [],
   sourceNoteIds = [],
+  sourceNoteHashes = {},
+  noteSnapshots = null,
   summary = "",
 }) {
-  const ops = Array.isArray(operations) ? operations.filter((o) => o && o.checked !== false) : [];
-  if (!ops.length) {
+  const allOps = Array.isArray(operations) ? operations.filter(Boolean) : [];
+  const checkedOps = allOps.filter((o) => o.checked !== false);
+  if (!checkedOps.length) {
     return { ok: false, code: "NO_OPERATIONS", message: "请至少勾选一条要执行的变更操作。" };
+  }
+  const ops = checkedOps.filter((o) => !o.applied);
+  if (!ops.length) {
+    return { ok: false, code: "ALREADY_APPLIED", message: "所选操作已全部落盘，已自动阻止重复执行。" };
   }
 
   const releaseLock = acquireDreamLock(paths, "local-console-dream");
   const startedAt = Date.now();
+  const integratePath = path.join(paths.memoryRoot, ".integrate.json");
+  const prevIntegrate = readJsonSafe(integratePath, {}) || {};
+  let integrateFinalized = false;
   let writeStoreCtx = null;
 
   try {
+    // Publish running progress so DSH host won't launch concurrent /dream during apply
+    writeJsonAtomic(integratePath, {
+      ...prevIntegrate,
+      progress: {
+        status: "running",
+        source: "local-console-dream",
+        reason: "桌面端半自动 Dream",
+        startedAt,
+        updatedAt: startedAt,
+        steps: 0,
+        lastTool: "apply",
+      },
+      updatedAt: startedAt,
+    });
+
     const backupPath = backupMemDbBeforeDream(paths);
     writeStoreCtx = await openMemoryStore({ dbPath: paths.dbPath, createIfMissing: false });
 
@@ -1035,25 +1327,44 @@ export async function applyDreamPlan({
       })),
     });
 
-    const results = [];
-    const digestAppliedNotes = new Set();
+    // Re-validate checked operations against live store under lock to prevent stale-plan writes
+    const rechecked = validatePlanOperations(writeStoreCtx.store, ops);
+    const recheckByOpKey = new Map();
+    for (let i = 0; i < ops.length; i += 1) {
+      recheckByOpKey.set(ops[i], rechecked[i]);
+    }
 
-    // Order: create -> append -> replace -> forget -> split -> rename -> review -> ack_instruction
+    const results = [];
+    const succeededOpIds = new Set();
+    const digestAppliedNotes = new Set();
+    const hasPerOpNoteAttribution = checkedOps.some(
+      (o) => Array.isArray(o.sourceNoteIds) && o.sourceNoteIds.some((nid) => String(nid || "").trim())
+    );
+
+    // Order: create -> append -> replace -> supersede -> forget -> split -> move -> rename -> review -> ack_instruction
     const orderRank = {
       create: 1,
       append: 2,
       replace: 3,
-      forget: 4,
-      split: 5,
-      rename: 6,
-      review: 7,
-      ack_instruction: 8,
+      supersede: 4,
+      forget: 5,
+      split: 6,
+      move: 7,
+      rename: 8,
+      review: 9,
+      ack_instruction: 10,
     };
     const sortedOps = [...ops].sort((a, b) => (orderRank[a.type] || 99) - (orderRank[b.type] || 99));
 
     for (const op of sortedOps) {
+      touchDreamLock(paths, "local-console-dream");
       const item = { opId: op.opId || "", type: op.type, topicId: op.topicId || "", ok: false, detail: "" };
       try {
+        const recheck = recheckByOpKey.get(op);
+        if (recheck && recheck.validation && recheck.validation.ok === false) {
+          throw new Error(`落盘前复检未通过：${recheck.validation.message}`);
+        }
+
         if (op.type === "create") {
           const name = String(op.name || "").trim();
           const triggers = Array.isArray(op.triggers) ? op.triggers.map((x) => String(x).trim()).filter(Boolean) : [];
@@ -1097,6 +1408,7 @@ export async function applyDreamPlan({
             topic: op.topicId,
             op: "append",
             text: String(op.text || "").trim(),
+            src: "local-console-dream",
           });
           const parsed = JSON.parse(out.text);
           if (!parsed.ok) throw new Error(parsed.message || parsed.code || "memory_write append 失败");
@@ -1108,11 +1420,25 @@ export async function applyDreamPlan({
             op: "replace",
             old_text: stripMemoryLineDecorations(String(op.oldText || "")),
             text: String(op.newText || "").trim(),
+            src: "local-console-dream",
           });
           const parsed = JSON.parse(out.text);
           if (!parsed.ok) throw new Error(parsed.message || parsed.code || "memory_write replace 失败");
           item.ok = true;
           item.detail = `替换 ${parsed.topic} 句 #${parsed.sentenceId}`;
+        } else if (op.type === "supersede") {
+          const out = await dreamCore.callTool("memory_write", {
+            topic: op.topicId,
+            op: "supersede",
+            oldText: stripMemoryLineDecorations(String(op.oldText || "")),
+            newText: String(op.newText || op.text || "").trim(),
+            reason: op.reason || "local-console dream supersede",
+            src: "local-console-dream",
+          });
+          const parsed = JSON.parse(out.text);
+          if (!parsed.ok) throw new Error(parsed.message || parsed.code || "memory_write supersede 失败");
+          item.ok = true;
+          item.detail = `取代 ${op.topicId} 旧句（新句 #${parsed.newSentenceId || "?"}）`;
         } else if (op.type === "forget") {
           const out = await dreamCore.callTool("memory_forget", {
             topic: op.topicId,
@@ -1143,6 +1469,23 @@ export async function applyDreamPlan({
           if (!parsed.ok) throw new Error(parsed.message || parsed.code || "memory_split_topic 失败");
           item.ok = true;
           item.detail = `拆分出 ${parsed.newTopicId || newName}`;
+        } else if (op.type === "move") {
+          const sids = Array.isArray(op.sentenceIds)
+            ? op.sentenceIds.map((x) => String(x).replace(/^#/, "").trim()).filter(Boolean)
+            : [];
+          const out = await dreamCore.callTool("memory_move_sentences", {
+            source: op.topicId,
+            target: op.targetTopicId,
+            sentence_ids: sids,
+            reason: op.reason || "local-console dream move",
+          });
+          const parsed = JSON.parse(out.text);
+          if (!parsed.ok) throw new Error(parsed.message || parsed.code || "memory_move_sentences 失败");
+          item.ok = true;
+          item.topicId = op.targetTopicId;
+          item.detail = parsed.alreadyMoved
+            ? `已存在目标主题 ${op.targetTopicId}（幂等跳过）`
+            : `从 ${op.topicId} 迁出 ${parsed.moved || sids.length} 句至 ${op.targetTopicId}`;
         } else if (op.type === "rename") {
           const out = await dreamCore.callTool("memory_rename_topic", {
             topic: op.topicId,
@@ -1154,9 +1497,22 @@ export async function applyDreamPlan({
           item.ok = true;
           item.detail = `已重命名为「${op.newName}」`;
         } else if (op.type === "review") {
+          const verdict = String(op.verdict || "").trim();
           const targetState = String(op.targetState || "active").trim();
           const topic = writeStoreCtx.store.readTopic(op.topicId);
-          if (topic.state === "needs_review" && targetState === "active") {
+          if (verdict === "merge") {
+            const out = await dreamCore.callTool("memory_review_topic", {
+              topic: op.topicId,
+              verdict: "merge",
+              into: op.targetTopicId,
+              note: op.reason || "local-console dream merge",
+            });
+            const parsed = JSON.parse(out.text);
+            if (!parsed.ok) throw new Error(parsed.message || parsed.code || "memory_review_topic(merge) 失败");
+            item.ok = true;
+            item.topicId = parsed.into || op.targetTopicId;
+            item.detail = `已并入 ${parsed.into || op.targetTopicId}（合并 ${parsed.moved ?? 0} 句并归档原主题）`;
+          } else if (topic.state === "needs_review" && targetState === "active") {
             const out = await dreamCore.callTool("memory_review_topic", {
               topic: op.topicId,
               verdict: "keep",
@@ -1164,6 +1520,8 @@ export async function applyDreamPlan({
             });
             const parsed = JSON.parse(out.text);
             if (!parsed.ok) throw new Error(parsed.message || parsed.code || "memory_review_topic 失败");
+            item.ok = true;
+            item.detail = `状态切换为 ${targetState}`;
           } else {
             // User explicitly reviewed and clicked "Confirm Apply", so use actor:"user" per memory-store decision 15/17
             writeStoreCtx.runWrite(() => {
@@ -1172,9 +1530,9 @@ export async function applyDreamPlan({
                 reason: op.reason || "local-console semi-auto dream",
               });
             });
+            item.ok = true;
+            item.detail = `状态切换为 ${targetState}`;
           }
-          item.ok = true;
-          item.detail = `状态切换为 ${targetState}`;
         } else if (op.type === "ack_instruction") {
           const ackRes = writeStoreCtx.runWrite(() =>
             ackPendingInstruction(writeStoreCtx.store, {
@@ -1191,8 +1549,14 @@ export async function applyDreamPlan({
           throw new Error(`未知操作类型 ${op.type}`);
         }
 
-        if (item.ok && Array.isArray(op.sourceNoteIds)) {
-          for (const nid of op.sourceNoteIds) digestAppliedNotes.add(String(nid).trim());
+        if (item.ok) {
+          if (op.opId) succeededOpIds.add(String(op.opId));
+          if (Array.isArray(op.sourceNoteIds)) {
+            for (const nid of op.sourceNoteIds) {
+              const clean = String(nid || "").trim();
+              if (clean) digestAppliedNotes.add(clean);
+            }
+          }
         }
       } catch (err) {
         item.ok = false;
@@ -1201,17 +1565,97 @@ export async function applyDreamPlan({
       results.push(item);
     }
 
-    // Sync processed notes into .integrate.json ledger so DSH won't re-process the same snapshots
-    for (const nid of sourceNoteIds || []) {
-      if (nid) digestAppliedNotes.add(String(nid).trim());
+    const succeeded = results.filter((r) => r.ok).length;
+    const failed = results.length - succeeded;
+
+    // Only attribute plan-level sourceNoteIds when no per-op attribution was provided AND every op succeeded.
+    if (!hasPerOpNoteAttribution && succeeded > 0 && failed === 0) {
+      for (const nid of sourceNoteIds || []) {
+        const clean = String(nid || "").trim();
+        if (clean) digestAppliedNotes.add(clean);
+      }
     }
-    const integratePath = path.join(paths.memoryRoot, ".integrate.json");
-    const integrate = readJsonSafe(integratePath, {}) || {};
-    const dreamedMap = integrate.dreamed && typeof integrate.dreamed === "object" ? { ...integrate.dreamed } : {};
+
+    // Track per-note completion and target topics for safe noteTopicCompact
+    const blockedNotes = new Set();
+    const noteTargets = new Map();
+    const resultByOpId = new Map(results.map((r) => [String(r.opId || ""), r]));
+    const writeTypes = new Set(["create", "append", "replace", "supersede", "move", "review"]);
+
+    for (const op of allOps) {
+      const nids = Array.isArray(op.sourceNoteIds)
+        ? op.sourceNoteIds.map((x) => String(x || "").trim()).filter(Boolean)
+        : !hasPerOpNoteAttribution
+          ? (sourceNoteIds || []).map((x) => String(x || "").trim()).filter(Boolean)
+          : [];
+      if (!nids.length) continue;
+
+      if (op.checked === false && !op.applied) {
+        for (const nid of nids) blockedNotes.add(nid);
+        continue;
+      }
+      const r = op.opId ? resultByOpId.get(String(op.opId)) : null;
+      const okThis = Boolean(op.applied || (r && r.ok));
+      if (!okThis) {
+        for (const nid of nids) blockedNotes.add(nid);
+        continue;
+      }
+      const targetTid = String((r && r.topicId) || op.topicId || "").trim();
+      if (targetTid && writeTypes.has(op.type)) {
+        for (const nid of nids) {
+          if (!noteTargets.has(nid)) noteTargets.set(nid, new Set());
+          noteTargets.get(nid).add(targetTid);
+        }
+      }
+    }
+
+    // Compact notes whose associated write operations all succeeded and have snapshot available
+    const compactedNotes = [];
+    if (noteSnapshots && noteSnapshots.snap) {
+      let liveRows = null;
+      try {
+        liveRows = writeStoreCtx.store.topics() || [];
+      } catch {}
+      for (const nid of digestAppliedNotes) {
+        if (blockedNotes.has(nid)) continue;
+        const snap = noteSnapshots.snap[nid];
+        const tSet = noteTargets.get(nid);
+        if (!snap || !tSet || !tSet.size) continue;
+        const compactRes = writeStoreCtx.runWrite(() =>
+          noteTopicCompact(writeStoreCtx.store, nid, {
+            targets: Array.from(tSet),
+            baseline: noteSnapshots.baseline || {},
+            snapshot: snap,
+            doneOk: true,
+            spawnAt: noteSnapshots.createdAt || startedAt,
+            rows: liveRows,
+          })
+        );
+        compactedNotes.push({ topicId: nid, ...compactRes });
+      }
+    }
+    const compactedOkIds = new Set(compactedNotes.filter((c) => c.ok).map((c) => c.topicId));
+
+    // Re-read .integrate.json before final write to avoid overwriting concurrent updates;
+    // only mark notes whose current digest still matches the scanned snapshot (avoid swallowing newly appended notes).
+    const integrateLatest = readJsonSafe(integratePath, prevIntegrate) || {};
+    const dreamedMap =
+      integrateLatest.dreamed && typeof integrateLatest.dreamed === "object" ? { ...integrateLatest.dreamed } : {};
     for (const nid of digestAppliedNotes) {
+      if (compactedOkIds.has(nid)) {
+        delete dreamedMap[`topic:${nid}`];
+        continue;
+      }
       try {
         const full = writeStoreCtx.store.readTopic(nid);
-        dreamedMap[`topic:${nid}`] = noteDigestHash(full);
+        const currentHash = noteDigestHash(full);
+        const scannedHash = sourceNoteHashes && sourceNoteHashes[nid];
+        if (scannedHash && currentHash !== scannedHash) {
+          // New sentences arrived after scan: record only the scanned snapshot hash so currentHash != dreamedMap[key]
+          dreamedMap[`topic:${nid}`] = scannedHash;
+        } else {
+          dreamedMap[`topic:${nid}`] = currentHash;
+        }
       } catch {}
     }
 
@@ -1222,44 +1666,102 @@ export async function applyDreamPlan({
       auditText = formatDreamAuditSummary(roundAudit);
     } catch {}
 
-    const succeeded = results.filter((r) => r.ok).length;
+    const finishedAt = Date.now();
     if (succeeded > 0) {
-      const finishedAt = Date.now();
       const nextIntegrate = {
-        ...integrate,
+        ...integrateLatest,
         dreamed: dreamedMap,
         lastIntegrateAt: finishedAt,
         lastSuccessAt: finishedAt,
-        integrateCount: (Number(integrate.integrateCount) || 0) + 1,
+        integrateCount: (Number(integrateLatest.integrateCount) || 0) + 1,
         progress: {
           status: "done",
+          source: "local-console-dream",
           reason: "桌面端半自动 Dream",
           startedAt,
           finishedAt,
           updatedAt: finishedAt,
           durMin: Math.round(((finishedAt - startedAt) / 60000) * 100) / 100,
+          elapsedMin: Math.round(((finishedAt - startedAt) / 60000) * 100) / 100,
+          steps: results.length,
           summary: summary || auditText || `桌面端半自动 Dream 执行 ${succeeded}/${results.length} 项`,
           roundAudit,
         },
         updatedAt: finishedAt,
       };
       writeJsonAtomic(integratePath, nextIntegrate);
+      integrateFinalized = true;
+    } else {
+      const nextIntegrate = {
+        ...integrateLatest,
+        progress: {
+          status: "failed",
+          source: "local-console-dream",
+          reason: "桌面端半自动 Dream",
+          startedAt,
+          finishedAt,
+          updatedAt: finishedAt,
+          error: results.map((r) => r.error).filter(Boolean).join("; ").slice(0, 200) || "全部操作未执行成功",
+        },
+        updatedAt: finishedAt,
+      };
+      writeJsonAtomic(integratePath, nextIntegrate);
+      integrateFinalized = true;
     }
-    if (succeeded === results.length && succeeded > 0) {
+
+    // Persist op-level applied state into last-plan.json so retries skip already-applied ops safely
+    const saved = loadLastDreamPlan(paths);
+    if (saved && saved.plan && Array.isArray(saved.plan.operations) && (!sessionId || saved.sessionId === sessionId)) {
+      const updatedOps = saved.plan.operations.map((op) => {
+        if (op.opId && succeededOpIds.has(String(op.opId))) {
+          return { ...op, applied: true, checked: false };
+        }
+        return op;
+      });
+      const anyPending = updatedOps.some((op) => !op.applied);
+      if (!anyPending) {
+        clearLastDreamPlan(paths);
+      } else {
+        saveLastDreamPlan(paths, {
+          ...saved,
+          plan: { ...saved.plan, operations: updatedOps },
+        });
+      }
+    } else if (failed === 0 && succeeded > 0) {
       clearLastDreamPlan(paths);
     }
 
     return {
       ok: true,
       succeeded,
-      failed: results.length - succeeded,
+      failed,
       results,
+      compactedNotes,
       backupPath,
       auditText,
       roundAudit,
-      durMs: Date.now() - startedAt,
+      durMs: finishedAt - startedAt,
     };
   } finally {
+    if (!integrateFinalized) {
+      try {
+        const cur = readJsonSafe(integratePath, prevIntegrate) || {};
+        if (cur.progress && cur.progress.status === "running" && cur.progress.startedAt === startedAt) {
+          writeJsonAtomic(integratePath, {
+            ...cur,
+            progress: {
+              ...(prevIntegrate.progress || {}),
+              status: "failed",
+              source: "local-console-dream",
+              finishedAt: Date.now(),
+              updatedAt: Date.now(),
+              error: "apply 异常中断",
+            },
+            updatedAt: Date.now(),
+          });
+        }
+      } catch {}
+    }
     if (writeStoreCtx) {
       try {
         writeStoreCtx.close();

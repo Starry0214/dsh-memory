@@ -150,7 +150,8 @@ export function collectOverlimitTopicsFromStore(store, cfg = DEFAULT_CAPACITY_CF
   const out = [];
   for (const t of rows) {
     if (!t || !t.id) continue;
-    if (String(t.state || "active") !== "active") continue;
+    const st = String(t.state || "active");
+    if (st !== "active" && st !== "dormant") continue;
     const lv = (lvMap && lvMap.get(t.id)) || t.level || "";
     const tier = classifyTopicTier(t, lv);
     if (tier === "index") continue;
