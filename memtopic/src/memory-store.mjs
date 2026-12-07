@@ -1650,7 +1650,15 @@ export class MemoryStore {
       const live = this._liveSentences(t.id);
       let target = null;
       if (oldSentenceId != null) target = live.find((r) => r.id === Number(oldSentenceId));
-      else if (oldText != null) target = live.find((r) => r.text === String(oldText));
+      else if (oldText != null) {
+        const want = String(oldText);
+        target = live.find((r) => r.text === want);
+        if (!target) {
+          const wantNoBullet = want.replace(/^\s*-\s+/, '');
+          const bulletHits = wantNoBullet ? live.filter((r) => String(r.text || '').replace(/^\s*-\s+/, '') === wantNoBullet) : [];
+          if (bulletHits.length === 1) target = bulletHits[0];
+        }
+      }
       if (!target) throw new MemError('NOT_FOUND', '未找到要取代的活句', { topicId: t.id, oldSentenceId });
       const appended = this.appendSentence({ topic: t.id, text: body, src, actor, claimedActor, actualActor });
       const newId = appended.sentenceId;
@@ -1714,7 +1722,11 @@ export class MemoryStore {
     if (!next.trim()) throw new MemError('EMPTY_TEXT', '新正文不能为空');
     const want = String(oldText == null ? '' : oldText);
     const rows = this._liveSentences(t.id);
-    const hits = rows.filter((r) => r.text === want);
+    let hits = rows.filter((r) => r.text === want);
+    if (hits.length === 0) {
+      const wantNoBullet = want.replace(/^\s*-\s+/, '');
+      if (wantNoBullet) hits = rows.filter((r) => String(r.text || '').replace(/^\s*-\s+/, '') === wantNoBullet);
+    }
 
     if (hits.length === 0) {
       const cand = rows.map((r) => ({ id: r.id, text: r.text, dist: levenshtein(want, r.text) }))
@@ -1726,15 +1738,16 @@ export class MemoryStore {
     }
 
     const target = hits[0];
+    const targetText = target.text;
     const t0 = this.nowMs();
     // 走统一的批量事务入口：单独调用时自成事务；被 runInTransaction 包住时自动并入外层（不重复 BEGIN）
     this.runInTransaction(() => {
       const curSha = this.be.getSentenceSha(target.id);
-      if (curSha !== sha16(want)) throw new MemError('STALE', '这句刚被别的会话改过，请重新读取后再改', { sentenceId: target.id });
+      if (curSha !== sha16(targetText)) throw new MemError('STALE', '这句刚被别的会话改过，请重新读取后再改', { sentenceId: target.id });
       this.be.updateSentence(target.id, { text: next, sha: sha16(next), chars: next.length, updatedAt: t0 });
       this._audit('sentence.replace', {
         at: t0, topicId: t.id, sentenceId: target.id,
-        oldSha: sha16(want), newSha: sha16(next), oldText: want, newText: next, actor: ident.actor,
+        oldSha: sha16(targetText), newSha: sha16(next), oldText: targetText, newText: next, actor: ident.actor,
       });
     });
     const cur = this.be.getTopicById(t.id);

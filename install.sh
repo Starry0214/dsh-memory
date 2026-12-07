@@ -393,17 +393,11 @@ if [ "$MODE" = "check" ]; then
   if [ -f "$cfg" ]; then say "  .config.json：$(tr -d '\n' < "$cfg")"; else say "  .config.json：不存在（新装会写 memoryTopicDbEnabled=true）"; fi
   ag="$DSH_HOME/AGENTS.md"
   if [ -f "$ag" ]; then
-    if grep -q 'dsh-memory-agents-template: v4' "$ag"; then
-      # [CRA M3 修复 2026-11-05] v4 分两代：--check 必须能分辨「4.0.1 旧模板（待升级）」与「已是最新」，
-      #   否则会把待升级的用户报成 OK v4 协议（反向错报）。
-      h="$(sha_of_normalized "$ag")" || h=""
-      if [ "$h" = "$LEGACY_SHA_3" ] || [ "$h" = "$LEGACY_SHA_4" ]; then
-        warn "AGENTS.md：v4 旧模板（4.0.1 / 4.5.0 时代）→ 重跑安装器自动升级 v4.5.1（会先备份）"
-      else
-        ok "AGENTS.md：v4 协议"
-      fi
-    else warn "AGENTS.md：不是 v4（重跑安装器会按白名单升级；改过的文件不会覆盖）"; fi
-  else warn "AGENTS.md：不存在（安装器会写 v4 模板）"; fi
+    ok "AGENTS.md：存在（安装器只读不改；记忆协议已改由插件注入）"
+    warn "若其中仍有旧的「全局自动记忆协议」段，与插件注入的协议重复，可自行删除该段"
+  else
+    ok "AGENTS.md：不存在 —— 正常：记忆协议由插件注入，安装器不再写它"
+  fi
   check_pending
   sect "[6/6] patch 注册"
   for n in $TARGETS; do
@@ -681,47 +675,15 @@ if [ "$needs" = "1" ] && [ "$host_running" = "1" ]; then
   fi
 fi
 
-# ---- AGENTS.md ----
-sect "[7/8] 处理 AGENTS.md（记忆协议模板）"
+# ---- AGENTS.md（5.2.2 起：安装器不再创建/升级/覆盖用户的 AGENTS.md）----
+sect "[7/8] AGENTS.md（只读检测；记忆协议已改由插件注入）"
 ag="$DSH_HOME/AGENTS.md"
-tpl="$stage/AGENTS.template.md"
-LEGACY_SHA_1="c7de0f75062511ac13321de6a321dab7f6aef89969d24eb31f55a1781c8a529e"
-LEGACY_SHA_2="3ffc27938d118a5db6cbe3b48242ee30a17ee73694ea2349a2e5f246062c4365"
-# v4 原模板（4.0.1 时代，无 memory_note）→ 4.5 升级时自动替换为含会话笔记的新模板
-LEGACY_SHA_3="45463dd54b87c890bd7fd8e11a96a80ebeab96ffb597c77a93d8247d1d662e58"
-# v4.5.0 模板（含 memory_note，但 memory_write 仍对主代理开放）→ 4.5.1 升级为「主代理只写 memory_note」
-LEGACY_SHA_4="2de634f589f042f970826883368af374ff25f8159c94150996ff37222186b066"
-sha_of_normalized() { # strip BOM/CR, trailing spaces, trailing blank lines -> sha256
-  f="$1"; tmp0="$WORK/norm0.txt"; tmp="$WORK/norm.txt"
-  bom="$(head -c 3 "$f" | od -An -tx1 | tr -d ' \n')"
-  if [ "$bom" = "efbbbf" ]; then tail -c +4 "$f" > "$tmp0"; else cp "$f" "$tmp0"; fi
-  sed -e 's/\r$//' -e 's/[[:space:]]*$//' "$tmp0" | awk '{lines[NR]=$0} END{last=NR; while(last>0 && lines[last]=="")last--; for(i=1;i<=last;i++)print lines[i]}' > "$tmp"
-  sha256_of "$tmp"
-}
 if [ ! -f "$ag" ]; then
-  cp -f "$tpl" "$ag" && ok "已写入 v4 记忆协议：$ag"
-elif grep -q 'dsh-memory-agents-template: v4' "$ag"; then
-  # [4.5] v4 协议分两代：4.0.1 时代的 v4 模板（无 memory_note）可安全升级到 4.5；
-  #   用户改过的（sha 不在白名单）保留不动。**只按 sha 白名单判断**，避免误覆盖用户编辑。
-  # [CRA M4 修复 2026-11-05] 第三种情况必须说清楚：是 v4 但既非旧模板也非最新（被改过）——
-  #   原先把这种情况也打印「已是 v4 协议（跳过）」，属于谎报（实际拿不到 memory_note 协议）。
-  h="$(sha_of_normalized "$ag")" || h=""
-  tpl_h="$(sha_of_normalized "$tpl")" || tpl_h=""
-  if [ -n "$tpl_h" ] && [ "$h" = "$tpl_h" ]; then
-    ok "AGENTS.md 已是最新 v4.5.1 协议（主代理只写 memory_note）"
-  elif [ "$h" = "$LEGACY_SHA_3" ] || [ "$h" = "$LEGACY_SHA_4" ]; then
-    cp -f "$ag" "$ag.bak-$(date +%Y%m%d_%H%M%S)"
-    cp -f "$tpl" "$ag" && ok "AGENTS.md 已升级为 v4.5.1（写入通道收紧为 memory_note，已备份）"
-  else
-    warn "AGENTS.md 是 v4 协议但非 4.5.1 模板（被改过）→ 保留不动；如需「主代理只写 memory_note」协议，请按 payload 内 AGENTS.template.md 手工合并"
-  fi
+  ok "AGENTS.md 不存在 —— 正常：记忆协议由插件注入，安装器不再写它"
 else
-  h="$(sha_of_normalized "$ag")" || h=""
-  if [ "$h" = "$LEGACY_SHA_1" ] || [ "$h" = "$LEGACY_SHA_2" ]; then
-    cp -f "$ag" "$ag.bak-$(date +%Y%m%d_%H%M%S)"
-    cp -f "$tpl" "$ag" && ok "AGENTS.md 已从旧模板升级为 v4（已备份）"
-  else
-    warn "AGENTS.md 存在且被改过 —— 安装器不覆盖它（参考 $tpl 自行合并）"
+  ok "AGENTS.md 保持原样（$ag，安装器不改动）"
+  if grep -q 'dsh-memory-agents-template: v4' "$ag"; then
+    warn "该文件里的「全局自动记忆协议」段现在与插件注入的协议重复；确认无误后可自行删除该段（安装器不会替你删）。"
   fi
 fi
 

@@ -472,7 +472,11 @@ export function applyDbTopicPatchOp({
         subHits.length === 1
           ? `；检测到该文本仅为 s#${subHits[0].id}（${String(subHits[0].text || "").length}字）的子串片段，请 memory_read 后传整句`
           : "";
-      throw mkErr("SENTENCE_NOT_FOUND", `edit 目标句不在主题正文内（需传整句，零改动已拒写）${hint}`);
+      const cands = pickSentenceCandidates(liveSents, oldStr, 3);
+      const candHint = cands.length
+        ? `；候选句：${cands.map((s) => `[#${s.id}] ${String(s.text || "").replace(/\s+/g, " ").slice(0, 40)}`).join(" | ")}（可改传 oldSentenceId；memory_read 传 ids:true 可见全部 [#id]）`
+        : "";
+      throw mkErr("SENTENCE_NOT_FOUND", `edit 目标句不在主题正文内（需传整句，零改动已拒写）${hint}${candHint}`);
     }
     throw mkErr("TEXT_NOT_UNIQUE", `edit 目标句在主题内不唯一（whole=${matched.length}），请用 memory_forget({topic, sentenceId}) 精确处理`);
   }
@@ -562,6 +566,40 @@ export function applyDbTopicPatchOp({
   return { ok: true, skipped: `${label}(未知 action)`, added: 0, replaced: 0, deleted: 0 };
 }
 
+/**
+ * 在存活句中按字符 bigram 重合度挑最相近的 N 句（NOT_FOUND 时给候选 [#id]）。
+ * @param {Array<{id:number,text:string}>} sents 存活句
+ * @param {string} query 调用方给的（可能抄错的）原文
+ * @param {number} n 最多返回几条
+ * @returns {Array<{id:number,text:string}>} 候选句（得分 > 0，降序）
+ */
+export function pickSentenceCandidates(sents, query, n = 3) {
+  const q = String(query || "").replace(/\s+/g, "");
+  if (!q || !Array.isArray(sents)) return [];
+  const grams = (s) => {
+    const out = new Set();
+    const t = String(s || "").replace(/\s+/g, "");
+    if (t.length < 2) {
+      if (t) out.add(t);
+      return out;
+    }
+    for (let i = 0; i < t.length - 1; i++) out.add(t.slice(i, i + 2));
+    return out;
+  };
+  const qg = grams(q);
+  const scored = [];
+  for (const s of sents) {
+    if (!s || s.id == null) continue;
+    const sg = grams(s.text);
+    let hit = 0;
+    for (const g of qg) if (sg.has(g)) hit++;
+    if (hit === 0) continue;
+    scored.push({ s, score: hit / Math.sqrt(qg.size * Math.max(1, sg.size)) });
+  }
+  scored.sort((x, y) => y.score - x.score);
+  return scored.slice(0, n).map((x) => x.s);
+}
+
 export function resolveOldSentenceText(store, topic, oldSentenceId, oldText) {
   try {
     if (typeof oldText === "string" && oldText.trim()) return stripMemoryLineDecorations(oldText);
@@ -617,6 +655,11 @@ export const TOOL_DEFINITIONS = [
         offset: {
           type: "number",
           description: "句子起始偏移（默认 0）。仅在返回提示「其余 N 句未显示」时用于续读下一页",
+        },
+        ids: {
+          type: "boolean",
+          description:
+            "传 true 时每行行首显示 [#id]（普通会话默认不显示）。需要用 memory_correct/memory_forget 的 oldSentenceId 精确指句时使用，避免抄写原文出错",
         },
       },
       required: ["topic"],
@@ -702,7 +745,9 @@ export const TOOL_DEFINITIONS = [
       "**不记**：任务内的普通进展、临时变量名、可从代码/日志直接查到的东西。" +
       "**宁可多记**：同内容重复追加会被自动跳过（不报错）——去重是工具的活，不是你的负担。" +
       "dream 整合时会读本会话笔记并提炼进长期记忆库；提炼完成后由插件**收敛**（旧句压缩成一条指针行，笔记正文仍 append-only，你不需要也不要自己标 marker）。" +
-      "【待 dream 执行指令语法】主会话如需排队让 dream 后台执行长期库改动（如改口径/去重/拆主题），请以 `@dream: 对 T-xxxx 执行…` 或 `【待 dream 执行·T-xxxx】…` 开头写入（仅主会话入队持久化并要求 dream 回执，普通子代理/引用句不触发）。",
+      "【待 dream 执行指令语法】主会话如需排队让 dream 后台执行长期库改动（如改口径/去重/拆主题），请以 `@dream: 对 T-xxxx 执行…` 或 `【待 dream 执行·T-xxxx】…` 开头写入（仅主会话入队持久化并要求 dream 回执，普通子代理/引用句不触发）。" +
+      "【子代理/队友】普通子代理与队友可写（笔记落各自会话的笔记主题）；插件自己 spawn 的子代理会被拒（SUBAGENT_SKIP）；值得沉淀的发现请同时写进最终报告，由主会话决定是否记。" +
+      "【写入边界】主会话唯一写入口就是本工具；memory_write / memory_dream_patch 等长期库写入仅 Dream 租约可用，普通会话会被拒。",
     inputSchema: {
       type: "object",
       properties: {
@@ -1134,7 +1179,7 @@ export function createMemoryCore(deps = {}) {
           gen = [];
         }
         const eff = active.filter((x) => !gen.includes(x));
-        const showSentenceId = await resolveDreamActive(callCtx, a);
+        const showSentenceId = a.ids === true || (await resolveDreamActive(callCtx, a));
         const supMap = topicDbSupersedeMap(ctx.store);
         const supCounts = supMap.counts;
         const supInTopic = supMap.byTopicSuperseded.get(String(t.id)) || 0;
@@ -1145,7 +1190,7 @@ export function createMemoryCore(deps = {}) {
           `\n  triggers: ${eff.length ? eff.join("/") : "-"}` +
           `\n  generic(ignored): ${gen.length ? gen.join("/") : "-"}` +
           (showSentenceId
-            ? "\n  [寻址] 行首 [#id] 可直接传给 memory_split_topic / memory_move_sentences 的 sentence_ids（**不要抄写原文**）"
+            ? "\n  [寻址] 行首 [#id] 可直接传给 memory_split_topic / memory_move_sentences 的 sentence_ids，或 memory_correct/memory_forget 的 oldSentenceId/sentenceId（**不要抄写原文**）"
             : "");
         const rows = t.sentences.map((s) => renderSentenceLine(s, { showIds: showSentenceId, supCounts, maxSrcChars: 40 }));
         const text = renderBudgetedTopic({

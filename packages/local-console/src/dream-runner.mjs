@@ -223,18 +223,44 @@ export async function scanDreamCandidates({ ctx, core, paths, maxNotes = 12, pre
   const pendingNotes = [];
   let refinedNotesSkipped = 0;
 
+  let deletedInfo = null;
+  try {
+    if (typeof ctx.store._deletedSentenceIds === "function") {
+      deletedInfo = ctx.store._deletedSentenceIds();
+    }
+  } catch {}
+  const canFastList = Boolean(ctx.store.be && typeof ctx.store.be.listSentences === "function");
+
   for (const t of allTopics) {
     if (!t || t.state === "archived") continue;
     const name = String(t.name || "");
     if (!name.startsWith("笔记·") && !name.startsWith("笔记.")) continue;
+    if (typeof t.sentences === "number" && t.sentences <= 0) continue;
 
     let full = null;
-    try {
-      full = ctx.store.readTopic(t.id);
-    } catch {
-      continue;
+    let sents = [];
+    if (!t.mergeId && canFastList) {
+      try {
+        const rawSents = ctx.store.be.listSentences(t.id) || [];
+        if (deletedInfo && (deletedInfo.ids.size || deletedInfo.legacyByTopic.has(t.id))) {
+          const legacy = deletedInfo.legacyByTopic.get(t.id);
+          sents = rawSents.filter((s) => !deletedInfo.ids.has(s.id) && !(legacy && legacy.has(s.sha)));
+        } else {
+          sents = rawSents;
+        }
+        full = { id: t.id, name, sentences: sents, chars: t.chars };
+      } catch {
+        full = null;
+      }
     }
-    const sents = Array.isArray(full?.sentences) ? full.sentences : [];
+    if (!full) {
+      try {
+        full = ctx.store.readTopic(t.id);
+        sents = Array.isArray(full?.sentences) ? full.sentences : [];
+      } catch {
+        continue;
+      }
+    }
     if (!sents.length) continue;
 
     // Skip notes already compacted to a refined pointer line ("已提炼 N 句 -> T-xxxx")
@@ -558,10 +584,12 @@ export function validatePlanOperations(store, operations = []) {
           op.topicName = topic.name;
           if (type === "replace" || type === "supersede") {
             const targetOld = stripMemoryLineDecorations(op.oldText || "");
+            const targetNoBullet = targetOld.replace(/^\s*-\s+/, "");
             const targetNew = String(op.newText || op.text || "").trim();
-            const matched = (topic.sentences || []).some(
-              (s) => stripMemoryLineDecorations(s.text || "") === targetOld || String(s.text || "").includes(targetOld)
-            );
+            const matched = (topic.sentences || []).some((s) => {
+              const st = stripMemoryLineDecorations(s.text || "");
+              return st === targetOld || (targetNoBullet && st.replace(/^\s*-\s+/, "") === targetNoBullet);
+            });
             if (!targetOld) {
               checkOk = false;
               checkWarn = `${type} 缺少 oldText`;
@@ -574,10 +602,12 @@ export function validatePlanOperations(store, operations = []) {
             }
           } else if (type === "forget") {
             const targetOld = stripMemoryLineDecorations(op.text || op.oldText || "");
+            const targetNoBullet = targetOld.replace(/^\s*-\s+/, "");
             const matched = targetOld
-              ? (topic.sentences || []).some(
-                  (s) => stripMemoryLineDecorations(s.text || "") === targetOld || String(s.text || "").includes(targetOld)
-                )
+              ? (topic.sentences || []).some((s) => {
+                  const st = stripMemoryLineDecorations(s.text || "");
+                  return st === targetOld || (targetNoBullet && st.replace(/^\s*-\s+/, "") === targetNoBullet);
+                })
               : false;
             if (!targetOld) {
               checkOk = false;
@@ -1642,6 +1672,7 @@ export async function applyDreamPlan({
     const dreamedMap =
       integrateLatest.dreamed && typeof integrateLatest.dreamed === "object" ? { ...integrateLatest.dreamed } : {};
     for (const nid of digestAppliedNotes) {
+      if (blockedNotes.has(nid)) continue;
       if (compactedOkIds.has(nid)) {
         delete dreamedMap[`topic:${nid}`];
         continue;

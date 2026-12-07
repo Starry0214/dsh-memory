@@ -876,7 +876,7 @@ const PS_BACKUP = BACKUP_ROOT.replace(/\//g, "\\");
 //   为什么是 3.0 而不是 2.9：本批改的是**语义与契约**（错误可见性、水位/候选口径、账本保护、单元写失败可归因），
 //   不是叠加特性；且事后证明最关键的修复（`archivePendingEntry`）**覆盖面比设计时以为的更宽**。
 //   历史：v2.8.4（T1）时版本号曾停在 2.5.6，导致"重启后无法据版本判断加载了哪份字节" ⇒ 三处版本落点必须同步。
-const PLUGIN_VERSION = "5.2.0";
+const PLUGIN_VERSION = "5.2.2";
 // v2.8.4（T1·**构建指纹**）：版本号是人写的常量，**不能**回答用户重启后最关心的那个问题——"这次重启到底加载了哪份字节？"
 //   事故背景（2026-09-18）：同步了新构建、重启后横幅仍打 `就绪 v2.5.6`，用户据此无法确认加载是否成功。
 //   ⇒ 加载时自读本文件，把 **字节数 + sha256 前 8 位** 打进就绪行；与磁盘副本一比即知新旧（只读自身，零副作用）。
@@ -1081,7 +1081,7 @@ function detectMemoryState(fsish, root) {
   out.hasAgents = exists(out.agentsPath);
   const total = out.bytesGlobal + out.bytesIndex;
   if (total < ONBOARD_MIN_CONTENT_BYTES) out.status = "uninitialized";
-  else if (out.bytesGlobal < ONBOARD_MIN_CONTENT_BYTES || out.bytesIndex < 20 || out.missingDirs.length > 0 || !out.hasAgents) out.status = "partial";
+  else if (out.bytesGlobal < ONBOARD_MIN_CONTENT_BYTES || out.bytesIndex < 20 || out.missingDirs.length > 0) out.status = "partial";   // [5.2.2] 读写协议由插件注入，不再要求用户 AGENTS.md
   return out;
 }
 
@@ -1130,7 +1130,7 @@ function buildInitGuideText(state, info) {
   L.push("【dsh-memory 首次初始化引导】记忆库" + (state.status === "uninitialized" ? "尚未初始化" : "不完整") + "：" + root);
   L.push("（global.md " + state.bytesGlobal + "B · index.md " + state.bytesIndex + "B"
     + (state.missingDirs.length ? " · 缺目录 " + state.missingDirs.join("/") : "")
-    + (state.hasAgents ? "" : " · 缺读写协议 AGENTS.md") + "）");
+    + (state.hasAgents ? " · 旧版 AGENTS.md 仍在（可删除其中记忆协议段，协议已由插件注入）" : "") + "）");
   L.push("");
   L.push("请在**本次会话内**带用户完成初始化（全程约 1 分钟），按下面三步做：");
   L.push("");
@@ -1149,9 +1149,7 @@ function buildInitGuideText(state, info) {
   L.push("  · " + root + "/global.md   —— 首行 「# 全局记忆」，分节 「## 用户画像」 / 「## 通用偏好」 / 「## 跨项目经验」 / 「## 常用工具与环境」；精确字面量（编号、合同号、路径、接口）逐字保存，绝不概括。");
   L.push("  · " + root + "/index.md    —— 首行 「# 记忆索引」，每条一行 「- 主题 → 文件.md（描述）」；以后新增知识文件都来这里登记一行。");
   L.push("  · 目录 sessions/ projects/ tools/ knowledge/ 插件已自动建好；当日会话摘要写 sessions/YYYY-MM-DD.md。");
-  L.push(state.hasAgents
-    ? "  · 读写协议已在 " + state.agentsPath + "，按它执行（稳定层只在实质变化时改，避免前缀缓存失效）。"
-    : "  · 注意：没有发现读写协议 " + state.agentsPath + "。请复制插件仓库的 AGENTS.template.md 过去（安装脚本会自动做，也可让用户重跑一次安装命令）；没有它，「先查后写、会话结束归档」这些纪律不会注入到新会话。");
+  L.push("  · 读写协议（先查后写、会话结束归档、memory_note 默认动作）由 dsh-memory 插件在每个新会话自动注入，**无需** AGENTS.md，也不要往用户的 AGENTS.md 里写记忆协议。稳定层只在实质变化时改，避免前缀缓存失效。");
   L.push("");
   L.push("第 3 步 · 收尾：告诉用户「已初始化，稳定层从**下一个新会话**开始自动注入（当前会话不会重注入）」，并提示随时可以说「重新初始化记忆」来补充。");
   L.push("");
@@ -1896,7 +1894,7 @@ function onboardStatusLine() {
   const newer = u.latest && compareVersions(PLUGIN_VERSION, u.latest) < 0;
   const memTxt = memory.status === "ready" ? "就绪"
     : memory.status === "uninitialized" ? "未初始化（global " + memory.bytesGlobal + "B/index " + memory.bytesIndex + "B）"
-    : "不完整（缺 " + [memory.missingDirs.length ? "目录" : "", memory.hasAgents ? "" : "AGENTS.md"].filter(Boolean).join("+") + "）";
+    : "不完整（缺 " + [memory.missingDirs.length ? "目录" : ""].filter(Boolean).join("+") + "）";
   return "v" + PLUGIN_VERSION + " · 记忆库" + memTxt + " · 版本检查 " + (u.latest ? (newer ? "最新 v" + u.latest + "（可升级）" : "已最新") : (u.error ? "未完成（" + u.error + "）" : "待首次检查"));
 }
 
@@ -10182,6 +10180,53 @@ function stableInjectHeader(histWasSeeded) {
   return "<system-reminder>\n以下为跨会话持久记忆（dsh-memory 稳定层，自动注入）。按需引用；更具体细节请调用 memory_search 工具。\n"
     + (histWasSeeded ? "（注：本会话历史中可能已有早期版本的同段注入；若内容有冲突，以本段为准——稳定层在此期间已更新）\n" : "");
 }
+
+// ═══ [5.2.2] 记忆读写协议由插件注入（不再依赖用户的 ~/.dsh/AGENTS.md）═══
+// 动机（用户 2026-12-04 拍板）：协议写进用户自己的 AGENTS.md ⇒ ① 安装器要改用户文件（改过的 AGENTS.md 一律「保留不动」
+//   ⇒ 协议永远停在旧版，「一定生效」不成立）② 污染用户 md。改走插件注入端口：
+//   · 顶层会话：agent/created 注入一次（历史里已有同版标记则跳过，恢复会话不重复）；
+//   · 压缩之后：并入「记忆刷新提示」重灌（压缩把历史整体替换成摘要，协议会被吃掉）；
+//   · 子代理/队友：不 inject（F1：子代理注入会诱发 ghost 轮），规则固定写在工具描述里（memory_note 等，每次请求都带、前缀稳定）。
+// 版本号 PROTOCOL_VERSION 只在协议正文变化时才改（插件升版不重复注入）；标记行用于「历史里是否已有」判定。
+const MEMORY_PROTOCOL_VERSION = "1";
+const MEMORY_PROTOCOL_MARK = "<!-- dsh-memory-protocol:v" + MEMORY_PROTOCOL_VERSION + " -->";
+const MEMORY_PROTOCOL_BODY = MEMORY_PROTOCOL_MARK + "\n"
+  + "【记忆读写协议】(dsh-memory 插件注入；记忆库 ~/.dsh/memory，真源 = SQLite 主题库 .memtopic/mem.db)\n"
+  + "读：\n"
+  + "- 先查再动手：已知项目/领域关键词 → 首条命令前先 memory_search；同一错误第 2 次出现 → 立即查；连败 3 次找不到根因 → 强制查记忆 + 查 skill。\n"
+  + "- 命中主题后用 memory_read 读全文（大主题按提示用 offset 续读；需要 [#id] 寻址时传 ids:true）；cwd 属已登记项目时读对应项目主题。\n"
+  + "- 需要精确字面量（路径/命令/ID/端口/文号/用户原话）而摘录只有大意 → 用 session_search 查原始会话日志，不要从摘要反推。\n"
+  + "写：\n"
+  + "- 主会话唯一写入口 = memory_note（append-only，同内容重复追加由工具自动跳过）；memory_write / memory_dream_patch / memory_split_topic / memory_move_sentences / memory_review_topic / memory_rename_topic 仅 Dream 租约可用，普通会话调用会被拒，不要尝试绕过。\n"
+  + "- 配置/方案变更或用户明确纠错 → memory_correct 用新结论取代旧句；用户明确要求不再记住某条过时事实 → memory_forget。\n"
+  + "- 只有人工稳定层 global.md / index.md 可直接 edit（实质变化才改，禁止只更新时间戳）；sessions/ projects/ knowledge/ tools/ _export/ 是导出视图，禁止手写，改内容就改主题库。\n"
+  + "- 不要自建 notes.md / scratch.md 之类暂存文件；压缩时检查点由插件自动写入「会话检查点」主题，不要自己维护。\n"
+  + "- 要让 dream 后台维护长期库（旧口径替换/去重/拆主题）：用 memory_note 写一条以「@dream:」开头的指令，插件会幂等入队。\n"
+  + "- 子代理/队友可写 memory_note；插件自己 spawn 的子代理会被拒（SUBAGENT_SKIP）；值得沉淀的发现写进最终报告，由主会话决定是否记。\n";
+const MEMORY_PROTOCOL_TEXT = "<system-reminder>\n" + MEMORY_PROTOCOL_BODY + "</system-reminder>";
+
+/**
+ * 当前会话历史里是否已有同版记忆协议（恢复会话免重复注入）。
+ * 逐条 JSON 序列化后找标记行（兼容 content 为字符串/分段数组两种形态）；读不到历史 ⇒ false（宁可重注一次）。
+ * @param {object} agent - 宿主 agent
+ * @returns {boolean} 历史中已含 MEMORY_PROTOCOL_MARK
+ */
+function historyHasProtocol(agent) {
+  try {
+    const sess = agent && agent.session;
+    if (!sess || typeof sess.deriveMessages !== "function") return false;
+    const msgs = sess.deriveMessages() || [];
+    for (let i = msgs.length - 1; i >= 0; i--) {   // 注入在历史前部，但倒序便于「刚注入过」的情形早退
+      const m = msgs[i];
+      if (!m) continue;
+      let s = "";
+      try { s = typeof m.content === "string" ? m.content : JSON.stringify(m.content); } catch (e) { continue; }
+      if (s && s.indexOf(MEMORY_PROTOCOL_MARK) >= 0) return true;
+    }
+  } catch (e) { /* 读历史失败 ⇒ 视作没有 */ }
+  return false;
+}
+export { MEMORY_PROTOCOL_TEXT as __memoryProtocolText, MEMORY_PROTOCOL_BODY as __memoryProtocolBody, MEMORY_PROTOCOL_MARK as __memoryProtocolMark, historyHasProtocol as __historyHasProtocol };
 
 /**
  * [5.0.1] memory_read 三层降级渲染（对标 mimocode `budgeted-read.ts` 的 readBudgetedSectionAware）。
@@ -20245,6 +20290,18 @@ DREAM_TEST_HOOKS.limits = { main: PROJECT_CHAR_HARD, detail: DETAIL_TOPIC_CHAR_L
               if (bits.length) ledgerNote = " 期间动作：" + bits.join("、") + "；";
             } catch (e) { /* 账本读不到就少一行说明，通知主体不受影响 */ }
           }
+          // ═══ [5.2.2] 记忆读写协议注入（顶层会话；与稳定层 injectMode 三档**无关**）═══
+          //   历史里已有同版标记（新会话/恢复会话都可能）⇒ 跳过；否则 agent.inject 追加到历史尾部（只追加，不改前缀）。
+          //   位置在读取纪律头与稳定层之前：同一前缀顺序稳定。子代理不注入（F1 ghost 轮），规则由工具描述承载。
+          if (TOPSESSION) {
+            try {
+              if (!historyHasProtocol(agent)) {
+                agent.inject(makeMessage(MEMORY_PROTOCOL_TEXT));
+                injectedParts.push("记忆协议");
+                p3CostBump("startupInject", { n: 1, injectedChars: MEMORY_PROTOCOL_TEXT.length, estTokens: p3Cost.estTokens(MEMORY_PROTOCOL_TEXT.length) }, { sid: sidOfInject || "", trigger: "R0", ok: 1 });
+              }
+            } catch (eProto) { cwarn("[dsh-memory] 记忆协议注入失败（不影响稳定层）:", eProto && eProto.message ? eProto.message : String(eProto)); }
+          }
           if (injectMode === "full") {
             // ═══ [P3-2 R1][2026-11-02] 读取纪律头：固定 3 行，**永不丢**（13-p3-design.md §3.1）═══
             //   把「先查记忆再动手」变成会话级契约，降低长对话里凭印象答旧事的概率。
@@ -21831,6 +21888,9 @@ compatOn(ctx, "session/event", (session, event) => {
               const injectParts = [];
               if (facts && facts.text) injectParts.push(facts.text);
               if (rehydrate && rehydrate.text) injectParts.push(rehydrate.text);
+              // [5.2.2] 压缩把历史整体替换成摘要 ⇒ 之前注入的记忆协议被吃掉；顶层会话在重灌里**固定**补回（带标记，幂等：每次压缩一次）。
+              //   放在最前（静态字节在前，动态检查点在后）；不进 _p4Rec.text（pre-step 当步副本保持原语义，协议由 inbox 历史副本覆盖后续 step）。
+              try { if (isTopLevelSession(targetAgent)) injectParts.unshift(MEMORY_PROTOCOL_BODY); } catch (eTop) { /* 判不出顶层 ⇒ 不补，不影响重灌 */ }
               // [Plan E] 先写 rec.text（gate 在 promise resolve 后读它并 append 到当前 step 的 decision.messages），
               //   再注入 inbox（历史副本，供后续 step；两者不在同一请求里，不会同请求重复）。
               try { if (_p4Rec) _p4Rec.text = (rehydrate && rehydrate.text) ? String(rehydrate.text) : ""; } catch (eTxt) { /* 忽略 */ }
@@ -23195,7 +23255,7 @@ if (toolSvc !== undefined && typeof toolSvc.register === "function") {
                   } catch (eD) { danglingTxt = ""; }
                   return "记忆库：" + m.status + " · global " + m.bytesGlobal + "B / index " + m.bytesIndex + "B"
                     + (m.missingDirs.length ? " · 缺目录 " + m.missingDirs.join(",") : "")
-                    + (m.hasAgents ? " · 有 AGENTS.md" : " · 缺 AGENTS.md（安装脚本会自动补）")
+                    + (m.hasAgents ? " · 有 AGENTS.md（协议已由插件注入，可删其中记忆协议段）" : " · 无 AGENTS.md（正常：协议由插件注入）")
                     + "\n" + onboardStatusLine()
                     + danglingTxt
                     + (st.snoozeUntil > Date.now() ? "\n初始化提醒处于暂缓中（至 " + new Date(st.snoozeUntil).toLocaleString() + "），需要时用 action=init 立即恢复。" : "");
@@ -25293,7 +25353,7 @@ DREAM_ROUND_WROTE = null;   // v2.4.15(lesson-settle-hard): 证据缓冲同步�
               kind: "success",
               text: "记忆库体检=" + m.status + "（global " + m.bytesGlobal + "B / index " + m.bytesIndex + "B"
                 + (m.missingDirs.length ? " / 缺目录 " + m.missingDirs.join(",") : " / 目录齐")
-                + (m.hasAgents ? " / 有 AGENTS.md" : " / 缺 AGENTS.md") + "）\n"
+                + (m.hasAgents ? " / 有 AGENTS.md" : " / 无 AGENTS.md（协议由插件注入）") + "）\n"
                 + "骨架目录已补齐于 " + home + "\n"
                 + (m.status === "ready"
                   ? "内容已齐，无需初始化；本次只把落盘规范又发了一遍，可直接让模型补充 knowledge/ 主题文件。"

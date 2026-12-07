@@ -142,7 +142,7 @@ export function pickSafeSplitCount(sentences) {
 export function collectOverlimitTopicsFromStore(store, cfg = DEFAULT_CAPACITY_CFG) {
   if (!store || !store.be || typeof store.be.listTopics !== "function") return [];
   const merged = { ...DEFAULT_CAPACITY_CFG, ...(cfg || {}) };
-  const rows = store.be.listTopics() || [];
+  const rows = typeof store.topics === "function" ? (store.topics() || []) : (store.be.listTopics() || []);
   // [4.5.55 fix / Issue #2 comment] be.listTopics() 不含 level 字段，必须走 store.levelMap() 取真实档位，
   //   避免 9K–40K 的正常 detail 主题被误判为 main(9K) 超限。
   let lvMap = null;
@@ -155,12 +155,17 @@ export function collectOverlimitTopicsFromStore(store, cfg = DEFAULT_CAPACITY_CF
     const lv = (lvMap && lvMap.get(t.id)) || t.level || "";
     const tier = classifyTopicTier(t, lv);
     if (tier === "index") continue;
-    let rt = null;
-    try { rt = store.readTopic(t.id); } catch { continue; }
-    const sents = (rt && Array.isArray(rt.sentences)) ? rt.sentences : [];
-    const chars = typeof (rt && rt.chars) === "number"
-      ? rt.chars
-      : sents.reduce((acc, s) => acc + String((s && s.text) || "").length, 0);
+    let chars = typeof t.chars === "number" ? t.chars : null;
+    let sentenceCount = typeof t.sentences === "number" ? t.sentences : undefined;
+    if (chars == null) {
+      let rt = null;
+      try { rt = store.readTopic(t.id); } catch { continue; }
+      const sents = (rt && Array.isArray(rt.sentences)) ? rt.sentences : [];
+      chars = typeof (rt && rt.chars) === "number"
+        ? rt.chars
+        : sents.reduce((acc, s) => acc + String((s && s.text) || "").length, 0);
+      if (sentenceCount == null) sentenceCount = sents.length;
+    }
     const limit = tierLimitOf(tier, merged);
     if (chars > limit) {
       out.push({
@@ -168,6 +173,7 @@ export function collectOverlimitTopicsFromStore(store, cfg = DEFAULT_CAPACITY_CF
         topicId: t.id,
         name: t.name || t.id,
         chars,
+        sentenceCount,
         limit,
         ratio: Number((chars / limit).toFixed(2)),
         tier,

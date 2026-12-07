@@ -83,8 +83,7 @@ MODS_A=$(ls "$PA/memtopic/src"/*.mjs 2>/dev/null | wc -l | tr -d ' ')
 if [ "$MODS_A" -ge "$MODS_MIN" ]; then ok 'A4 memtopic/src modules installed' "$MODS_A"; else bad 'A4 memtopic/src modules installed' "got=$MODS_A"; fi
 assert_file "$PA/memtopic/src/migrate.mjs" 'A5 migrate.mjs installed'
 assert_file "$A/tools/session-search/session-search.mjs" 'A5b session-search CLI installed to DSH_HOME/tools/session-search/'
-AG="$(cat "$A/AGENTS.md" 2>/dev/null)"
-assert_has "$AG" 'dsh-memory-agents-template: v4' 'A6 AGENTS.md is v4 template'
+if [ ! -e "$A/AGENTS.md" ]; then ok 'A6 installer no longer creates AGENTS.md'; else bad 'A6 installer no longer creates AGENTS.md' 'unexpected AGENTS.md'; fi
 CFG="$(cat "$A/memory/.config.json" 2>/dev/null)"
 assert_has "$CFG" '"memoryTopicDbEnabled": true' 'A7 topic DB enabled for fresh user'
 PATCH="$A/profiles/web/cordis.patch.yml"

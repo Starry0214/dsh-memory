@@ -1,6 +1,6 @@
 {
-  "version": "5.2.0",
-  "generatedAt": "2026-12-03T04:40:25.974Z",
+  "version": "5.2.2",
+  "generatedAt": "2026-12-07T03:03:31.790Z",
   "files": [
     {
       "path": "AGENTS.template.md",
@@ -9,8 +9,8 @@
     },
     {
       "path": "client/lib/client.js",
-      "bytes": 173763,
-      "sha256": "0f86bf85b4562b37decd5c15fa73a110bc8cd3cbb427cddcfbeee4895c373b58"
+      "bytes": 173831,
+      "sha256": "d6f94977ae19be4a35a5e38c1692439426ddb396c9b6e8c2dc91e34285c9f8ff"
     },
     {
       "path": "client/lib/index.js",
@@ -24,8 +24,8 @@
     },
     {
       "path": "index.js",
-      "bytes": 1830728,
-      "sha256": "f69ad0fff21824ff62fd5d7b2b7606127b096044d3ac3b7d0b74837d131ecffd"
+      "bytes": 1838649,
+      "sha256": "5d0da765b5ae5c6f052be1567a2560aec641d225911b23a5f20b8feb1677100a"
     },
     {
       "path": "memtopic/src/backend-ledger.mjs",
@@ -79,8 +79,8 @@
     },
     {
       "path": "memtopic/src/memory-store.mjs",
-      "bytes": 160201,
-      "sha256": "d08b10327e13bbceda596865318909847f8bd46399545e1fdcbea391942efb0e"
+      "bytes": 160793,
+      "sha256": "bc5acc0367d0827890f2c440255231761d2fb725919cbfd946648ad32f00183d"
     },
     {
       "path": "memtopic/src/migrate.mjs",
@@ -130,7 +130,7 @@
     {
       "path": "package.json",
       "bytes": 626,
-      "sha256": "c93c5ee38b877328c3834207f5c4f2adb2a3273ac1482728153b90260c0e53f5"
+      "sha256": "5ee02a49ad4e041b323751481bb610874c24b3f3cffa21ea4da73dd79d3acecb"
     },
     {
       "path": "packages/memory-core/src/auth.mjs",
@@ -154,8 +154,13 @@
     },
     {
       "path": "packages/memory-core/src/index.mjs",
-      "bytes": 1337,
-      "sha256": "c488ce9b16da1d6b320ad38f321f2825c9b232104aca5a97e2ec314997b2bbad"
+      "bytes": 1701,
+      "sha256": "d9ced57813be0af5bedf472a9d41bea58668fbe71d6c8a4668b4726731cc9ae6"
+    },
+    {
+      "path": "packages/memory-core/src/note-compact.mjs",
+      "bytes": 18954,
+      "sha256": "cd61e111fe741e699222d5428a32bd60b48d3da94a05150838d565978e39ee75"
     },
     {
       "path": "packages/memory-core/src/p25-topics.mjs",
@@ -184,13 +189,13 @@
     },
     {
       "path": "packages/memory-core/src/tools.mjs",
-      "bytes": 112132,
-      "sha256": "76fa12b03507045a9de1ef03711a57e84df6c5793e452695ca8ece7ad9c1065f"
+      "bytes": 114770,
+      "sha256": "d4fc1251164a493aab33b51fe5631b7ffbcf06b88e8d7178d9f8826aa3d3e9a0"
     },
     {
       "path": "panel-snapshot.js",
-      "bytes": 47546,
-      "sha256": "d0c146aade77ca1b87bde383178f546febec8ec2c645e23f442dfa6e132c4f63"
+      "bytes": 48791,
+      "sha256": "75557625561af7100219dac0deaf998ea18ff66beb4823f8db316178486bfa05"
     },
     {
       "path": "src/db-maintenance.js",
@@ -199,8 +204,8 @@
     },
     {
       "path": "src/dream-capacity-guard.js",
-      "bytes": 33268,
-      "sha256": "2cdfebf0d188d16202397a9bd05b63afa11124ddbe16762ab18cfefaecb5e84a"
+      "bytes": 33639,
+      "sha256": "bf6139f9868c2761ab55854cd8e8363b4e5a17b2de2f96a795df6b387a0631f0"
     },
     {
       "path": "src/dream-pending-instructions.js",
@@ -241,12 +246,12 @@
     {
       "path": "version.txt",
       "bytes": 6,
-      "sha256": "e791457c25b99d69f3d5ca028f6a7f6d88f7e2d85af5162a92a8c5f3aecf59b0"
+      "sha256": "486d2ad103a38d1f6f661e9d3191e024b7e2fae6e6ce99ff03b073f43cd0f65b"
     }
   ],
   "zip": {
-    "name": "dsh-memory-5.2.0.zip",
-    "bytes": 1852462,
-    "sha256": "ada3b82a0791e7ff8e7ea0648c6dfc635f1bbf6f0b809d8c79c83eaf4abddcd9"
+    "name": "dsh-memory-5.2.2.zip",
+    "bytes": 1862795,
+    "sha256": "85c2b74847604f402d3efb437c7b5173a90de5f3d976a7fb8f32d6539f594109"
   }
 }

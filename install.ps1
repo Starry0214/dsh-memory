@@ -1778,22 +1778,20 @@ function Invoke-InstallMode {
       $null = Register-PendingMigration $ctx.MemRoot $primaryCtx.PluginDir '安装器安装：检测到 DSH 正在运行且旧记忆未迁移，登记为下次启动自动迁移'
     }
 
-    # ---- 6. AGENTS.md ----
-    Write-Head '[7/8] 处理 AGENTS.md（记忆协议模板）'
-    $agentsRes = Update-AgentsFile $DSH_HOME $tplPath
-    switch ($agentsRes.Action) {
-      'created' { Write-Ok ('已写入 v4 记忆协议：' + $agentsRes.Path) }
-      'current' { Write-Ok 'AGENTS.md 已是 v4 协议（跳过）' }
-      'upgraded' {
-        Write-Ok ('AGENTS.md 从旧模板升级为 v4（备份：' + $agentsRes.Backup + '）')
+    # ---- 6. AGENTS.md（5.2.2 起：安装器不再创建/升级/覆盖用户的 AGENTS.md）----
+    # 记忆读写协议改由插件在 agent/created 注入、压缩后重灌补回（index.js MEMORY_PROTOCOL_*），
+    # 子代理规则固定写在工具描述里。用户的 AGENTS.md 只读检测，仅提示、绝不改动。
+    Write-Head '[7/8] AGENTS.md（只读检测；记忆协议已改由插件注入）'
+    $agentsState = Get-AgentsState $DSH_HOME
+    switch ($agentsState.State) {
+      'missing' { Write-Ok 'AGENTS.md 不存在 —— 正常：记忆协议由插件注入，安装器不再写它' }
+      default {
+        Write-Ok ('AGENTS.md 保持原样（' + $agentsState.Path + '，安装器不改动）')
+        if ($agentsState.State -ne 'user-modified') {
+          Write-Warn2 '该文件里的「全局自动记忆协议」段现在与插件注入的协议重复；确认无误后可自行删除该段（安装器不会替你删）。'
+        }
       }
-      'user-modified' {
-        Write-Warn2 'AGENTS.md 存在且被改过 —— 安装器不覆盖它（你的文件归你所有）。'
-        Write-Item ('如需 v4 协议，参考：' + (Join-Path $primaryCtx.PluginDir 'AGENTS.template.md') + '（先自行合并/备份）')
-      }
-      default { Write-Warn2 ('AGENTS.md 未处理：' + $agentsRes.Detail) }
     }
-
     # ---- 7. patch registration (per target) ----
     Write-Head '[8/8] 注册 cordis.patch.yml'
     $multi = ($ctxs.Count -gt 1)
@@ -2171,16 +2169,15 @@ function Invoke-CheckMode {
   else { Write-Warn2 '.config.json 没有 memoryTopicDbEnabled 键（安装器会补 true）' }
 
   # ---- 9. AGENTS.md (shared) ----
-  Write-Head '[9/11] AGENTS.md（记忆协议）'
+  Write-Head '[9/11] AGENTS.md（只读；记忆协议已由插件注入）'
   $agents = Get-AgentsState $DSH_HOME
   switch ($agents.State) {
-    'missing' { Write-Warn2 ('不存在：' + $agents.Path + '（安装器会写 v4 模板）') }
-    'v4' { Write-Ok 'v4 协议（主题库模式）' }
-    'legacy-v3' { Write-Warn2 ('旧 v3 模板（sha ' + $agents.Sha.Substring(0, 12) + '…）→ 重跑安装器会备份后升级 v4') }
-    'user-modified' { Write-Warn2 ('用户已修改（sha ' + $agents.Sha.Substring(0, 12) + '…，' + $agents.Bytes + ' bytes）→ 安装器不会覆盖') }
-    default { Write-Warn2 ('无法读取：' + $agents.Path) }
+    'missing' { Write-Ok '无 AGENTS.md —— 正常：记忆协议由插件注入，安装器不再写它' }
+    default {
+      Write-Ok ('AGENTS.md 存在（' + $agents.State + '，' + $agents.Bytes + ' bytes）；安装器不改动')
+      Write-Warn2 '若其中仍有旧的「全局自动记忆协议」段，与插件注入的协议重复，可自行删除该段'
+    }
   }
-
   # ---- 10. host compatibility (shared) ----
   Write-Head '[10/11] 宿主版本兼容（不阻断）'
   $engines = ''

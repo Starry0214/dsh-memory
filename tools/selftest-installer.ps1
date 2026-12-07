@@ -1,4 +1,4 @@
-# dsh-memory installer v4 self-test (repeatable, isolated)
+﻿# dsh-memory installer v4 self-test (repeatable, isolated)
 #
 #   pwsh -NoProfile -File tools/selftest-installer.ps1
 #   pwsh -NoProfile -File tools/selftest-installer.ps1 -KeepTemp          # 保留临时 DSH_HOME 便于排查
@@ -147,8 +147,7 @@ foreach ($f in @($manifest.files)) {
 Assert-That ($filesOk -eq $fileTotal) 'A1 all payload files match manifest sha256' ($filesOk.ToString() + '/' + $fileTotal + ' bad=' + ($badFiles -join ','))
 $cfgA = Read-Json (Join-Path $memRoot '.config.json')
 Assert-That ((Get-JsonProp $cfgA 'memoryTopicDbEnabled') -eq $true) 'A2 .config.json memoryTopicDbEnabled=true'
-$agentsA = if (Test-Path -LiteralPath (Join-Path $homeA 'AGENTS.md')) { Get-Content -LiteralPath (Join-Path $homeA 'AGENTS.md') -Raw -Encoding UTF8 } else { '' }
-Assert-That ($agentsA -match 'dsh-memory-agents-template: v4') 'A3 AGENTS.md is the v4 template'
+Assert-That (-not (Test-Path -LiteralPath (Join-Path $homeA 'AGENTS.md'))) 'A3 installer no longer creates AGENTS.md'
 $patchA = Join-Path $homeA 'profiles\web\cordis.patch.yml'
 Assert-That ((Get-PatchIdRows $patchA) -eq 1) 'A4 cordis.patch.yml has exactly one dsh-memory row' ('rows=' + (Get-PatchIdRows $patchA))
 $junction = Join-Path $homeA 'profiles\node_modules\dsh-memory'
@@ -202,7 +201,7 @@ $missingSections = @()
 for ($i = 1; $i -le 11; $i++) { if ($rc.Output -notmatch ('\[' + $i + '/11\]')) { $missingSections += $i } }
 Assert-That ($missingSections.Count -eq 0) 'C1 all 11 report sections present' ('missing=' + ($missingSections -join ','))
 Assert-That ($rc.Output -match 'sha256 全部匹配') 'C2 payload completeness verified against manifest'
-Assert-That ($rc.Output -match 'v4 协议') 'C3 AGENTS.md v4 detected'
+Assert-That ($rc.Output -match '记忆协议由插件注入|AGENTS\.md 不存在|无 AGENTS\.md') 'C3 AGENTS.md read-only status reported'
 Assert-That ($rc.Output -match '已注册 · ') 'C4 patch registration detected (with form label)'
 Assert-That ($rc.Output -match '包名形式') 'C5 registration form recognised as package name (BUG-1)'
 Assert-That ($rc.Output -match 'junction 指向插件目录') 'C6 junction health check passed (BUG-2)'
@@ -234,7 +233,7 @@ $rd = Invoke-Installer $homeB @('-LocalPayload', $Payload, '-ProfileName', 'web'
 Assert-That ($rd.Code -eq 0) 'D0 install over legacy md exit code 0' ("exit=" + $rd.Code)
 $pluginB = Join-Path $homeB 'profiles\web\plugins\memory'
 Assert-That (Test-Path -LiteralPath (Join-Path $pluginB 'index.js')) 'D0a install still wrote plugin files (migration pending must not abort install)'
-Assert-That (Test-Path -LiteralPath (Join-Path $homeB 'AGENTS.md')) 'D0b install still wrote AGENTS.md'
+Assert-That (-not (Test-Path -LiteralPath (Join-Path $homeB 'AGENTS.md'))) 'D0b install did not touch AGENTS.md'
 Assert-That (Test-Path -LiteralPath (Join-Path $homeB 'profiles\web\cordis.patch.yml')) 'D0c install still registered the patch layer'
 Assert-That ($rd.Output -match '\[8/8\]') 'D0d install completed all 8 steps'
 Assert-That ($rd.Output -notmatch '异常终止|Cannot bind argument') 'D0e installer did not crash on legacy+host-running path (BUG-3)'
@@ -332,12 +331,14 @@ Assert-That $jTargetOk 'G5 junction points at the primary (desktop) plugin dir'
 # E. -Uninstall（保留记忆数据，保留 pending 标记的能力由 D1 覆盖写入端）
 # ===========================================================================
 Write-Host '[E] -Uninstall'
+$userAgentsPath = Join-Path $homeA 'AGENTS.md'
+[System.IO.File]::WriteAllText($userAgentsPath, "# user-owned AGENTS`nkeep-me`n", (New-Object System.Text.UTF8Encoding($false)))
 $ru = Invoke-Installer $homeA @('-Uninstall', '-ProfileName', 'web')
 Assert-That ($ru.Code -eq 0) 'E0 -Uninstall exit code 0' ("exit=" + $ru.Code)
 Assert-That ((Get-PatchIdRows $patchA) -eq 0) 'E1 patch registration removed (0 rows)'
 Assert-That (-not (Test-Path -LiteralPath $pluginDir)) 'E2 plugin dir moved away'
 Assert-That (Test-Path -LiteralPath (Join-Path $memRoot '.config.json')) 'E3 memory .config.json preserved'
-Assert-That (Test-Path -LiteralPath (Join-Path $homeA 'AGENTS.md')) 'E4 AGENTS.md preserved'
+Assert-That ((Get-Content -LiteralPath $userAgentsPath -Raw -Encoding UTF8) -match 'keep-me') 'E4 user AGENTS.md preserved'
 Assert-That (@(Get-ChildItem -LiteralPath (Join-Path $homeA 'profiles\web\plugins') -Directory -Filter '_uninstalled-memory-*').Count -ge 1) 'E5 plugin dir kept as _uninstalled-memory-<ts>'
 
 # ===========================================================================

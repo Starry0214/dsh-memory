@@ -1,6 +1,6 @@
 {
   "name": "@dsh-memory/desktop-app",
-  "version": "5.2.0",
+  "version": "5.2.2",
   "private": true,
   "description": "Tauri v2 desktop wrapper for DSH Memory Local Console (Roman UI + System Tray + Background Cloud Sync).",
   "scripts": {
