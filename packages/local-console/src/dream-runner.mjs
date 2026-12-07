@@ -274,38 +274,6 @@ export async function scanDreamCandidates({ ctx, core, paths, maxNotes = 12, pre
     const key = `topic:${t.id}`;
     if (dreamedMap[key] && dreamedMap[key] === hash) continue;
 
-    let candidateMatches = [];
-    if (preSearch && core && pendingNotes.length < 8) {
-      const querySeed = name
-        .replace(/^笔记[·.]cloud[\/·]/, "")
-        .replace(/^笔记[·.]/, "")
-        .replace(/\/[0-9a-f]{6,12}$/i, "")
-        .replace(/[-_]/g, " ")
-        .trim();
-      const bodyPreview = sents
-        .slice(-2)
-        .map((s) => String(s.text || ""))
-        .join(" ")
-        .replace(/[^\u4e00-\u9fa5A-Za-z0-9._-]+/g, " ")
-        .trim()
-        .slice(0, 60);
-      const q = (querySeed || bodyPreview || "").slice(0, 50).trim();
-      if (q) {
-        try {
-          const searchRes = await core.callTool("memory_search", { query: q, detail: false });
-          const txt = String(searchRes?.text || "");
-          const matches = [];
-          const re = /topic:(T-\d+)\s*(?:@\s*([a-z_()（）]+))?\s*「([^」]+)」/g;
-          let m;
-          while ((m = re.exec(txt)) !== null && matches.length < 4) {
-            if (m[1] === t.id) continue;
-            matches.push({ id: m[1], state: m[2] || "", name: m[3] });
-          }
-          candidateMatches = matches;
-        } catch {}
-      }
-    }
-
     const computedChars =
       Number(full?.chars ?? t.chars) || sents.reduce((sum, s) => sum + String(s.text || "").length, 0);
 
@@ -322,11 +290,54 @@ export async function scanDreamCandidates({ ctx, core, paths, maxNotes = 12, pre
         text: String(s.text || "").slice(0, 500),
         ts: s.ts || "",
       })),
-      candidateMatches,
+      candidateMatches: [],
     });
   }
 
   pendingNotes.sort((a, b) => (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0));
+
+  if (preSearch && core && pendingNotes.length) {
+    const preLimit = Math.min(pendingNotes.length, Math.max(1, Math.min(12, Number(maxNotes) || 12)));
+    for (let i = 0; i < preLimit; i++) {
+      const note = pendingNotes[i];
+      const querySeed = note.name
+        .replace(/^笔记[·.]cloud[\/·]/, "")
+        .replace(/^笔记[·.]/, "")
+        .replace(/\/[0-9a-f]{6,12}$/i, "")
+        .replace(/[-_]/g, " ")
+        .replace(/^(?:[A-Za-z]\s+(?:\d+\s+)?(?:工具\s+)?|Desktop\s+)+/, "")
+        .trim();
+      const bodyPreview = (note.sentences || [])
+        .slice(-2)
+        .map((s) => String(s.text || ""))
+        .join(" ")
+        .replace(/[^\u4e00-\u9fa5A-Za-z0-9._-]+/g, " ")
+        .trim()
+        .slice(0, 60);
+      const q = (querySeed || bodyPreview || "").slice(0, 50).trim();
+      if (!q) continue;
+      try {
+        const searchRes = await core.callTool("memory_search", { query: q, detail: false });
+        const txt = String(searchRes?.text || "");
+        const matches = [];
+        const seen = new Set([note.id]);
+        const reNew = /^\[(T-\d+)\]\s+(.+?)\s*（((?:active|draft|dormant|needs_review|archived)[^·）]*)(?:\s*·[^）]*)?）$/gm;
+        let m;
+        while ((m = reNew.exec(txt)) !== null && matches.length < 4) {
+          if (seen.has(m[1])) continue;
+          seen.add(m[1]);
+          matches.push({ id: m[1], state: m[3].trim(), name: m[2].trim() });
+        }
+        const reOld = /topic:(T-\d+)\s*(?:@\s*([a-z_()（）]+))?\s*「([^」]+)」/g;
+        while ((m = reOld.exec(txt)) !== null && matches.length < 4) {
+          if (seen.has(m[1])) continue;
+          seen.add(m[1]);
+          matches.push({ id: m[1], state: m[2] || "", name: m[3].trim() });
+        }
+        note.candidateMatches = matches;
+      } catch {}
+    }
+  }
 
   const pendingInstr = listPendingInstructions(ctx.store, { status: null })
     .filter((r) => r && (r.status === "pending" || r.status === "running"))
@@ -956,12 +967,7 @@ export class DreamSessionManager {
           createdAt: rawSnap.createdAt,
         };
 
-        const rawCtxWin = Math.max(8192, Math.min(2_000_000, Number(llmCfg.contextWindow) || 128_000));
-        const modelLower = String(llmCfg.model || "").toLowerCase();
-        const contextWindow =
-          (modelLower === "deepseek-chat" || modelLower === "deepseek-reasoner") && rawCtxWin > 131_072
-            ? 128_000
-            : rawCtxWin;
+        const contextWindow = Math.max(8192, Math.min(2_000_000, Number(llmCfg.contextWindow) || 128_000));
         const thresholdTokens = Math.floor(contextWindow * 0.7);
         const initialPrompt = buildInitialDreamPrompt(selection, extraPrompt);
         this.emit(session, "session_start", {
