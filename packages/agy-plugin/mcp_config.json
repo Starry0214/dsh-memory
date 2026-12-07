@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "dsh-memory": {
+      "command": "node",
+      "args": [
+        "C:/Users/Starry/.gemini/config/plugins/dsh-memory/mcp/server.mjs"
+      ]
+    }
+  }
+}

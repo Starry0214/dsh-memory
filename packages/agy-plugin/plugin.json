@@ -1,0 +1,11 @@
+{
+  "name": "dsh-memory",
+  "displayName": "DSH Shared Memory",
+  "version": "1.0.0",
+  "description": "Shared persistent memory plugin for Antigravity and DSH: shares mem.db topic store, enforces identical write/dream/export-view permissions, and injects session context.",
+  "suggestedPrompts": [
+    "Search our shared memory for recent decisions and pitfalls in this workspace",
+    "Record an important project decision or literal configuration using memory_note",
+    "Run a read-only self-check on the shared DSH memory database"
+  ]
+}

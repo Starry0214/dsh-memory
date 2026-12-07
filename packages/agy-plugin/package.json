@@ -1,0 +1,10 @@
+{
+  "name": "agy-dsh-memory",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Antigravity plugin sharing DSH memory SQLite database with full permission parity.",
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}
