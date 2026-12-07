@@ -629,10 +629,12 @@ export async function topicDbRenderSearchAsync(
   }
 
   // ② Cloud rerank
+  let rerankApplied = false;
   if (result.hits.length >= 2 && typeof rerankHits === "function") {
     try {
       const reranked = await rerankHits(q, result.hits);
       if (Array.isArray(reranked) && reranked.length) {
+        rerankApplied = reranked !== result.hits;
         result = { ...result, hits: reranked.slice(0, 10) };
       }
     } catch {
@@ -641,6 +643,12 @@ export async function topicDbRenderSearchAsync(
   } else if (result.hits.length > 10) {
     result = { ...result, hits: result.hits.slice(0, 10) };
   }
+
+  // 增强生效状态（让调用方/用户一眼看出向量、重排是否真的参与）
+  const semN = Array.isArray(semanticHits) ? semanticHits.length : 0;
+  const statusLine =
+    `[增强] 向量=${semN ? `参与(${semN}主题)` : "未参与"} 重排=${rerankApplied ? "已执行" : "未执行"}`;
+  noticeLine = noticeLine ? `${noticeLine}\n${statusLine}` : statusLine;
 
   return topicDbRenderSearch(store, q, {
     budget,
