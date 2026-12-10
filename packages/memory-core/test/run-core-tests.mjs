@@ -367,6 +367,29 @@ try {
     const rwRes = await enhCore.callTool("memory_search", { query: "完全不存在的口语提问" });
     assert.match(rwRes.text, /已自动改写为「memory-core」重搜/);
     assert.match(rwRes.text, /精排置顶测试目标/);
+
+    let seenSemQ = null;
+    let seenRerankQ = null;
+    const splitCore = createMemoryCore({
+      storeContext: storeCtx,
+      memoryRoot,
+      semanticProvider: async (_ctx, sq) => {
+        seenSemQ = sq;
+        return [{ topicId: topicB, score: 0.9 }];
+      },
+      rerankProvider: async (rq, hits) => {
+        seenRerankQ = rq;
+        return hits;
+      },
+    });
+    const splitRes = await splitCore.callTool("memory_search", {
+      query: "memory-core",
+      semanticQuery: "请问 memory-core 到底是怎么工作的？",
+      detail: true,
+    });
+    assert.equal(seenSemQ, "请问 memory-core 到底是怎么工作的？");
+    assert.equal(seenRerankQ, "请问 memory-core 到底是怎么工作的？");
+    assert.match(splitRes.text, /向量=参与/);
   });
 
   await runTest("T7: Batch 2 parity (memory_forget sentenceId, memory_note pending instr & subagent guard, factSupersedeJudge)", async () => {

@@ -602,6 +602,7 @@ export async function topicDbRenderSearchAsync(
     runWrite,
     semanticHits = null,
     rerankHits = null,
+    rerankQuery = null,
     zeroHitExpand = null,
     extraInboxHits = [],
     nullOnZeroHits = false,
@@ -632,7 +633,7 @@ export async function topicDbRenderSearchAsync(
   let rerankApplied = false;
   if (result.hits.length >= 2 && typeof rerankHits === "function") {
     try {
-      const reranked = await rerankHits(q, result.hits);
+      const reranked = await rerankHits(rerankQuery || q, result.hits);
       if (Array.isArray(reranked) && reranked.length) {
         rerankApplied = reranked !== result.hits;
         result = { ...result, hits: reranked.slice(0, 10) };

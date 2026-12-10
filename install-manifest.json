@@ -1,6 +1,6 @@
 {
   "version": "5.2.3",
-  "generatedAt": "2026-12-07T08:40:36.146Z",
+  "generatedAt": "2026-12-10T07:20:49.312Z",
   "files": [
     {
       "path": "AGENTS.template.md",
@@ -144,8 +144,8 @@
     },
     {
       "path": "packages/memory-core/src/cloud-enhance.mjs",
-      "bytes": 5565,
-      "sha256": "cb19d1c61260ddbc8886d421da0496aa1f2b4dac760e32a57d2afef5f564c35c"
+      "bytes": 7471,
+      "sha256": "1ec2020ba8a0be0337dba64e15645accdf30dcc1f354f8486ae8a0842a705a24"
     },
     {
       "path": "packages/memory-core/src/guards.mjs",
@@ -179,8 +179,8 @@
     },
     {
       "path": "packages/memory-core/src/search.mjs",
-      "bytes": 28131,
-      "sha256": "c4656616284337d68330dd89dc0895dda143a3f9e93b07f5accb2e0758192401"
+      "bytes": 28631,
+      "sha256": "413789275ed1f6a81d4eba800fbffd722dbdc48accfb6573f4c564b90ace4113"
     },
     {
       "path": "packages/memory-core/src/store.mjs",
@@ -189,8 +189,8 @@
     },
     {
       "path": "packages/memory-core/src/tools.mjs",
-      "bytes": 114770,
-      "sha256": "d4fc1251164a493aab33b51fe5631b7ffbcf06b88e8d7178d9f8826aa3d3e9a0"
+      "bytes": 114885,
+      "sha256": "ead74c157cb895c4fa059242dc6247d9790d9ecb90aaea81a26fc539f98cb685"
     },
     {
       "path": "panel-snapshot.js",
@@ -251,7 +251,7 @@
   ],
   "zip": {
     "name": "dsh-memory-5.2.3.zip",
-    "bytes": 1862798,
-    "sha256": "deb0387acac056c98cad720892c56e849bc98546b5c514e1b2f98abd78790e81"
+    "bytes": 1864025,
+    "sha256": "4a7d7e8a027eca4c8b1d39c1ddd6338ea1225d8d94afc5caf85213cf02c05096"
   }
 }

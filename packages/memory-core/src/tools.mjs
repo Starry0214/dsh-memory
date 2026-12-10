@@ -1101,10 +1101,11 @@ export function createMemoryCore(deps = {}) {
           throw err;
         }
 
+        const semanticQ = String(a.semanticQuery || "").trim() || q;
         let semanticHits = null;
         if (typeof semanticProvider === "function") {
           try {
-            semanticHits = await semanticProvider(ctx, q);
+            semanticHits = await semanticProvider(ctx, semanticQ);
           } catch {
             semanticHits = null;
           }
@@ -1130,6 +1131,7 @@ export function createMemoryCore(deps = {}) {
               runWrite: ctx.readonly || ctx.schemaMismatch ? null : ctx.runWrite,
               semanticHits,
               rerankHits: rerankProvider,
+              rerankQuery: semanticQ,
               zeroHitExpand: zeroHitRewriteProvider,
               extraInboxHits,
               nullOnZeroHits: useFallback,

@@ -122,6 +122,22 @@ const localApp = createLocalConsoleServer({
           { status: 200, headers: { "Content-Type": "application/json" } }
         );
       }
+      const sysContent = String((reqBody.messages || [])[0]?.content || "");
+      if (sysContent.includes("检索词提炼器")) {
+        const userQ = String((reqBody.messages || [])[1]?.content || "");
+        if (userQ.includes("__EXTRACT_FAIL__")) {
+          return new Response("upstream error", { status: 502 });
+        }
+        const kw = userQ.includes("独立本地控制台") || userQ.includes("本地控制台") ? "本地控制台" : userQ;
+        return new Response(
+          JSON.stringify({
+            model: reqBody.model,
+            usage: { prompt_tokens: 120, completion_tokens: 10, total_tokens: 130 },
+            choices: [{ message: { content: kw } }],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
       return new Response(
         JSON.stringify({
           model: reqBody.model,
@@ -1337,6 +1353,36 @@ try {
     } finally {
       try { st.close(); } catch {}
     }
+  });
+
+  await runTest("T18: /api/local/ask extracts BM25 keywords for natural-language queries & fails open on error", async () => {
+    const beforeCount = seenLlmBodies.length;
+    const nlAsk = await authedFetch(`${localUrl}/api/local/ask`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ query: "请问之前那个独立本地控制台到底是怎么完全解耦运行的？" }),
+    }).then((r) => r.json());
+
+    assert.equal(nlAsk.ok, true);
+    assert.equal(nlAsk.searchQuery, "本地控制台");
+    assert.equal(nlAsk.citations.length >= 1, true);
+    assert.equal(nlAsk.citations.some((c) => c.id === tid), true);
+    assert.match(nlAsk.answer, /本地控制台完全解耦/);
+
+    const askBodies = seenLlmBodies.slice(beforeCount);
+    assert.equal(askBodies.length, 2, "expected 1 keyword-extraction call + 1 synthesis call");
+    assert.equal(askBodies[0].max_tokens, 200);
+    assert.match(String(askBodies[0].messages?.[0]?.content || ""), /检索词提炼器/);
+
+    // Fail-open when keyword extraction fails
+    const failOpenRes = await authedFetch(`${localUrl}/api/local/ask`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ query: "__EXTRACT_FAIL__ 本地控制台" }),
+    }).then((r) => r.json());
+    assert.equal(failOpenRes.ok, true);
+    assert.equal(failOpenRes.searchQuery, "__EXTRACT_FAIL__ 本地控制台");
+    assert.equal(failOpenRes.citations.some((c) => c.id === tid), true);
   });
 } finally {
   await localApp.close();

@@ -1201,7 +1201,7 @@
       btn.textContent = "AI 归纳中…";
       $("#ask-answer-card").style.display = "block";
       $("#ask-model-badge").textContent = "思考中…";
-      $("#ask-answer-body").textContent = "正在检索本地记忆并交由通用 LLM 归纳总结…";
+      $("#ask-answer-body").textContent = "正在提炼检索词、检索本地记忆并交由通用 LLM 归纳总结…";
       $("#ask-citations").innerHTML = "";
       try {
         const data = await apiFetch("/api/local/ask", {
@@ -1227,7 +1227,8 @@
         if (data.searchText) {
           $("#search-output").textContent = data.searchText;
         }
-        $("#search-latency").textContent = `AI 归纳耗时 ${(data.durMs / 1000).toFixed(1)}s · 参考 ${(data.citations || []).length} 个主题`;
+        const kwHint = data.searchQuery && data.searchQuery !== q ? ` · 检索词：${data.searchQuery}` : "";
+        $("#search-latency").textContent = `AI 归纳耗时 ${(data.durMs / 1000).toFixed(1)}s · 参考 ${(data.citations || []).length} 个主题${kwHint}`;
       } catch (err) {
         $("#ask-model-badge").textContent = "异常";
         $("#ask-answer-body").textContent = `请求失败：${err && err.message ? err.message : err}`;

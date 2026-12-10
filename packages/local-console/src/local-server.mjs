@@ -47,6 +47,49 @@ function resolveEnhancerMemtopicDir(dataMemtopicDir, overrideDir = "") {
   return dataMemtopicDir;
 }
 
+const KEYWORD_EXTRACT_SYSTEM_PROMPT = [
+  "你是本地个人记忆库的检索词提炼器。用户输入可能是自然语言问题或检索词，记忆库底层同时支持 BM25 关键词检索和向量语义检索。",
+  "请自行判断并提取最适合 BM25 检索的核心关键词、专有名词、缩写、项目/工具名或高相关同义词，去掉口语助词、时间副词和无意义泛词（如“之前”“怎么”“那个”“请问”“为什么”）。",
+  "注意：",
+  "1. 不限制关键词数量，由你根据问题复杂度自行决定；若原输入本身已是精准关键词，可直接保留或补充少量高相关同义词/英文缩写。",
+  "2. 只输出提取后的检索词，用单个空格分隔，不要输出解释、标点、序号或 Markdown。",
+].join("\n");
+
+function sanitizeExtractedKeywords(raw, originalQuery) {
+  const cleaned = String(raw || "")
+    .replace(/[`"'“”‘’\[\]()（）*#•·]/g, " ")
+    .replace(/[\r\n,;，；、。！？!?]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return originalQuery;
+  const maxLen = Math.max(120, String(originalQuery || "").length * 3);
+  if (cleaned.length > maxLen) return originalQuery;
+  return cleaned;
+}
+
+async function extractBm25Keywords(q, llmCfg, fetchImpl) {
+  try {
+    const res = await callChatCompletion(
+      {
+        url: llmCfg.url,
+        model: llmCfg.model,
+        apiKey: llmCfg.apiKey,
+        maxTokens: 200,
+        timeoutMs: 15000,
+        thinkingEnabled: false,
+        messages: [
+          { role: "system", content: KEYWORD_EXTRACT_SYSTEM_PROMPT },
+          { role: "user", content: q },
+        ],
+      },
+      fetchImpl
+    );
+    return sanitizeExtractedKeywords(res?.content, q);
+  } catch {
+    return q;
+  }
+}
+
 function sendJson(res, status, payload) {
   const body = JSON.stringify(payload);
   res.writeHead(status, {
@@ -407,9 +450,15 @@ export function createLocalConsoleServer(opts = {}) {
         }
 
         const t0 = Date.now();
+        const fetchImpl = opts.fetchImpl || fetch;
+        const bm25Query = await extractBm25Keywords(q, llmCfg, fetchImpl);
         const ctx = await ensureStore();
         core.swapStoreContext(ctx);
-        const searchOut = await core.callTool("memory_search", { query: q, detail: true });
+        const searchOut = await core.callTool("memory_search", {
+          query: bm25Query,
+          semanticQuery: q,
+          detail: true,
+        });
         const searchText = String(searchOut?.text || "");
 
         // Extract top cited topic IDs and load up to 12,000 chars of raw sentences as RAG context
@@ -443,9 +492,10 @@ export function createLocalConsoleServer(opts = {}) {
         if (!contextBlocks.length && /未找到匹配|0 命中/.test(searchText)) {
           return sendJson(res, 200, {
             ok: true,
-            answer: `本地记忆库中未检索到与「${q}」直接相关的记录，请尝试更换更具体的关键词。`,
+            answer: `本地记忆库中未检索到与「${q}」直接相关的记录（检索词：${bm25Query}），请尝试更换更具体的关键词。`,
             citations: [],
             searchText,
+            searchQuery: bm25Query,
             model: llmCfg.model,
             durMs: Date.now() - t0,
           });
@@ -498,6 +548,7 @@ export function createLocalConsoleServer(opts = {}) {
           reasoning: llmResult.reasoning || "",
           citations,
           searchText,
+          searchQuery: bm25Query,
           model: llmResult.model || llmCfg.model,
           usage: llmResult.usage,
           durMs: Date.now() - t0,
