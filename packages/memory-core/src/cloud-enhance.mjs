@@ -62,8 +62,18 @@ export function createEnvSearchEnhancers(env = process.env, { memtopicDir = "" }
   const deps = {
     credentials: {
       resolve: async (ref) => {
-        const v = readCredential(ref);
-        return v ? { value: v } : null;
+        const nm = String(ref || "").trim();
+        const v = readCredential(nm);
+        if (v) return { value: v };
+        // exe 面板渠道（12-07 回归修复）：configToEnhancerEnv 把面板 key 放进传入 env
+        // 对象（MEMORY_EMBEDDING_API_KEY / MEMORY_RERANK_API_KEY），但该对象从未并入
+        // process.env，而 resolveEmbeddingKey / resolveRerankKey 只查 credentials.yaml
+        // 与 process.env —— 这里补 env[ref] 回退，恢复旧版「直填 key」语义。
+        if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(nm)) {
+          const ev = env[nm];
+          if (typeof ev === "string" && ev.trim()) return { value: ev.trim() };
+        }
+        return null;
       },
     },
     env,
