@@ -278,15 +278,37 @@ function resolveStatsPort(options) {
 }
 
 /**
+ * [panel-stats-auth 2026-12-19] DSH 0.3 起同进程 /dsh-memory/* 路由默认 required 鉴权：
+ * 浏览器/桌面壳转发进来的请求带凭据（桌面端为 HttpOnly 的 dsh-desktop-session Cookie），
+ * 而 Host 内部回环 GET stats.json 不带 Cookie ⇒ 401 ⇒ stats 永远 null（升级状态显示 unknown、超限退回物理口径）。
+ * 只把当前已准入请求的 cookie / authorization 原样转发给同进程回环 stats 端点，不落盘、不记日志。
+ * @param {object} request - inbound IncomingMessage (already admitted by DSH WebServer).
+ * @returns {{cookie?: string, authorization?: string}} headers safe to forward.
+ */
+function statsAuthHeadersFromRequest(request) {
+  const headers = (request && request.headers) || {}
+  const out = {}
+  const cookie = headers.cookie
+  const cookieText = Array.isArray(cookie)
+    ? cookie.filter((part) => typeof part === 'string' && part.length > 0).join('; ')
+    : (typeof cookie === 'string' ? cookie : '')
+  if (cookieText.trim()) out.cookie = cookieText
+  const authorization = headers.authorization
+  if (typeof authorization === 'string' && authorization.trim()) out.authorization = authorization
+  return out
+}
+
+/**
  * GET one JSON document from the same-process loopback Web server.
  * This is the production path (the main dsh-memory plugin uses the same
  * `http.get` recipe), so the Host half never depends on a global `fetch`.
  * @param {number} port - loopback port.
  * @param {string} pathname - request path.
  * @param {number} timeoutMs - hard timeout.
+ * @param {{cookie?: string, authorization?: string}} [extraHeaders] - forwarded admission credentials.
  * @returns {Promise<object | null>} parsed payload, or null on any failure.
  */
-function httpGetJson(port, pathname, timeoutMs) {
+function httpGetJson(port, pathname, timeoutMs, extraHeaders) {
   return new Promise((resolve) => {
     let settled = false
     const finish = (value) => {
@@ -295,8 +317,13 @@ function httpGetJson(port, pathname, timeoutMs) {
       resolve(value)
     }
     try {
+      const headers = { accept: 'application/json' }
+      if (extraHeaders && typeof extraHeaders === 'object') {
+        if (typeof extraHeaders.cookie === 'string' && extraHeaders.cookie) headers.cookie = extraHeaders.cookie
+        if (typeof extraHeaders.authorization === 'string' && extraHeaders.authorization) headers.authorization = extraHeaders.authorization
+      }
       const request = httpGet(
-        { host: '127.0.0.1', port, path: pathname, timeout: timeoutMs, headers: { accept: 'application/json' } },
+        { host: '127.0.0.1', port, path: pathname, timeout: timeoutMs, headers },
         (response) => {
           const status = Number(response.statusCode) || 0
           let body = ''
@@ -348,11 +375,15 @@ function httpGetJson(port, pathname, timeoutMs) {
 async function fetchStats(port, options) {
   const opts = options || {}
   if (!(port > 0)) return null
+  const authHeaders = opts.statsHeaders && typeof opts.statsHeaders === 'object' ? opts.statsHeaders : null
   if (typeof opts.fetch === 'function') {
     try {
+      const headers = { accept: 'application/json' }
+      if (authHeaders && typeof authHeaders.cookie === 'string' && authHeaders.cookie) headers.cookie = authHeaders.cookie
+      if (authHeaders && typeof authHeaders.authorization === 'string' && authHeaders.authorization) headers.authorization = authHeaders.authorization
       const response = await opts.fetch(`http://127.0.0.1:${port}/dsh-memory/stats.json`, {
         cache: 'no-store',
-        headers: { accept: 'application/json' },
+        headers,
       })
       if (!response) return null
       const status = Number(response.status)
@@ -364,7 +395,7 @@ async function fetchStats(port, options) {
       return null
     }
   }
-  return httpGetJson(port, '/dsh-memory/stats.json', STATS_TIMEOUT_MS)
+  return httpGetJson(port, '/dsh-memory/stats.json', STATS_TIMEOUT_MS, authHeaders)
 }
 
 /**
@@ -449,6 +480,100 @@ function makeLevelResolver(parents, explicit, ids) {
 }
 
 /**
+ * [panel-effective-overlimit 2026-12-19] 无 stats 时的只读有效口径统计（与 memtopic MemoryStore.topics() 同算法）：
+ *   ① 物理句行先扣 deleted.index（sentenceId 墓碑；无 sentenceId 的 legacy 记录按 topicId+sha 过滤）、
+ *      supersedes.index / sentences.supersedes_id 指向的旧句；
+ *   ② 再套用 merge.index + merge.record:<id> 的合并视图（主主题/明细只算保留的 refs，被合并源主题计 0）。
+ * 只用于 stats.json 不可用时的回退；stats 可用时以插件 stats.topicdb.overLimitTopics 为权威。
+ * @param {object} db - node:sqlite DatabaseSync (readOnly).
+ * @param {Function} all - prepared all() helper.
+ * @returns {Map<string, {count:number, chars:number}>} topicId → effective {count, chars}.
+ */
+function collectEffectiveTopicSums(db, all) {
+  const stats = new Map()
+  const metaValue = (key) => {
+    try {
+      const row = db.prepare('select value from meta where key = ?').get(key)
+      return row ? row.value : null
+    } catch {
+      return null
+    }
+  }
+  let rows = []
+  try {
+    rows = all('select id, topic_id, chars, sha, supersedes_id from sentences')
+  } catch {
+    return stats
+  }
+  const deletedIds = new Set()
+  const legacyByTopic = new Map()
+  try {
+    const deleted = JSON.parse(String(metaValue('deleted.index') || '[]'))
+    for (const entry of Array.isArray(deleted) ? deleted : []) {
+      if (!entry) continue
+      if (entry.sentenceId != null) deletedIds.add(String(entry.sentenceId))
+      else if (entry.sha) {
+        const key = String(entry.topicId || '')
+        if (!legacyByTopic.has(key)) legacyByTopic.set(key, new Set())
+        legacyByTopic.get(key).add(String(entry.sha))
+      }
+    }
+  } catch {
+    /* malformed tombstone ledger ⇒ keep raw rows (same fail-open as the store's lenient meta read) */
+  }
+  try {
+    const supersedes = JSON.parse(String(metaValue('supersedes.index') || '[]'))
+    for (const rec of Array.isArray(supersedes) ? supersedes : []) {
+      if (rec && rec.oldId != null) deletedIds.add(String(rec.oldId))
+    }
+  } catch {
+    /* ignore malformed index */
+  }
+  for (const row of rows) {
+    if (row && row.supersedes_id != null) deletedIds.add(String(row.supersedes_id))
+  }
+  for (const row of rows) {
+    if (!row) continue
+    const topicId = String(row.topic_id == null ? '' : row.topic_id)
+    if (deletedIds.has(String(row.id))) continue
+    const legacy = legacyByTopic.get(topicId)
+    if (legacy && legacy.has(String(row.sha == null ? '' : row.sha))) continue
+    const cur = stats.get(topicId) || { count: 0, chars: 0 }
+    cur.count += 1
+    cur.chars += num(row.chars)
+    stats.set(topicId, cur)
+  }
+  try {
+    const mergeIds = JSON.parse(String(metaValue('merge.index') || '[]'))
+    for (const id of Array.isArray(mergeIds) ? mergeIds : []) {
+      let rec = null
+      try {
+        rec = JSON.parse(String(metaValue(`merge.record:${id}`) || 'null'))
+      } catch {
+        rec = null
+      }
+      if (!rec || rec.undoneAt) continue
+      const applyRefs = (topicId, refs) => {
+        if (!topicId) return
+        const list = Array.isArray(refs) ? refs : []
+        stats.set(String(topicId), {
+          count: list.length,
+          chars: list.reduce((acc, ref) => acc + num(ref && ref.chars), 0),
+        })
+      }
+      if (rec.mainId) applyRefs(rec.mainId, rec.keep)
+      if (rec.childId) applyRefs(rec.childId, rec.child)
+      for (const source of Array.isArray(rec.sources) ? rec.sources : []) {
+        if (source && source.id) stats.set(String(source.id), { count: 0, chars: 0 })
+      }
+    }
+  } catch {
+    /* ignore malformed merge view; tombstone-effective sums still stand */
+  }
+  return stats
+}
+
+/**
  * Run every read-only query and derive the DB-side snapshot sections.
  * @param {object} db - opened `node:sqlite` database.
  * @param {number} now - epoch milliseconds.
@@ -463,6 +588,8 @@ function collectDatabase(db, now, dreamedMapArg) {
   for (const row of all('select topic_id, sum(chars) as chars, count(*) as n from sentences group by topic_id')) {
     sums.set(String(row.topic_id), { chars: num(row.chars), n: num(row.n) })
   }
+  // [panel-effective-overlimit] 有效口径（扣墓碑/取代/合并视图）；只给超限判定用，不回写物理统计。
+  const effectiveSums = collectEffectiveTopicSums(db, all)
   const parents = new Map()
   for (const row of all("select key, value from meta where key like 'parent:%'")) {
     parents.set(String(row.key).slice('parent:'.length), String(row.value))
@@ -604,7 +731,8 @@ function collectDatabase(db, now, dreamedMapArg) {
   const overLimit = []
   for (const topic of topics) {
     if (String(topic.state || '') === 'archived') continue
-    const sum = sums.get(String(topic.id))
+    // [panel-effective-overlimit 2026-12-19] 原实现误用 sums（物理句表 sum(chars)，含已压缩/已取代的墓碑旧行）⇒ 假超限。
+    const sum = effectiveSums.get(String(topic.id))
     const chars = sum ? sum.chars : 0
     if (chars <= PROJECT_CHAR_HARD) continue
     const name = String(topic.name || '')
@@ -1092,10 +1220,8 @@ export async function buildSnapshot(options) {
     global: readDocUsage(root, 'global.md'),
     index: readDocUsage(root, 'index.md'),
     dangling: String((ledger && ledger.progress && ledger.progress.dangling) || ''),
-    overLimitStuck:
-      ledger && ledger.overLimitStuck && typeof ledger.overLimitStuck === 'object'
-        ? Object.keys(ledger.overLimitStuck).length
-        : 0,
+    // [panel-effective-overlimit 2026-12-19] 滞留数只在「当前仍有效超限」的 id 上计；初值 0，待有效清单算出后回填。
+    overLimitStuck: 0,
     upgrade: {
       state: String((upgradeRaw && upgradeRaw.state) || 'unknown'),
       command: upgradeRaw && typeof upgradeRaw.command === 'string' ? upgradeRaw.command : null,
@@ -1143,8 +1269,23 @@ export async function buildSnapshot(options) {
 
   const safe = db.ok ? db : null
   const digestedIds = safe && safe.digestedIds instanceof Set ? safe.digestedIds : new Set()
-  if (safe && Array.isArray(safe.overLimit) && ledger && ledger.overLimitStuck && typeof ledger.overLimitStuck === 'object') {
-    const activeOverIds = new Set(safe.overLimit.map((item) => String((item && item.id) || '')))
+  // [panel-effective-overlimit 2026-12-19] 超限口径以 DSH 插件 stats.topicdb.overLimitTopics 为权威：
+  //   它由 index.js 的 effectiveOverLimitTopicsFromRows(store.topics()) 得出 —— chars 是有效值（已扣墓碑/取代/合并视图），
+  //   与本地控制台 Dream 扫描的 collectOverlimitTopicsFromStore、DSH Dream 体检同源。
+  //   safe.overLimit 的裸 SQL sum(sentences.chars) 只作 stats 不可用时的物理回退（含墓碑旧行，可能偏大）。
+  const statsOverLimit = topicdb && Array.isArray(topicdb.overLimitTopics) ? topicdb.overLimitTopics : null
+  const effectiveOverLimit = (statsOverLimit !== null ? statsOverLimit : (safe && Array.isArray(safe.overLimit) ? safe.overLimit : []))
+    .filter((item) => item && typeof item === 'object')
+    .map((item) => ({
+      id: String(item.id || ''),
+      name: String(item.name || ''),
+      chars: num(item.chars),
+      limit: num(item.limit),
+      tier: String(item.tier || ''),
+    }))
+    .filter((item) => item.id.length > 0)
+  if (ledger && ledger.overLimitStuck && typeof ledger.overLimitStuck === 'object') {
+    const activeOverIds = new Set(effectiveOverLimit.map((item) => item.id))
     healthBase.overLimitStuck = Object.keys(ledger.overLimitStuck).filter((k) => activeOverIds.has(k)).length
   }
   const topicdbCount = (key) => (topicdb && Number.isFinite(Number(topicdb[key])) ? Number(topicdb[key]) : null)
@@ -1166,7 +1307,7 @@ export async function buildSnapshot(options) {
       topicdb && topicdb.hierarchy && topicdb.hierarchy.counts && Number.isFinite(Number(topicdb.hierarchy.counts.unmapped))
         ? Number(topicdb.hierarchy.counts.unmapped)
         : 0,
-    overLimit: safe ? safe.overLimit.length : 0,
+    overLimit: effectiveOverLimit.length,
     sentencesSource: topicdb ? 'stats' : 'db-physical',
     checkpointSource: 'db',
   }
@@ -1219,7 +1360,7 @@ export async function buildSnapshot(options) {
     },
     topicsByState,
     lines: buildLines(safe, topicdb),
-    overLimit: safe ? safe.overLimit : [],
+    overLimit: effectiveOverLimit,
     reviewQueue: reviewSource.map(toReviewEntry),
     noteUnrefined: {
       topics: topicdb && topicdb.noteUnrefined ? num(topicdb.noteUnrefined.topics) : safe ? safe.noteUnrefined.topics : 0,
@@ -1277,7 +1418,7 @@ export async function handleSnapshot(request, response) {
   }
   let payload
   try {
-    payload = await buildSnapshot({ fresh: isRefreshRequest(request) })
+    payload = await buildSnapshot({ fresh: isRefreshRequest(request), statsHeaders: statsAuthHeadersFromRequest(request) })
   } catch (error) {
     payload = { ok: false, code: 'internal', message: String((error && error.message) || error) }
   }

@@ -37,7 +37,9 @@ window.__ModuleLoader__.load({
 					semanticSearch: { enabled: false, protocol: "openai-compatible", endpoint: "", baseUrl: "", apiKeyEnv: "", model: "", extraBody: null, extraHeaders: null, sentenceLevel: false },
 					reranker: { enabled: false, protocol: "openai-compatible", endpoint: "", baseUrl: "", apiKeyEnv: "", model: "", extraBody: null, extraHeaders: null, timeoutMs: 1800 },
 					queryExpansion: { enabled: false, protocol: "openai-compatible", endpoint: "", baseUrl: "", apiKeyEnv: "", model: "", extraBody: null, extraHeaders: null },
-					maintenanceLlm: { enabled: false, protocol: "openai-compatible", endpoint: "", baseUrl: "", apiKeyEnv: "", model: "", extraBody: null, extraHeaders: null }
+					maintenanceLlm: { enabled: false, protocol: "openai-compatible", endpoint: "", baseUrl: "", apiKeyEnv: "", model: "", extraBody: null, extraHeaders: null },
+					// [subagent-model 2026-12-19] 记忆插件子代理的独立模型路由；全空 = 跟随当前对话默认
+					subagentModel: { provider: "", model: "", reasoningEffort: "" }
 				}),
 				actions: {
 					// [2026-09-23] 草稿态 actions —— 输入期间只改草稿，不碰宿主值
@@ -57,6 +59,7 @@ window.__ModuleLoader__.load({
 						if (next.reranker && typeof next.reranker === "object") d.reranker = Object.assign({}, d.reranker, next.reranker);
 						if (next.queryExpansion && typeof next.queryExpansion === "object") d.queryExpansion = Object.assign({}, d.queryExpansion, next.queryExpansion);
 						if (next.maintenanceLlm && typeof next.maintenanceLlm === "object") d.maintenanceLlm = Object.assign({}, d.maintenanceLlm, next.maintenanceLlm);
+						if (next.subagentModel && typeof next.subagentModel === "object") d.subagentModel = Object.assign({ provider: "", model: "", reasoningEffort: "" }, next.subagentModel);
 						d.status = next.status || "ready";
 						d.revision = revision;
 					}
@@ -661,6 +664,90 @@ window.__ModuleLoader__.load({
 			);
 		}
 
+		// [subagent-model 2026-12-19] 记忆插件子代理模型路由设置（检查点写入 / 合并维护 / 压缩 / dream 自动整合共用）。
+		//   真值仍为 /dsh-memory/config（.config.json）；保存走整对象提交，避免半截配置。
+		function SubagentModelSection(props) {
+			const { useStore, setConfigField } = props;
+			const descStyle = props.descStyle || { color: "var(--dsw-alias-label-tertiary)", fontSize: "12px", fontWeight: 400, lineHeight: "18px" };
+			const saved = useStore((s) => s.subagentModel) || {};
+			const savedProvider = typeof saved.provider === "string" ? saved.provider : "";
+			const savedModel = typeof saved.model === "string" ? saved.model : "";
+			const savedEffort = typeof saved.reasoningEffort === "string" ? saved.reasoningEffort : "";
+			const [provider, setProvider] = react.useState(savedProvider);
+			const [model, setModel] = react.useState(savedModel);
+			const [effort, setEffort] = react.useState(savedEffort);
+			const [busy, setBusy] = react.useState(false);
+			const [notice, setNotice] = react.useState("");
+			const [error, setError] = react.useState("");
+			// 真值变化（保存成功/外部刷新）后同步草稿；输入期间 saved 不变，不会打断输入。
+			react.useEffect(() => {
+				setProvider(savedProvider);
+				setModel(savedModel);
+				setEffort(savedEffort);
+			}, [savedProvider, savedModel, savedEffort]);
+			const inputStyle = {
+				height: "32px", minWidth: "120px", flex: "1 1 140px", boxSizing: "border-box",
+				border: "1px solid var(--dsw-alias-border-l2)", borderRadius: "8px",
+				background: "var(--dsw-alias-bg-module-platform)", color: "var(--dsw-alias-label-primary)",
+				padding: "0 10px", font: "inherit", fontSize: "12px"
+			};
+			const btnStyle = (primary) => ({
+				height: "30px", padding: "0 12px", borderRadius: "8px", cursor: busy ? "default" : "pointer",
+				fontSize: "12px", whiteSpace: "nowrap", opacity: busy ? 0.6 : 1,
+				border: "1px solid var(--dsw-alias-border-l2)",
+				background: primary ? "var(--dsw-alias-bg-module-platform)" : "transparent",
+				color: "var(--dsw-alias-label-primary)"
+			});
+			const saveRoute = (next) => {
+				if (busy) return;
+				setBusy(true); setNotice(""); setError("");
+				Promise.resolve(setConfigField("subagentModel", next)).then((r) => {
+					setBusy(false);
+					if (r && r.ok === true) setNotice("已保存，下一次记忆子代理启动起生效");
+					else setError("保存失败：" + ((r && r.error) || "未知错误"));
+				}).catch((e) => {
+					setBusy(false);
+					setError("保存失败：" + ((e && e.message) || String(e)));
+				});
+			};
+			const onSave = () => {
+				const p = String(provider || "").trim(), m = String(model || "").trim(), e = String(effort || "").trim();
+				if (!p && !m && !e) { saveRoute({ provider: "", model: "", reasoningEffort: "" }); return; }
+				if (!p || !m) { setNotice(""); setError("Provider 与 Model 必须成对填写；都留空 = 跟随当前对话默认"); return; }
+				saveRoute({ provider: p, model: m, reasoningEffort: e });
+			};
+			const onClear = () => { if (!busy) saveRoute({ provider: "", model: "", reasoningEffort: "" }); };
+			const active = !!(savedProvider && savedModel);
+			return react.createElement("div", { style: { borderTop: "1px solid var(--dsw-alias-border-l2)", padding: "12px 0", display: "flex", flexDirection: "column", gap: "8px", width: "100%" } },
+				react.createElement("div", { style: { color: "var(--dsw-alias-label-primary)", fontSize: "13px", lineHeight: "20px", fontWeight: 500 } }, "记忆子代理模型（独立配置）"),
+				react.createElement("div", { style: descStyle }, "检查点写入、合并维护、压缩、自动整合（dream）等记忆插件子代理使用的模型；只影响这些子代理，不改主对话或其他子代理。Provider 与 Model 都留空 = 跟随当前对话默认；填好后下一次子代理启动生效。"),
+				react.createElement("div", { style: { display: "flex", flexWrap: "wrap", gap: "8px", alignItems: "center" } },
+					react.createElement("input", {
+						"aria-label": "子代理 Provider", placeholder: "Provider，如 deepseek / commandcode", style: inputStyle,
+						value: provider, disabled: busy,
+						onChange: (e) => { setProvider(e.target.value); setError(""); setNotice(""); }
+					}),
+					react.createElement("input", {
+						"aria-label": "子代理 Model", placeholder: "Model，如 deepseek-chat / deepseek/DeepSeek-V4.1-Flash", style: inputStyle,
+						value: model, disabled: busy,
+						onChange: (e) => { setModel(e.target.value); setError(""); setNotice(""); }
+					}),
+					react.createElement("input", {
+						"aria-label": "推理强度（可空）", placeholder: "推理强度（可空，留空用模型默认）", style: inputStyle,
+						value: effort, disabled: busy,
+						onChange: (e) => { setEffort(e.target.value); setError(""); setNotice(""); }
+					})
+				),
+				react.createElement("div", { style: { display: "flex", flexWrap: "wrap", gap: "8px", alignItems: "center" } },
+					react.createElement("button", { type: "button", disabled: busy, style: btnStyle(true), onClick: onSave }, busy ? "保存中…" : "保存模型路由"),
+					react.createElement("button", { type: "button", disabled: busy || !active, style: btnStyle(false), onClick: onClear }, "清空（跟随当前对话默认）"),
+					react.createElement("span", { style: Object.assign({}, descStyle, { marginLeft: "4px" }) }, "当前生效：" + (active ? (savedProvider + " / " + savedModel + (savedEffort ? " · 推理强度 " + savedEffort : "")) : "跟随当前对话默认"))
+				),
+				error ? react.createElement("div", { role: "alert", style: Object.assign({}, descStyle, { color: "var(--dsw-alias-state-error-primary, #d32f2f)" }) }, "⚠️ " + error) : null,
+				notice ? react.createElement("div", { style: Object.assign({}, descStyle, { color: "var(--dsw-alias-state-success-primary, #16a34a)" }) }, notice) : null
+			);
+		}
+
 		// 通用设置 → 记忆（一行一项：每个配置项独立一行，左标签右控件 + 分割线）
 		function MemorySettingsRow(props) {
 			const { useStore, setConfigField } = props;
@@ -762,6 +849,8 @@ window.__ModuleLoader__.load({
 						onChange: (e) => { Promise.resolve(setConfigField("monitorEnabled", e.target.checked)).then((r) => { if (!(r && r.ok === true)) setSaveState(false, "保存失败：" + ((r && r.error) || "")); else setSaveState(false, ""); }); }
 					})
 				),
+				// [subagent-model 2026-12-19] 记忆插件子代理的独立模型路由（用户自配；默认跟随当前对话）
+				react.createElement(SubagentModelSection, { useStore: useStore, setConfigField: setConfigField, descStyle: descStyle }),
 				// 行：统计面板入口（v2.4.3 起设置页不再内嵌汇总文本，详情由面板实时展示）
 				react.createElement("div", { style: rowStyle },
 					react.createElement("div", { style: labelStyle }, "记忆使用统计"),
@@ -2763,9 +2852,10 @@ window.__ModuleLoader__.load({
           status: 'loading',
           semanticSearch: { enabled: false, protocol: 'openai-compatible', endpoint: '', baseUrl: '', apiKeyEnv: '', model: '', extraBody: null, extraHeaders: null, sentenceLevel: false },
           reranker: { enabled: false, protocol: 'openai-compatible', endpoint: '', baseUrl: '', apiKeyEnv: '', model: '', extraBody: null, extraHeaders: null, timeoutMs: 1800 },
-          queryExpansion: { enabled: false },
-          maintenanceLlm: { enabled: false },
-        })
+	          queryExpansion: { enabled: false },
+	          maintenanceLlm: { enabled: false },
+	          subagentModel: { provider: '', model: '', reasoningEffort: '' },
+	        })
         React.useEffect(() => {
           let alive = true
           fetch('/dsh-memory/config', { cache: 'no-store' })

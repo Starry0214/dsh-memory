@@ -2503,6 +2503,11 @@ function buildActivationSpec(req, shape) {
   return Object.assign(head, { request: body }, tail);
 }
 SUBAGENT_TEST_HOOKS.buildSpec = (req, shape) => buildActivationSpec(req, shape);
+// [subagent-model] 门用钩子：纯函数直调（不触达真实宿主/父会话）
+SUBAGENT_TEST_HOOKS.normalizeModelCfg = normalizeSubagentModelCfg;
+SUBAGENT_TEST_HOOKS.modelAgentOptions = (cfg) => subagentModelAgentOptions(cfg);
+// [panel-overlimit-effective 2026-12-19] 面板有效口径超限清单（纯函数，测试直调）
+SUBAGENT_TEST_HOOKS.effectiveOverLimitTopicsFromRows = (topics, levelMap) => effectiveOverLimitTopicsFromRows(topics, levelMap);
 // ═══════════ v3.4.8（2026-10-26）命令结果回传队列 ═══════════
 // 背景：宿主 dsh-commands 契约里 `command/run|done` 是 log-only、"never model surface" ⇒ 人工执行
 //   /memory-search、/session-search 的结果只渲染在 UI 上，模型完全看不到（2026-10-26 实测 seq 9512/9513：
@@ -5100,6 +5105,30 @@ function listOverLimitTopicsFromDb(store, opts) {
   } else {
     out.sort((a, b) => b.chars - a.chars);   // 4.5.38 旧口径（开关关闭时逐字回退）
   }
+  return out;
+}
+/**
+ * [panel-overlimit-effective 2026-12-19] 面板「超限主题」清单（有效口径，与 store.topics()/本地控制台同源）。
+ * 入参必须是 store.topics() 的行：chars 已扣墓碑/取代/合并视图（刚被 note-compact 收敛成指针的笔记只剩几十字）。
+ * 绝不能拿物理 sentences 表的 sum(chars) 判超限——被压缩/拆分/取代的旧行仍永久留在表里，会报出大批假超限。
+ * 判定：非 archived；按名称识别索引档（上限 200000），按 levelMap 区分明细档（40000）与主档（9000）。
+ */
+function effectiveOverLimitTopicsFromRows(topics, levelMap) {
+  const out = [];
+  const list = Array.isArray(topics) ? topics : [];
+  for (const t of list) {
+    if (!t || !t.id) continue;
+    if (String(t.state || "") === "archived") continue;
+    const chars = Number(t.chars || 0);
+    if (!(chars > PROJECT_CHAR_HARD)) continue;
+    const name = String(t.name || "");
+    const lv = levelMap && typeof levelMap.get === "function" ? String(levelMap.get(t.id) || "") : "";
+    const tier = INDEX_TOPIC_NAME_RE.test(name) ? "index" : (lv === "detail" ? "detail" : "main");
+    const limit = tier === "index" ? INDEX_TOPIC_CHAR_LIMIT : (tier === "detail" ? DETAIL_TOPIC_CHAR_LIMIT : PROJECT_CHAR_HARD);
+    if (chars <= limit) continue;
+    out.push({ id: String(t.id), name: name, chars: chars, limit: limit, tier: tier });
+  }
+  out.sort((a, b) => (b.chars - a.chars) || String(a.id).localeCompare(String(b.id)));
   return out;
 }
 // [dream 待审裁决][2026-11-04] 待审队列（needs_review）取最旧 N 条 + 摘录，供 dream 任务书。
@@ -9184,6 +9213,27 @@ function resolveInjectUsedOnce(sessionId) {
 //  - staleSessionDays: 漏网会话检测阈值（天），默认 5
 //  - staleAction:      漏网处理动作（v1.12.18 起同时决定 /dream 是否带归档）：remind=仅提醒，/dream 不含归档 | silent=后台自动归档，/dream 先归档再整合 | approval=确认后才归档，/dream 不含归档
 // v1.7.1：默认 staleAction=remind（仅提醒，不自动 spawn 子代理——实测漏网归档子代理单会话可烧数百万 token）
+// [subagent-model 2026-12-19] 记忆插件子代理的独立模型路由（用户可配；未配置/半配置 ⇒ 跟随父会话当前模型）。
+//   形状：{ provider, model, reasoningEffort }；provider/model 必须成对，reasoningEffort 可空（空 = 所选模型默认强度）。
+//   只作用于本插件经 startSubagentCompat 发起的子代理（检查点 / 维护 / 压缩 / dream）；不碰主对话、普通子代理与 fork。
+function normalizeSubagentModelCfg(raw) {
+  const src = (raw && typeof raw === "object" && !Array.isArray(raw)) ? raw : {};
+  const pick = (v) => (typeof v === "string" ? v.trim().slice(0, 256) : "");
+  const provider = pick(src.provider);
+  const model = pick(src.model);
+  const reasoningEffort = pick(src.reasoningEffort);
+  // 半配置（只填了 provider 或只填了 model）= 未配置：回落跟随父会话，绝不产出半截 agentOptions
+  if (!provider || !model) return { provider: "", model: "", reasoningEffort: "" };
+  return { provider, model, reasoningEffort };
+}
+// 取当前生效路由的 agentOptions 形状；未配置 ⇒ null（调用方保持原样、继承父会话）
+function subagentModelAgentOptions(cfg) {
+  const r = normalizeSubagentModelCfg((cfg || PLUGIN_CFG || {}).subagentModel);
+  if (!r.provider || !r.model) return null;
+  const out = { provider: r.provider, model: r.model };
+  if (r.reasoningEffort) out.reasoningEffort = r.reasoningEffort;
+  return out;
+}
 const DEFAULT_CFG = { staleSessionDays: 5, staleAction: "remind", integrateEnabled: false, integrateDays: 7, active: true, monitorEnabled: true, spiralRemind: true, initGuideEnabled: true, updateCheckEnabled: true, regressionEnabled: true, maintTriggerChars: 1100, spiralBreak: true, brkLevel: 3, brkHardAbort: false, brkSameN: 3, brkMaxDeny: 3, brkMinSteps: 4,
   // v3.2.0（2026-10-02 Wave 1）：折叠「一次逻辑调用被观测两次」——ptc 嵌套调用与其外壳 run_code 各产生一次观测
   //   （2026-10-02 红队实证：同一次 pwsh 失败被双计 neg、两侧 resKey 略异又虚增 uniq ⇒ 被 batchLike 误判成"批量进展"）。
@@ -9227,7 +9277,9 @@ const DEFAULT_CFG = { staleSessionDays: 5, staleAction: "remind", integrateEnabl
   //     （T-0474 余 45 字 / T-0475 余 22 字，再 append 一句即击穿）
   indexAutoRollover: true,
   // [4.5.43] 字面量通道复活：检查点落盘后自动抽取精确字面量写入索引档（db 优先、失败回落 md；false 一键关闭回滚）
-  checkpointLiteralDeposit: true };
+  checkpointLiteralDeposit: true,
+  // [subagent-model 2026-12-19] 默认全空 = 跟随当前对话默认（旧行为）；配置后仅覆盖记忆插件子代理。
+  subagentModel: { provider: "", model: "", reasoningEffort: "" } };
 
 
 // v1.11.0：active = 记忆活跃开关（独立于 DSH 进程启停）——
@@ -9345,7 +9397,9 @@ function cfgEffectiveLine() {
     + " integrateEnabled=" + (PLUGIN_CFG.integrateEnabled ? "true(" + PLUGIN_CFG.integrateDays + "天/次)" : "false")
     + " monitorEnabled=" + PLUGIN_CFG.monitorEnabled
     // [topicdb] 生效行加一列；flag 关时显示"关(md 路径)"，是唯一一处 flag 关也可观察的差异
-    + " topicdb=" + (PLUGIN_CFG.memoryTopicDbEnabled ? "开(主题账本)" : "关(md 路径)");
+    + " topicdb=" + (PLUGIN_CFG.memoryTopicDbEnabled ? "开(主题账本)" : "关(md 路径)")
+    // [subagent-model] 记忆子代理模型路由生效值：未配置显示"跟随父会话"
+    + " subagentModel=" + (() => { const r = normalizeSubagentModelCfg(PLUGIN_CFG.subagentModel); return (r.provider && r.model) ? (r.provider + "/" + r.model + (r.reasoningEffort ? "(" + r.reasoningEffort + ")" : "")) : "跟随父会话"; })();
 }
 
 // 归一化配置：settings 值或 cordis config → 合法 PLUGIN_CFG
@@ -9396,6 +9450,8 @@ function normalizeCfg(raw) {
   if (typeof cfg.indexAutoRollover !== "boolean") cfg.indexAutoRollover = DEFAULT_CFG.indexAutoRollover;
   // [4.5.43] 字面量通道复活开关归一（默认 true，关 ⇒ 检查点不再触发字面量抽取与写入）
   if (typeof cfg.checkpointLiteralDeposit !== "boolean") cfg.checkpointLiteralDeposit = DEFAULT_CFG.checkpointLiteralDeposit;
+  // [subagent-model] 记忆子代理模型路由归一：非法形状/半配置 ⇒ 全空（跟随父会话）
+  cfg.subagentModel = normalizeSubagentModelCfg(cfg.subagentModel);
   // [4.5.46] 4 项云端增强配置全部去厂商默认、统一使用 endpoint/extraBody/extraHeaders 与 enabled 强制门
   cfg.semanticSearch = semanticMod.normalizeSemanticCfg(cfg.semanticSearch);
   // [4.5.46] 可选云端增强配置归一（默认全关闭；非法值自动回落；绝不落盘明文 Key）
@@ -12086,6 +12142,7 @@ function topicDbStatsSnapshot() {
     //   面板按 state/stage 渲染"升级状态"一行并给出可复制的升级命令（只读展示）。
     upgrade: topicDbUpgradeSummary(),
     reviewQueue: [],         // 待审队列前 5 条（面板可点开；excerpt 即 memory_read 的前几句）
+    overLimitTopics: [],     // [panel-overlimit-effective] 有效口径超限清单（store.topics() 的 chars，非物理句表 sum）
     health: { ok: 0, failed: 0, txDepthLeak: 0, lastWriteAt: null, lastImportAt: null, lastError: null, topicHealth: null },
     // [4.5.2 P1-3] 会话笔记未提炼统计（口径 A：最后一条指针之后的句数；只读）
     noteUnrefined: { topics: 0, sentences: 0, total: 0, items: [] },
@@ -12134,6 +12191,15 @@ function topicDbStatsSnapshot() {
       lastWrite = Math.max(lastWrite, Number(t.updatedAt || t.createdAt || 0));
     }
     out.needsReview = Number(out.topicsByState.needs_review || 0);
+    // [panel-overlimit-effective 2026-12-19] 面板超限清单改由权威有效口径派生（同一次 topics() 快照，不额外扫库）。
+    //   老实现由 panel-snapshot.js 直接 sum(sentences.chars)：把 note-compact 墓碑旧行/已被取代旧行也计入 ⇒ 大批假超限。
+    try {
+      const olLevels = topicDbLevelMap(store, topics);
+      out.overLimitTopics = effectiveOverLimitTopicsFromRows(topics, olLevels);
+    } catch (eOL) {
+      out.overLimitTopics = [];
+      cwarn("[dsh-memory] [topicdb] 面板有效口径超限清单计算失败（降级为空）:", (eOL && eOL.message) || String(eOL));
+    }
     // [topicdb][task-27] 三级结构口径：**主数字切回 store.topicCounts() 同源**（gov-builder task-24 已把 O(n²) 修成单遍，
     //   实测 未落树 17.9ms / 落树 20.1ms），同时保留 task-22 的**单遍派生**做**交叉校验**：
     //   两边 main/details/archived/merged/sentences/physicalSentences 必须逐项相等；不等 ⇒ 显式告警 + degraded 标记，
@@ -15772,7 +15838,7 @@ export default {
                 if (org && !/^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(String(org))) return reply(403, { ok: false, error: "cross-origin denied" });
               } catch (e) { return reply(403, { ok: false, error: "bad origin" }); }
               let body = "";
-              const finish = () => {
+              const finish = async () => {
                 let patch;
                 try { patch = JSON.parse(body || "{}"); } catch (e) { return reply(400, { ok: false, error: "invalid json" }); }
                 if (!patch || typeof patch !== "object" || Array.isArray(patch)) return reply(400, { ok: false, error: "patch must be an object" });
@@ -15780,13 +15846,37 @@ export default {
                 const WRITABLE = new Set(["staleSessionDays", "staleAction", "integrateEnabled", "integrateDays", "active",
                   "monitorEnabled", "spiralRemind", "regressionEnabled", "initGuideEnabled", "updateCheckEnabled",
                   "spiralBreak", "brkLevel", "brkHardAbort", "brkSameN", "brkMaxDeny", "brkMinSteps", "maintTriggerChars",
-                  "recallPerTurn", "rebuildLearnings", "verifyBeforeAct", "semanticSearch", "reranker", "queryExpansion", "maintenanceLlm", "dreamPrescreen"]);   // [4.5.15] 每轮提醒 / R2 learnings 开关；[4.5.17] verifyBeforeAct；[4.5.13 Part A] 预筛开关可写 + 热更新（dreamPrescreen 保持在末尾：门 S-4 静态断言 `"dreamPrescreen"]`）
+                  "recallPerTurn", "rebuildLearnings", "verifyBeforeAct", "semanticSearch", "reranker", "queryExpansion", "maintenanceLlm", "subagentModel", "dreamPrescreen"]);   // [4.5.15] 每轮提醒 / R2 learnings 开关；[4.5.17] verifyBeforeAct；[4.5.13 Part A] 预筛开关可写 + 热更新；[subagent-model] 记忆子代理模型路由（dreamPrescreen 保持在末尾：门 S-4 静态断言 `"dreamPrescreen"]`）
                 const clean = {};
                 for (const [k, v] of Object.entries(patch)) {
                   if (!WRITABLE.has(k)) return reply(400, { ok: false, error: "field not writable: " + k });
                   clean[k] = v;
                 }
                 if (!Object.keys(clean).length) return reply(400, { ok: false, error: "empty patch" });
+                // [subagent-model 2026-12-19] 记忆子代理模型路由校验：provider/model 成对；两空=跟随当前对话（清除覆盖）。
+                //   若宿主 llm 服务在线，先 resolveCallConfig 实测（provider/model/effort 任一非法当场 400，不落盘坏配置）；
+                //   宿主服务缺失（旧宿主/headless）⇒ 仅形状校验，真正校验仍由宿主 spawn 时 validateModelSelection 兜底。
+                if (Object.prototype.hasOwnProperty.call(clean, "subagentModel")) {
+                  const smRaw = clean.subagentModel;
+                  if (!smRaw || typeof smRaw !== "object" || Array.isArray(smRaw)) return reply(400, { ok: false, error: "subagentModel 必须是对象 { provider, model, reasoningEffort }" });
+                  for (const k of ["provider", "model", "reasoningEffort"]) {
+                    if (smRaw[k] !== undefined && smRaw[k] !== null && typeof smRaw[k] !== "string") return reply(400, { ok: false, error: "subagentModel." + k + " 必须是字符串" });
+                  }
+                  const smNorm = normalizeSubagentModelCfg(smRaw);
+                  const smAnyFilled = ["provider", "model", "reasoningEffort"].some((k) => typeof smRaw[k] === "string" && smRaw[k].trim() !== "");
+                  if (smAnyFilled && !(smNorm.provider && smNorm.model)) return reply(400, { ok: false, error: "subagentModel.provider 与 subagentModel.model 必须成对填写（都留空 = 跟随当前对话默认）" });
+                  if (smNorm.provider && smNorm.model) {
+                    let llmSvc = null;
+                    try { llmSvc = ctx.get("llm"); } catch (eL0) { llmSvc = null; }
+                    if (llmSvc && typeof llmSvc.resolveCallConfig === "function") {
+                      const sel = { provider: smNorm.provider, model: smNorm.model };
+                      if (smNorm.reasoningEffort) sel.reasoningEffort = smNorm.reasoningEffort;
+                      try { await Promise.resolve(llmSvc.resolveCallConfig(sel)); }
+                      catch (eL1) { return reply(400, { ok: false, error: "子代理模型路由校验失败：" + String((eL1 && eL1.message) || eL1) }); }
+                    }
+                  }
+                  clean.subagentModel = smNorm;
+                }
                 // 与 DEFAULT_CFG 合并后用 normalizeCfg 强校验（非法值会被归一化回默认，不会落盘垃圾）
                 const merged = { ...readUserCfg(), ...clean };
                 const checked = normalizeCfg({ ...DEFAULT_CFG, ...merged });
@@ -15795,6 +15885,8 @@ export default {
                 for (const k of Object.keys(merged)) if (WRITABLE.has(k)) persist[k] = checked[k];
                 // 若用户改回默认值，则从用户文件移除该键（保持"用户文件只存显式覆盖"语义）
                 for (const k of Object.keys(persist)) if (persist[k] === DEFAULT_CFG[k]) delete persist[k];
+                // [subagent-model] 对象型配置“恢复默认”：清空后不写入用户文件（保持只存显式覆盖）
+                if (persist.subagentModel && !persist.subagentModel.provider && !persist.subagentModel.model) delete persist.subagentModel;
                 try {
                   if (!writeUserCfg(persist)) return reply(500, { ok: false, error: "readback mismatch (未落盘)" });
                 } catch (e) { return reply(500, { ok: false, error: "write failed: " + (e && e.message ? e.message : String(e)) }); }
@@ -15819,7 +15911,7 @@ export default {
               };
               try {
                 req.on("data", (c) => { body += c; if (body.length > 65536) { req.destroy(); } });
-                req.on("end", finish);
+                req.on("end", () => { Promise.resolve(finish()).catch((eFin) => { try { if (!res.writableEnded) reply(500, { ok: false, error: "config update failed: " + ((eFin && eFin.message) || String(eFin)) }); } catch (eFin0) {} }); });
                 req.on("error", () => reply(400, { ok: false, error: "request error" }));
               } catch (e) { return reply(400, { ok: false, error: "cannot read body" }); }
             }
@@ -17069,13 +17161,25 @@ DREAM_TEST_HOOKS.limits = { main: PROJECT_CHAR_HARD, detail: DETAIL_TOPIC_CHAR_L
       };
     }
     async function startSubagentCompat(s, opts) {
+      // [subagent-model 2026-12-19] 记忆插件全部子代理的统一收口：用户配置了 subagentModel ⇒ 以 agentOptions
+      //   覆盖父会话默认（DSH 0.3 起 startActivation(spec) 顶层 spec.agentOptions，0.1.x 的 start("spawn", req) 同键）；
+      //   未配置 ⇒ 不传 agentOptions，完全沿用旧行为（继承父会话当前模型）。调用方显式传入的 agentOptions 优先。
+      const reqIn = Object.assign({}, opts || {});
+      if (reqIn.agentOptions === undefined) {
+        const routeOpts = subagentModelAgentOptions();
+        if (routeOpts) {
+          reqIn.agentOptions = routeOpts;
+          try { clog("[dsh-memory] 子代理模型路由：" + String(reqIn.label || "(no-label)") + " → " + routeOpts.provider + "/" + routeOpts.model + (routeOpts.reasoningEffort ? " (effort=" + routeOpts.reasoningEffort + ")" : "")); } catch (eRouteLog) {}
+          try { monitorEvent("spawn", "route " + routeOpts.provider + "/" + routeOpts.model); } catch (eRouteMon) {}
+        }
+      }
       if (typeof s.start === "function") {
         // 0.1.x 原路（一字不改），只摘掉 0.2.x 专有字段，防旧后端把未知字段当校验错误
-        const legacy = Object.assign({}, opts || {});
+        const legacy = Object.assign({}, reqIn);
         delete legacy.agentPreset;   // [P4-A] 0.1.x 的 start() 不认识 preset
         return s.start("spawn", legacy);
       }
-      const req = Object.assign({}, opts || {});
+      const req = reqIn;
       const shape = SUBAGENT_SPEC_SHAPE;
       if (shape) return mapActivationResult(await s.startActivation(buildActivationSpec(req, shape)));
       // 形状探测：先 flat（桌面 0.2.2 主流）；形状类错误 ⇒ nested 重试一次并缓存
