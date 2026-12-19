@@ -55,6 +55,23 @@ const app = createHttpMemoryServer({
     { id: "sync-1", token: TOK_SYNC, role: "sync_daemon", client: "local-sync" },
     { id: "viewer-1", token: TOK_RO_HASH, role: "readonly", client: "viewer" },
   ],
+  allowLocalCimd: true,
+  cimdFetcher: async (url) => {
+    if (url === "https://accountlinking.example.test/clientidmetadata/gemini.json") {
+      return new Response(
+        JSON.stringify({
+          client_id: url,
+          client_name: "Gemini CIMD Client",
+          redirect_uris: ["https://vertexaisearch.cloud.google.com/oauth-redirect"],
+          grant_types: ["authorization_code", "refresh_token"],
+          response_types: ["code"],
+          token_endpoint_auth_method: "none",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
+    return new Response("Not Found", { status: 404 });
+  },
   log: () => {},
 });
 
@@ -384,6 +401,325 @@ try {
     }).then((r) => r.json());
     assert.equal(bp.ok, true);
     assert.match(bp.globalMd, /starry/);
+  });
+
+  await runTest("T7: OAuth 2.1 Discovery (RFC 9728 / 8414), 401 WWW-Authenticate & CORS", async () => {
+    const preflight = await fetch(`${baseUrl}/mcp`, { method: "OPTIONS" });
+    assert.equal(preflight.status, 204);
+    assert.match(preflight.headers.get("access-control-expose-headers") || "", /WWW-Authenticate/);
+
+    const unauthMcp = await fetch(`${baseUrl}/mcp`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" }),
+    });
+    assert.equal(unauthMcp.status, 401);
+    const wwwAuth = unauthMcp.headers.get("www-authenticate") || "";
+    assert.match(wwwAuth, /resource_metadata="http:\/\/127\.0\.0\.1:\d+\/\.well-known\/oauth-protected-resource\/mcp"/);
+
+    const prm = await fetch(`${baseUrl}/.well-known/oauth-protected-resource/mcp`).then((r) => r.json());
+    assert.equal(prm.resource, `${baseUrl}/mcp`);
+    assert.deepEqual(prm.authorization_servers, [baseUrl]);
+
+    const asm = await fetch(`${baseUrl}/.well-known/oauth-authorization-server`).then((r) => r.json());
+    assert.equal(asm.issuer, baseUrl);
+    assert.equal(asm.authorization_endpoint, `${baseUrl}/oauth/authorize`);
+    assert.equal(asm.token_endpoint, `${baseUrl}/oauth/token`);
+    assert.equal(asm.registration_endpoint, `${baseUrl}/oauth/register`);
+    assert.deepEqual(asm.code_challenge_methods_supported, ["S256"]);
+    assert.equal(asm.client_id_metadata_document_supported, true);
+
+    // Reverse proxy headers (X-Forwarded-Proto / Host)
+    const proxiedAsm = await fetch(`${baseUrl}/.well-known/openid-configuration`, {
+      headers: { "X-Forwarded-Proto": "https", "X-Forwarded-Host": "mem.example.com" },
+    }).then((r) => r.json());
+    assert.equal(proxiedAsm.issuer, "https://mem.example.com");
+    assert.equal(proxiedAsm.token_endpoint, "https://mem.example.com/oauth/token");
+  });
+
+  await runTest("T8: OAuth 2.1 DCR + PKCE (S256) + /mcp + Refresh Rotation + Revoke", async () => {
+    const regResp = await fetch(`${baseUrl}/oauth/register`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        client_name: "Gemini Web Test",
+        redirect_uris: [
+          "https://vertexaisearch.cloud.google.com/oauth-redirect",
+          "https://oauth-redirect.googleusercontent.com/r/*",
+          "http://127.0.0.1:8888/callback",
+          "http://localhost:9001/cb1",
+          "http://localhost:9002/cb2",
+          "http://localhost:9003/cb3",
+        ],
+        token_endpoint_auth_method: "none",
+      }),
+    });
+    assert.equal(regResp.status, 201);
+    const client = await regResp.json();
+    assert.ok(client.client_id.startsWith("dshm_cid_"));
+    assert.equal(client.redirect_uris.length, 6);
+
+    const redirectUri = "https://vertexaisearch.cloud.google.com/oauth-redirect";
+    const verifier = "verifier_" + crypto.randomBytes(32).toString("base64url");
+    const challenge = crypto.createHash("sha256").update(verifier, "ascii").digest("base64url");
+    const resource = `${baseUrl}/mcp`;
+    const state = "st-" + crypto.randomBytes(6).toString("hex");
+
+    // Invalid redirect_uri must return 400 HTML (no redirect)
+    const badRedir = await fetch(
+      `${baseUrl}/oauth/authorize?response_type=code&client_id=${encodeURIComponent(client.client_id)}&redirect_uri=${encodeURIComponent("https://evil.example.com/cb")}&code_challenge=${challenge}&code_challenge_method=S256`
+    );
+    assert.equal(badRedir.status, 400);
+
+    // Fetch consent page and extract CSRF token (ensure CSP does not block cross-origin 302 redirect via form-action 'self')
+    const authUrl = `${baseUrl}/oauth/authorize?response_type=code&client_id=${encodeURIComponent(client.client_id)}&redirect_uri=${encodeURIComponent(redirectUri)}&state=${encodeURIComponent(state)}&code_challenge=${encodeURIComponent(challenge)}&code_challenge_method=S256&scope=${encodeURIComponent("mcp:tools")}&resource=${encodeURIComponent(resource)}`;
+    const authGetResp = await fetch(authUrl);
+    const authCsp = authGetResp.headers.get("content-security-policy") || "";
+    assert.ok(!/form-action/i.test(authCsp), `CSP must not restrict form-action cross-origin OAuth redirect: ${authCsp}`);
+    const authPage = await authGetResp.text();
+    const csrfMatch = /name="csrf"\s+value="([^"]+)"/.exec(authPage);
+    assert.ok(csrfMatch && csrfMatch[1], "CSRF token must be rendered on /oauth/authorize");
+    const csrf = csrfMatch[1];
+
+    // sync_daemon token must be rejected from OAuth browser login
+    const syncReject = await fetch(`${baseUrl}/oauth/authorize`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        client_id: client.client_id,
+        redirect_uri: redirectUri,
+        state,
+        code_challenge: challenge,
+        code_challenge_method: "S256",
+        scope: "mcp:tools",
+        resource,
+        csrf,
+        action: "approve",
+        credential: TOK_SYNC,
+      }),
+    });
+    assert.equal(syncReject.status, 401);
+
+    // Approve with TOK_GEMINI -> 302 redirect with code
+    const approveResp = await fetch(`${baseUrl}/oauth/authorize`, {
+      method: "POST",
+      redirect: "manual",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        client_id: client.client_id,
+        redirect_uri: redirectUri,
+        state,
+        code_challenge: challenge,
+        code_challenge_method: "S256",
+        scope: "mcp:tools",
+        resource,
+        csrf,
+        action: "approve",
+        credential: TOK_GEMINI,
+      }),
+    });
+    assert.equal(approveResp.status, 302);
+    const loc = new URL(approveResp.headers.get("location"));
+    assert.equal(loc.origin + loc.pathname, redirectUri);
+    assert.equal(loc.searchParams.get("state"), state);
+    const code = loc.searchParams.get("code");
+    assert.ok(code && code.startsWith("dshm_ac_"));
+
+    // Exchange code for access + refresh token
+    const tokResp = await fetch(`${baseUrl}/oauth/token`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        client_id: client.client_id,
+        redirect_uri: redirectUri,
+        code,
+        code_verifier: verifier,
+        resource,
+      }),
+    }).then((r) => r.json());
+    assert.ok(tokResp.access_token && tokResp.access_token.startsWith("dshm_at_"));
+    assert.ok(tokResp.refresh_token && tokResp.refresh_token.startsWith("dshm_rt_"));
+    assert.equal(tokResp.token_type, "Bearer");
+
+    // Replaying same auth code must fail
+    const replayResp = await fetch(`${baseUrl}/oauth/token`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        client_id: client.client_id,
+        redirect_uri: redirectUri,
+        code,
+        code_verifier: verifier,
+      }),
+    });
+    assert.equal(replayResp.status, 400);
+
+    // Streamable HTTP /mcp notification -> 202, GET /mcp -> 405 with Allow header
+    const notifResp = await fetch(`${baseUrl}/mcp`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${tokResp.access_token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+    });
+    assert.equal(notifResp.status, 202);
+
+    const getMcp = await fetch(`${baseUrl}/mcp`, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${tokResp.access_token}` },
+    });
+    assert.equal(getMcp.status, 405);
+    assert.match(getMcp.headers.get("allow") || "", /POST/);
+
+    // Call memory_note over /mcp with OAuth access token
+    const callNote = await fetch(`${baseUrl}/mcp`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${tokResp.access_token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 10,
+        method: "tools/call",
+        params: { name: "memory_note", arguments: { text: "OAuth MCP 写入验证", topic_hint: "云端记忆" } },
+      }),
+    }).then((r) => r.json());
+    const notePayload = JSON.parse(callNote.result.content[0].text);
+    assert.equal(notePayload.ok, true);
+    assert.equal(notePayload.client, "gemini-web");
+
+    // Refresh token rotation
+    const refreshResp = await fetch(`${baseUrl}/oauth/token`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        client_id: client.client_id,
+        refresh_token: tokResp.refresh_token,
+      }),
+    }).then((r) => r.json());
+    assert.ok(refreshResp.access_token && refreshResp.access_token !== tokResp.access_token);
+
+    // Old refresh token cannot be reused
+    const oldRefreshReuse = await fetch(`${baseUrl}/oauth/token`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        client_id: client.client_id,
+        refresh_token: tokResp.refresh_token,
+      }),
+    });
+    assert.equal(oldRefreshReuse.status, 400);
+
+    // Revoke refresh family -> subsequent /mcp rejected with 401
+    const revResp = await fetch(`${baseUrl}/oauth/revoke`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ token: refreshResp.refresh_token }),
+    });
+    assert.equal(revResp.status, 200);
+
+    const afterRev = await fetch(`${baseUrl}/mcp`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${refreshResp.access_token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 11, method: "ping" }),
+    });
+    assert.equal(afterRev.status, 401);
+  });
+
+  await runTest("T9: Panel OAuth Client (Basic auth + Google wildcard redirect), mcp:read scope & CIMD", async () => {
+    // Create Gemini confidential client via panel API
+    const created = await fetch(`${baseUrl}/api/panel/oauth/clients`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${TOK_GEMINI}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        client_name: "Gemini Manual Client",
+        token_endpoint_auth_method: "client_secret_basic",
+        redirect_uris: ["https://oauth-redirect.googleusercontent.com/r/*"],
+      }),
+    }).then((r) => r.json());
+    assert.equal(created.ok, true);
+    assert.ok(created.client_secret && created.client_secret.startsWith("dshm_cs_"));
+
+    const dynRedirect = "https://oauth-redirect.googleusercontent.com/r/gemini-12345";
+    const page = await fetch(
+      `${baseUrl}/oauth/authorize?response_type=code&client_id=${encodeURIComponent(created.client_id)}&redirect_uri=${encodeURIComponent(dynRedirect)}&scope=mcp:read&state=s9`
+    ).then((r) => r.text());
+    const csrf = /name="csrf"\s+value="([^"]+)"/.exec(page)[1];
+
+    const redir = await fetch(`${baseUrl}/oauth/authorize`, {
+      method: "POST",
+      redirect: "manual",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        client_id: created.client_id,
+        redirect_uri: dynRedirect,
+        state: "s9",
+        scope: "mcp:read",
+        csrf,
+        action: "approve",
+        credential: TOK_GEMINI,
+      }),
+    });
+    assert.equal(redir.status, 302);
+    const code = new URL(redir.headers.get("location")).searchParams.get("code");
+
+    const basicAuth = Buffer.from(`${encodeURIComponent(created.client_id)}:${encodeURIComponent(created.client_secret)}`).toString("base64");
+    const tok = await fetch(`${baseUrl}/oauth/token`, {
+      method: "POST",
+      headers: {
+        Authorization: `Basic ${basicAuth}`,
+        "Content-Type": "application/x-www-form-urlencoded",
+      },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        redirect_uri: dynRedirect,
+        code,
+      }),
+    }).then((r) => r.json());
+    assert.ok(tok.access_token);
+
+    // Read tool succeeds, write tool blocked due to mcp:read scope narrowing
+    const readCall = await fetch(`${baseUrl}/mcp`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${tok.access_token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 20, method: "tools/call", params: { name: "memory_search", arguments: { query: "云端" } } }),
+    }).then((r) => r.json());
+    assert.equal(readCall.result.isError, false);
+
+    const writeCall = await fetch(`${baseUrl}/mcp`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${tok.access_token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 21, method: "tools/call", params: { name: "memory_note", arguments: { text: "blocked" } } }),
+    }).then((r) => r.json());
+    const writeErr = JSON.parse(writeCall.result.content[0].text);
+    assert.equal(writeErr.ok, false);
+    assert.equal(writeErr.code, "CLOUD_READONLY_TOKEN");
+
+    // CIMD URL client_id resolution
+    const cimdCid = "https://accountlinking.example.test/clientidmetadata/gemini.json";
+    const cimdVer = "cimd_" + crypto.randomBytes(32).toString("base64url");
+    const cimdChal = crypto.createHash("sha256").update(cimdVer, "ascii").digest("base64url");
+    const cimdPage = await fetch(
+      `${baseUrl}/oauth/authorize?response_type=code&client_id=${encodeURIComponent(cimdCid)}&redirect_uri=${encodeURIComponent("https://vertexaisearch.cloud.google.com/oauth-redirect")}&code_challenge=${cimdChal}&code_challenge_method=S256`
+    );
+    assert.equal(cimdPage.status, 200);
+    const cimdHtml = await cimdPage.text();
+    assert.match(cimdHtml, /Gemini CIMD Client/);
+
+    // Delete panel client revokes its tokens
+    const delRes = await fetch(`${baseUrl}/api/panel/oauth/clients/${encodeURIComponent(created.client_id)}`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${TOK_GEMINI}` },
+    }).then((r) => r.json());
+    assert.equal(delRes.ok, true);
+    assert.equal(delRes.deleted, true);
+
+    const afterDel = await fetch(`${baseUrl}/mcp`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${tok.access_token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 22, method: "ping" }),
+    });
+    assert.equal(afterDel.status, 401);
   });
 } finally {
   await app.close();

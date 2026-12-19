@@ -81,9 +81,22 @@ export function loadTokenRegistry({ tokens = null, tokensFile = "", tokensJson =
     return { ok: true, remaining: limit - arr.length };
   }
 
+  function getDefaultCloudAgent() {
+    const e = entries.find((x) => x.role === "cloud_agent") || entries.find((x) => x.role === "readonly");
+    if (!e) return null;
+    return {
+      tokenId: e.tokenId,
+      role: e.role,
+      client: e.client,
+      origin: "cloud",
+      rateLimitPerHour: e.rateLimitPerHour,
+    };
+  }
+
   return {
     count: entries.length,
     verifyBearer,
     checkWriteRateLimit,
+    getDefaultCloudAgent,
   };
 }

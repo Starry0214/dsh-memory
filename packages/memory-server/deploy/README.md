@@ -79,3 +79,26 @@ curl -sS -X POST -H "Authorization: Bearer $MEM_TOKEN" \
   -d '{"text":"调研结论...","topic_hint":"项目名"}' \
   "https://mem.yourdomain.com/api/note"
 ```
+
+---
+
+## 五、Gemini Web / 通用 MCP 客户端 OAuth 2.1 直连
+
+`/mcp` 端点内置兼容 **MCP Authorization (OAuth 2.1)** 规范，支持：
+- **RFC 9728 受保护资源元数据**：`GET /.well-known/oauth-protected-resource/mcp`（未鉴权请求 `/mcp` 返回 `401` + `WWW-Authenticate` 指引）
+- **RFC 8414 授权服务器元数据**：`GET /.well-known/oauth-authorization-server`（含 `/.well-known/openid-configuration` 兼容路径）
+- **RFC 7591 动态客户端注册 (DCR)**：`POST /oauth/register`
+- **Client ID Metadata Document (CIMD)**：支持以 `https://...` URL 作为 `client_id`
+- **PKCE (`S256`) + Resource Indicators (`RFC 8707`) + Refresh Token 轮换**
+
+### 接入步骤（Gemini Web `gemini.google.com`）
+
+1. 确保服务已通过 HTTPS 暴露公网域名（例如 `https://mem.yourdomain.com/mcp`）。
+2. 在 Gemini Web（**Customization -> Connected Services -> + Custom**）或兼容 OAuth 的 MCP 客户端中填入服务器地址：
+   ```text
+   https://mem.yourdomain.com/mcp
+   ```
+3. 如果平台要求填写手动 `client_id` / `client_secret`（未使用自动 DCR / CIMD）：
+   - 打开你的控制台 `https://mem.yourdomain.com/`，使用 `cloud_agent` 令牌登录；
+   - 进入「接入典范与连通性自检」Tab，点击 **创建 Gemini 专用客户端**（已预设 `https://vertexaisearch.cloud.google.com/oauth-redirect` 与 `https://oauth-redirect.googleusercontent.com/r/*` 回调白名单），将生成的 `client_id` 与 `client_secret` 填入 Gemini Web。
+4. 发起连接后浏览器会跳转到 `https://mem.yourdomain.com/oauth/authorize`，在页面中输入 `tokens.json` 中配置的 `gemini-web`（或 `remote-mcp` / `viewer`）Bearer Token 点击确认授权即可完成 OAuth 绑定。

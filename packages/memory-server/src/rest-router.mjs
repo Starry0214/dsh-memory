@@ -73,7 +73,7 @@ export async function handleRestRequest(
   res,
   urlObj,
   identity,
-  { core, inbox, mirror, tokenRegistry, enhancers }
+  { core, inbox, mirror, tokenRegistry, enhancers, oauth }
 ) {
   const pathname = urlObj.pathname;
   const method = (req.method || "GET").toUpperCase();
@@ -243,6 +243,38 @@ export async function handleRestRequest(
       registryText: bp.registryText,
       budgets: { global: 3000, index: 2000, registry: 1500 },
     });
+  }
+
+  // ── PANEL OAUTH CLIENT MANAGEMENT ────────────────────────────────────────
+  if (oauth && method === "GET" && pathname === "/api/panel/oauth/clients") {
+    return sendJson(res, 200, { ok: true, ...oauth.listClients() });
+  }
+
+  if (oauth && method === "POST" && pathname === "/api/panel/oauth/clients") {
+    if (identity.role !== "cloud_agent") {
+      return sendJson(res, 403, { ok: false, code: "FORBIDDEN", message: "仅限 cloud_agent 令牌管理 OAuth 客户端。" });
+    }
+    const body = await readJsonBody(req);
+    const reg = oauth.registerClient({
+      client_name: body.client_name || "Gemini Web Custom MCP",
+      redirect_uris: body.redirect_uris,
+      token_endpoint_auth_method: body.token_endpoint_auth_method || "client_secret_post",
+      scope: body.scope || "mcp:tools mcp:read mcp:write",
+      source: "manual",
+    });
+    if (!reg.ok) {
+      return sendJson(res, 400, { ok: false, code: reg.error, message: reg.error_description });
+    }
+    return sendJson(res, 201, reg);
+  }
+
+  if (oauth && method === "DELETE" && pathname.startsWith("/api/panel/oauth/clients/")) {
+    if (identity.role !== "cloud_agent") {
+      return sendJson(res, 403, { ok: false, code: "FORBIDDEN", message: "仅限 cloud_agent 令牌管理 OAuth 客户端。" });
+    }
+    const clientId = decodeURIComponent(pathname.slice("/api/panel/oauth/clients/".length)).trim();
+    const del = oauth.deleteClient(clientId);
+    return sendJson(res, del.ok ? 200 : 400, del);
   }
 
   // ── SYNC ENDPOINTS (sync_daemon ONLY) ────────────────────────────────────

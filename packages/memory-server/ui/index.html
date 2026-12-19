@@ -964,6 +964,25 @@
 
         <div class="roman-frame card">
           <div class="card-title">
+            <span>〇、Gemini Web / 通用 MCP（OAuth 2.1 自动发现与鉴权）</span>
+            <div style="display:flex;gap:6px;">
+              <button class="btn sm" onclick="copyCode('tpl-oauth')">复制信息</button>
+              <button class="btn primary sm" id="btn-create-gemini-oauth">创建 Gemini 专用客户端</button>
+            </div>
+          </div>
+          <div class="code-box" id="tpl-oauth"></div>
+          <div id="oauth-new-secret" class="mt-12" style="display:none;padding:12px;border:1px solid var(--gold);border-radius:6px;background:var(--gold-soft);"></div>
+          <div class="mt-12">
+            <div class="row-between mb-12">
+              <span class="muted">已注册 OAuth 客户端（DCR 动态注册 / 手动创建 / 静态配置）</span>
+              <button class="btn sm" id="btn-reload-oauth">刷新列表</button>
+            </div>
+            <div id="oauth-clients-list" class="enhancer-list"></div>
+          </div>
+        </div>
+
+        <div class="roman-frame card">
+          <div class="card-title">
             <span>一、Gemini Web 任务模式（curl REST 直调）</span>
             <button class="btn sm" onclick="copyCode('tpl-gemini')">复制模板</button>
           </div>
@@ -1095,7 +1114,10 @@
       if (tabName === "codex" && !$("#codex-list").children.length) loadCodexList();
       if (tabName === "inbox") loadInbox();
       if (tabName === "bootstrap" && !state.bootstrapData) loadBootstrap();
-      if (tabName === "connect") renderConnectTemplates();
+      if (tabName === "connect") {
+        renderConnectTemplates();
+        loadOAuthClients();
+      }
     };
 
     $$(".nav-item").forEach((btn) => btn.addEventListener("click", () => switchTab(btn.dataset.tab)));
@@ -1433,6 +1455,19 @@
     // ── Integration Templates & Probe ──────────────────────────────────────
     function renderConnectTemplates() {
       const origin = location.origin;
+      $("#tpl-oauth").textContent =
+`MCP Streamable HTTP 地址（直接填入 Gemini Web / Claude / Cursor）：
+${origin}/mcp
+
+OAuth 2.1 自动发现端点：
+- 受保护资源元数据 (RFC 9728): ${origin}/.well-known/oauth-protected-resource/mcp
+- 授权服务器元数据 (RFC 8414): ${origin}/.well-known/oauth-authorization-server
+- 动态客户端注册 (RFC 7591): ${origin}/oauth/register
+- 授权页 / 令牌交换: ${origin}/oauth/authorize | ${origin}/oauth/token
+
+说明：支持 DCR 自动注册、Client ID Metadata Document (CIMD) 及手动创建 Client ID/Secret；
+在浏览器弹出授权页时输入 tokens.json 中的 gemini-web / remote-mcp / viewer 令牌即可完成绑定。`;
+
       $("#tpl-gemini").textContent =
 `# 1) 任务开始拉取全局稳定记忆
 curl -sS -H "Authorization: Bearer $GEMINI_WEB_TOKEN" \\
@@ -1476,11 +1511,88 @@ node packages/cloud-sync/bin/sync.mjs watch --interval 900`;
       showToast("模板已复制到剪贴板");
     };
 
+    async function loadOAuthClients() {
+      if (!state.token) return;
+      try {
+        const resp = await apiFetch("/api/panel/oauth/clients");
+        const data = await resp.json();
+        if (!data.ok) return;
+        const list = data.clients || [];
+        if (!list.length) {
+          $("#oauth-clients-list").innerHTML = `<div class="muted">暂无已注册 OAuth 客户端（支持 MCP 客户端自动 DCR 注册，或点击上方按钮手动创建）。活跃访问令牌：${Number(data.activeAccessTokens || 0)}</div>`;
+          return;
+        }
+        $("#oauth-clients-list").innerHTML =
+          `<div class="muted" style="margin-bottom:6px;">活跃 OAuth Access Token 数：<b>${Number(data.activeAccessTokens || 0)}</b></div>` +
+          list
+            .map((c) => {
+              const delBtn = c.readonly
+                ? `<span class="pill">静态配置</span>`
+                : `<button class="btn sm" onclick="deleteOAuthClient('${escHtml(c.client_id)}')">吊销删除</button>`;
+              return `<div class="enhancer-row" style="align-items:flex-start;gap:12px;">
+                <div style="min-width:0;flex:1;">
+                  <div><b>${escHtml(c.client_name || c.client_id)}</b> <span class="pill">${escHtml(c.source || "dcr")}</span> <span class="pill">${escHtml(c.token_endpoint_auth_method || "none")}</span></div>
+                  <div class="muted" style="font-family:var(--font-mono);font-size:11.5px;word-break:break-all;">client_id: ${escHtml(c.client_id)}</div>
+                  <div class="muted" style="font-size:11.5px;word-break:break-all;">redirect_uris: ${escHtml((c.redirect_uris || []).join(", "))}</div>
+                </div>
+                <div>${delBtn}</div>
+              </div>`;
+            })
+            .join("");
+      } catch {}
+    }
+
+    window.deleteOAuthClient = async function deleteOAuthClient(clientId) {
+      try {
+        const resp = await apiFetch(`/api/panel/oauth/clients/${encodeURIComponent(clientId)}`, { method: "DELETE" });
+        const data = await resp.json();
+        if (!data.ok) throw new Error(data.message || "删除失败");
+        showToast("已删除 OAuth 客户端并吊销其令牌");
+        loadOAuthClients();
+      } catch (err) {
+        showToast(err.message);
+      }
+    };
+
+    $("#btn-reload-oauth").addEventListener("click", loadOAuthClients);
+    $("#btn-create-gemini-oauth").addEventListener("click", async () => {
+      try {
+        const resp = await apiFetch("/api/panel/oauth/clients", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            client_name: "Gemini Web Custom MCP",
+            token_endpoint_auth_method: "client_secret_post",
+            redirect_uris: [
+              "https://vertexaisearch.cloud.google.com/oauth-redirect",
+              "https://oauth-redirect.googleusercontent.com/r/*",
+              "https://oauth-redirect-sandbox.googleusercontent.com/r/*",
+              "https://oauth-redirect-test.googleusercontent.com/r/*",
+            ],
+          }),
+        });
+        const data = await resp.json();
+        if (!data.ok) throw new Error(data.message || "创建失败");
+        const box = $("#oauth-new-secret");
+        box.style.display = "block";
+        box.innerHTML = `<div><b>已创建 Gemini Web OAuth 客户端（Secret 仅显示一次，请及时保存）：</b></div>
+          <div style="font-family:var(--font-mono);font-size:12px;margin-top:6px;word-break:break-all;">
+            <div>client_id: <b>${escHtml(data.client_id)}</b></div>
+            <div>client_secret: <b>${escHtml(data.client_secret || "(none)")}</b></div>
+          </div>`;
+        loadOAuthClients();
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+
     $("#btn-run-probe").addEventListener("click", async () => {
       $("#probe-box").style.display = "block";
       $("#probe-results").innerHTML = '<div class="muted">正在逐项探测…</div>';
       const checks = [
         ["GET /api/health", "/api/health"],
+        ["GET /.well-known/oauth-protected-resource/mcp", "/.well-known/oauth-protected-resource/mcp"],
+        ["GET /.well-known/oauth-authorization-server", "/.well-known/oauth-authorization-server"],
         ["GET /api/panel/overview", "/api/panel/overview"],
         ["GET /api/bootstrap?format=text", "/api/bootstrap?format=text"],
         ["GET /api/search?q=dsh-memory&format=text", "/api/search?q=dsh-memory&format=text"],

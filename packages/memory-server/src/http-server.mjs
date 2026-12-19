@@ -11,6 +11,7 @@ import { loadTokenRegistry } from "./token-auth.mjs";
 import { MirrorManager } from "./mirror-mgr.mjs";
 import { handleMcpRequest } from "./mcp-router.mjs";
 import { handleRestRequest, readJsonBody, sendJson } from "./rest-router.mjs";
+import { createOAuthServer, applyCorsHeaders, resolvePublicBaseUrl } from "./oauth-server.mjs";
 
 export function createHttpMemoryServer(opts = {}) {
   const dataDir = opts.dataDir || process.env.MEMORY_DATA_DIR || path.resolve(process.cwd(), "data");
@@ -27,6 +28,21 @@ export function createHttpMemoryServer(opts = {}) {
 
   const inbox = new CloudInboxStore(path.join(dataDir, "cloud_inbox.db"));
   const mirror = new MirrorManager({ dataDir, memtopicDir });
+  const publicBaseUrl = opts.publicBaseUrl || process.env.MEMORY_PUBLIC_URL || "";
+  const oauth = createOAuthServer({
+    dataDir,
+    tokenRegistry,
+    publicBaseUrl,
+    oauthClients: opts.oauthClients,
+    clientsFile: opts.oauthClientsFile || process.env.MEMORY_OAUTH_CLIENTS_FILE || "",
+    clientsJson: opts.oauthClientsJson || process.env.MEMORY_OAUTH_CLIENTS_JSON || "",
+    passphrase: opts.oauthPassphrase || process.env.MEMORY_OAUTH_PASSPHRASE || "",
+    accessTtlSec: opts.oauthAccessTtlSec || Number(process.env.MEMORY_OAUTH_ACCESS_TTL_SEC || 3600),
+    refreshTtlSec: opts.oauthRefreshTtlSec || Number(process.env.MEMORY_OAUTH_REFRESH_TTL_SEC || 30 * 24 * 3600),
+    allowLocalCimd: Boolean(opts.allowLocalCimd),
+    cimdFetcher: opts.cimdFetcher || null,
+    log,
+  });
 
   const enhancers = createEnvSearchEnhancers(opts.env || process.env, { memtopicDir });
 
@@ -66,6 +82,19 @@ export function createHttpMemoryServer(opts = {}) {
         }
       }
 
+      // CORS preflight for Streamable HTTP MCP endpoint
+      if (method === "OPTIONS" && pathname === "/mcp") {
+        applyCorsHeaders(res);
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+
+      // Public OAuth 2.1 Discovery, DCR, Authorization, Token & Revocation endpoints
+      if (await oauth.handleRequest(req, res, urlObj)) {
+        return;
+      }
+
       // Public health endpoint (no sensitive content exposed)
       if (method === "GET" && pathname === "/api/health") {
         const mMeta = mirror.getMeta();
@@ -74,6 +103,7 @@ export function createHttpMemoryServer(opts = {}) {
           ok: true,
           version: "5.1.0",
           mode: "cloud",
+          oauth: { enabled: true },
           mirror: {
             ready: mMeta.hasMirror,
             bytes: mMeta.bytes,
@@ -84,9 +114,20 @@ export function createHttpMemoryServer(opts = {}) {
         });
       }
 
-      // All other routes require valid Bearer Token
-      const identity = tokenRegistry.verifyBearer(req.headers.authorization);
+      // All other routes require valid static Bearer Token OR OAuth 2.1 access token
+      const resolvedBase = resolvePublicBaseUrl(req, publicBaseUrl);
+      const expectedResource = pathname === "/mcp" ? `${resolvedBase}/mcp` : "";
+      const authHeader = req.headers.authorization;
+      const identity =
+        tokenRegistry.verifyBearer(authHeader) ||
+        oauth.verifyAccessToken(authHeader, { expectedResource });
       if (!identity) {
+        const hadBearer = /^Bearer\s+/i.test(String(authHeader || ""));
+        const wwwAuth = oauth.buildWwwAuthenticateHeader(req, {
+          error: hadBearer ? "invalid_token" : "",
+        });
+        if (pathname === "/mcp") applyCorsHeaders(res);
+        res.setHeader("WWW-Authenticate", wwwAuth);
         return sendJson(res, 401, {
           ok: false,
           code: "UNAUTHORIZED",
@@ -96,7 +137,9 @@ export function createHttpMemoryServer(opts = {}) {
 
       // Streamable HTTP MCP endpoint
       if (pathname === "/mcp") {
+        applyCorsHeaders(res);
         if (method !== "POST") {
+          res.setHeader("Allow", "POST, OPTIONS");
           return sendJson(res, 405, { ok: false, code: "METHOD_NOT_ALLOWED", message: "Use POST /mcp" });
         }
         const rpcReq = await readJsonBody(req);
@@ -127,7 +170,7 @@ export function createHttpMemoryServer(opts = {}) {
           },
         });
         if (rpcResp === null) {
-          res.writeHead(204);
+          res.writeHead(202);
           res.end();
           return;
         }
@@ -142,6 +185,7 @@ export function createHttpMemoryServer(opts = {}) {
           mirror,
           tokenRegistry,
           enhancers,
+          oauth,
         });
       }
 
@@ -164,6 +208,7 @@ export function createHttpMemoryServer(opts = {}) {
     inbox,
     mirror,
     core,
+    oauth,
     start() {
       return new Promise((resolve, reject) => {
         server.once("error", reject);
@@ -182,6 +227,7 @@ export function createHttpMemoryServer(opts = {}) {
           core.close();
           mirror.close();
           inbox.close();
+          oauth.close();
           resolve();
         });
       });
