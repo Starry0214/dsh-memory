@@ -361,6 +361,37 @@
     }
     .sentence-head { display: flex; justify-content: space-between; font-size: 11.5px; color: var(--ink-muted); margin-bottom: 4px; }
     .sentence-text { font-size: 13.5px; white-space: pre-wrap; word-break: break-word; }
+    /* AI 归纳回答：Markdown 渲染样式（与罗马面板配色一致） */
+    .md-body { white-space: normal; word-break: break-word; font-size: 13.5px; line-height: 1.75; color: var(--ink-primary); }
+    .md-body > :first-child { margin-top: 0; }
+    .md-body > :last-child { margin-bottom: 0; }
+    .md-body .md-h { font-family: var(--font-serif); font-weight: 700; color: var(--crimson-dark); line-height: 1.4; margin: 16px 0 8px; }
+    .md-body .md-h1 { font-size: 20px; padding-bottom: 5px; border-bottom: 1px solid var(--stone-border); }
+    .md-body .md-h2 { font-size: 17px; padding-left: 9px; border-left: 3px solid var(--crimson); }
+    .md-body .md-h3 { font-size: 15px; color: var(--crimson); }
+    .md-body .md-h4, .md-body .md-h5, .md-body .md-h6 { font-size: 14px; color: var(--ink-primary); }
+    .md-body p { margin: 8px 0; }
+    .md-body strong { font-weight: 700; color: #1f1712; }
+    .md-body em { font-style: italic; }
+    .md-body del { color: var(--ink-muted); }
+    .md-body a { color: var(--crimson); text-decoration: underline; text-underline-offset: 2px; }
+    .md-body code { font-family: var(--font-mono); font-size: 12.5px; background: var(--stone-elevated); border: 1px solid var(--stone-border); border-radius: 4px; padding: 1px 5px; color: var(--crimson-dark); word-break: break-word; }
+    .md-body .md-pre { margin: 10px 0; padding: 12px 14px; background: #231c17; color: #f4ebd8; border: 1px solid var(--gold); border-radius: 4px; overflow-x: auto; white-space: pre; line-height: 1.6; }
+    .md-body .md-pre code { display: block; padding: 0; background: transparent; border: none; color: inherit; font-size: 12.4px; white-space: pre; word-break: normal; }
+    .md-body .md-pre[data-lang]::before { content: attr(data-lang); display: block; font-family: var(--font-mono); font-size: 10.5px; letter-spacing: .06em; color: var(--gold-bright); text-transform: uppercase; margin-bottom: 6px; }
+    .md-body ul, .md-body ol { margin: 8px 0; padding-left: 24px; }
+    .md-body li { margin: 4px 0; }
+    .md-body li > p { margin: 4px 0; }
+    .md-body li > ul, .md-body li > ol { margin: 4px 0; }
+    .md-body blockquote { margin: 10px 0; padding: 6px 12px; border-left: 3px solid var(--gold); background: rgba(169, 124, 43, 0.08); color: var(--ink-secondary); border-radius: 0 4px 4px 0; }
+    .md-body blockquote > :first-child { margin-top: 0; }
+    .md-body blockquote > :last-child { margin-bottom: 0; }
+    .md-body hr { border: none; border-top: 1px solid var(--stone-border); margin: 14px 0; }
+    .md-body .md-table-wrap { overflow-x: auto; margin: 10px 0; }
+    .md-body table { border-collapse: collapse; width: 100%; font-size: 13px; background: var(--stone-card); }
+    .md-body th, .md-body td { border: 1px solid var(--stone-border); padding: 6px 10px; vertical-align: top; }
+    .md-body th { background: var(--stone-elevated); font-weight: 700; color: var(--ink-primary); }
+    .md-body tbody tr:nth-child(even) td { background: rgba(239, 230, 213, 0.35); }
 
     .enhancer-list { display: grid; gap: 10px; }
     .enhancer-row {
@@ -615,7 +646,7 @@
               <span>AI 记忆归纳回答</span>
               <span class="pill gold" id="ask-model-badge">—</span>
             </div>
-            <div id="ask-answer-body" class="sentence-text" style="line-height:1.75;"></div>
+            <div id="ask-answer-body" class="md-body" style="line-height:1.75;"></div>
             <div id="ask-citations" class="mt-12" style="display:flex;gap:6px;flex-wrap:wrap;"></div>
           </div>
 
@@ -1038,6 +1069,7 @@
       el._t = setTimeout(() => el.classList.remove("show"), 2600);
     }
 
+    // [md-renderer:start]
     function esc(s) {
       return String(s == null ? "" : s)
         .replace(/&/g, "&amp;")
@@ -1045,6 +1077,250 @@
         .replace(/>/g, "&gt;")
         .replace(/"/g, "&quot;");
     }
+
+    // 轻量 Markdown 渲染器（无外部依赖，供 exe / 离线控制台直接使用）。
+    // 安全约束：先转义全部原始 HTML，再生成有限标签；链接仅放行 http(s)/mailto。
+    function mdInline(raw) {
+      if (raw == null || raw === "") return "";
+      const stash = [];
+      const hold = (html) => {
+        const key = "\u0000MD" + stash.length + "\u0000";
+        stash.push(html);
+        return key;
+      };
+      let s = esc(raw);
+      // 行内代码（先占位，内部不再参与强调 / 链接解析）
+      s = s.replace(/(`+)([^`\n]+?)\1/g, (_, _ticks, inner) => {
+        const body = inner.length > 1 && /^\s|\s$/.test(inner) && !/^\s+$/.test(inner) ? inner.trim() : inner;
+        return hold(`<code>${body}</code>`);
+      });
+      // 链接：仅 http(s) / mailto
+      s = s.replace(/\[([^\]\n]+)\]\(\s*((?:https?:\/\/|mailto:)[^\s)]+)\s*\)/g, (_, text, url) => {
+        return hold(`<a href="${url}" target="_blank" rel="noopener noreferrer">${text}</a>`);
+      });
+      // 强调：粗体 / 删除线 / 斜体（下划线斜体不吞 snake_case）
+      s = s.replace(/\*\*(?=\S)([^\n]*?\S)\*\*/g, "<strong>$1</strong>");
+      s = s.replace(/(^|[^\w])__(?=\S)([^_\n]*?\S)__(?!\w)/g, "$1<strong>$2</strong>");
+      s = s.replace(/~~(?=\S)([^~\n]*?\S)~~/g, "<del>$1</del>");
+      s = s.replace(/(^|[^*])\*(?=\S)([^*\n]*?\S)\*(?!\*)/g, "$1<em>$2</em>");
+      s = s.replace(/(^|[^\w])_(?=\S)([^_\n]*?\S)_(?!\w)/g, "$1<em>$2</em>");
+      s = s.replace(/\u0000MD(\d+)\u0000/g, (_, idx) => stash[Number(idx)]);
+      return s;
+    }
+
+    function mdListMarker(line) {
+      const m = /^(\s*)([-+*]|\d+[.)])(\s+)(.*)$/.exec(line);
+      if (!m) return null;
+      const ordered = /^\d/.test(m[2]);
+      return {
+        indent: m[1].length,
+        contentIndent: m[1].length + m[2].length + m[3].length,
+        ordered,
+        start: ordered ? parseInt(m[2], 10) : 1,
+        text: m[4],
+      };
+    }
+
+    function mdSplitTableRow(line) {
+      let t = line.trim();
+      if (t.startsWith("|")) t = t.slice(1);
+      if (t.endsWith("|") && !t.endsWith("\\|")) t = t.slice(0, -1);
+      const cells = [];
+      let cur = "";
+      let inTick = false;
+      for (let k = 0; k < t.length; k++) {
+        const ch = t[k];
+        if (ch === "\\" && t[k + 1] === "|") { cur += "|"; k++; continue; }
+        if (ch === "`") { inTick = !inTick; cur += ch; continue; }
+        if (ch === "|" && !inTick) { cells.push(cur.trim()); cur = ""; continue; }
+        cur += ch;
+      }
+      cells.push(cur.trim());
+      return cells;
+    }
+
+    function mdTableDelimiter(line) {
+      if (!line || line.indexOf("|") < 0 || line.indexOf("-") < 0) return null;
+      const cells = mdSplitTableRow(line);
+      if (!cells.length || !cells.every((c) => /^:?-+:?$/.test(c))) return null;
+      return cells.map((c) => (c.startsWith(":") && c.endsWith(":") ? "center" : c.endsWith(":") ? "right" : "left"));
+    }
+
+    function mdIsBlockStart(lines, i) {
+      const line = lines[i];
+      if (/^\s{0,3}(`{3,}|~{3,})/.test(line)) return true;
+      if (/^\s{0,3}#{1,6}\s+/.test(line)) return true;
+      if (/^\s{0,3}([-*_])(?:\s*\1){2,}\s*$/.test(line)) return true;
+      if (/^\s{0,3}>\s?/.test(line)) return true;
+      if (mdListMarker(line)) return true;
+      if (line.includes("|") && i + 1 < lines.length && mdTableDelimiter(lines[i + 1])) return true;
+      return false;
+    }
+
+    function mdParseList(lines, start, baseIndent) {
+      const first = mdListMarker(lines[start]);
+      const ordered = first.ordered;
+      const items = [];
+      let i = start;
+      while (i < lines.length) {
+        const m = mdListMarker(lines[i]);
+        if (!m || m.indent !== baseIndent || m.ordered !== ordered) break;
+        const itemLines = [m.text];
+        const contentIndent = m.contentIndent;
+        i++;
+        while (i < lines.length) {
+          const ln = lines[i];
+          if (!/\S/.test(ln)) {
+            let j = i + 1;
+            while (j < lines.length && !/\S/.test(lines[j])) j++;
+            if (j >= lines.length) { i = j; break; }
+            const nxt = lines[j];
+            const nm = mdListMarker(nxt);
+            if (nm && nm.indent === baseIndent) { i = j; break; }
+            const nIndent = /^\s*/.exec(nxt)[0].length;
+            if (nm && nm.indent > baseIndent) { itemLines.push(""); i = j; continue; }
+            if (!nm && nIndent > baseIndent) { itemLines.push(""); i = j; continue; }
+            i = j;
+            break;
+          }
+          const lm = mdListMarker(ln);
+          const indent = /^\s*/.exec(ln)[0].length;
+          if (lm && lm.indent <= baseIndent) break;
+          if (indent <= baseIndent) {
+            if (mdIsBlockStart(lines, i)) break;
+            itemLines.push(ln.trim());
+            i++;
+            continue;
+          }
+          itemLines.push(ln.slice(Math.min(indent, contentIndent)));
+          i++;
+        }
+        while (itemLines.length && !/\S/.test(itemLines[itemLines.length - 1])) itemLines.pop();
+        items.push(itemLines);
+      }
+      const tag = ordered ? "ol" : "ul";
+      const startAttr = ordered && first.start !== 1 ? ` start="${first.start}"` : "";
+      let html = `<${tag}${startAttr}>`;
+      for (const itemLines of items) {
+        let body = mdBlocks(itemLines);
+        // 紧凑列表去掉单段包裹的 <p>，松散列表（含空行）保留多段结构
+        if (!itemLines.some((l) => !/\S/.test(l))) {
+          body = body.replace(/^<p>([\s\S]*?)<\/p>(?=\n|$)/, "$1");
+        }
+        html += `<li>${body}</li>`;
+      }
+      html += `</${tag}>`;
+      return { html, next: i };
+    }
+
+    function mdBlocks(lines) {
+      const out = [];
+      let i = 0;
+      const isBlank = (l) => !/\S/.test(l);
+      while (i < lines.length) {
+        const line = lines[i];
+        if (isBlank(line)) { i++; continue; }
+
+        // 围栏代码块（内部原样保留，不再解析 Markdown / HTML）
+        let m = /^\s{0,3}(`{3,}|~{3,})[ \t]*([^\s`]*)[ \t]*$/.exec(line);
+        if (m) {
+          const fence = m[1];
+          const ch = fence[0];
+          const lang = m[2] || "";
+          const code = [];
+          i++;
+          while (i < lines.length) {
+            const close = /^\s{0,3}(`{3,}|~{3,})[ \t]*$/.exec(lines[i]);
+            if (close && close[1][0] === ch && close[1].length >= fence.length) { i++; break; }
+            code.push(lines[i]);
+            i++;
+          }
+          out.push(`<pre class="md-pre"${lang ? ` data-lang="${esc(lang)}"` : ""}><code>${esc(code.join("\n"))}</code></pre>`);
+          continue;
+        }
+
+        // 标题
+        m = /^\s{0,3}(#{1,6})\s+(.*)$/.exec(line);
+        if (m) {
+          const lvl = m[1].length;
+          const text = m[2].replace(/\s+#+\s*$/, "").trim();
+          out.push(`<h${lvl} class="md-h md-h${lvl}">${mdInline(text)}</h${lvl}>`);
+          i++;
+          continue;
+        }
+
+        // 分隔线
+        if (/^\s{0,3}([-*_])(?:\s*\1){2,}\s*$/.test(line)) {
+          out.push("<hr>");
+          i++;
+          continue;
+        }
+
+        // 引用块
+        if (/^\s{0,3}>\s?/.test(line)) {
+          const inner = [];
+          while (i < lines.length && !isBlank(lines[i]) && /^\s{0,3}>\s?/.test(lines[i])) {
+            inner.push(lines[i].replace(/^\s{0,3}>\s?/, ""));
+            i++;
+          }
+          out.push(`<blockquote>${mdBlocks(inner)}</blockquote>`);
+          continue;
+        }
+
+        // 表格
+        if (line.includes("|") && i + 1 < lines.length) {
+          const aligns = mdTableDelimiter(lines[i + 1]);
+          if (aligns) {
+            const headers = mdSplitTableRow(line);
+            const cols = headers.length;
+            let html = `<div class="md-table-wrap"><table><thead><tr>`;
+            headers.forEach((cell, idx) => {
+              html += `<th style="text-align:${aligns[idx] || "left"}">${mdInline(cell)}</th>`;
+            });
+            html += `</tr></thead><tbody>`;
+            i += 2;
+            while (i < lines.length && !isBlank(lines[i]) && lines[i].includes("|")) {
+              if (mdIsBlockStart(lines, i) && !lines[i].trim().startsWith("|")) break;
+              const cells = mdSplitTableRow(lines[i]);
+              html += "<tr>";
+              for (let c = 0; c < cols; c++) {
+                html += `<td style="text-align:${aligns[c] || "left"}">${mdInline(cells[c] || "")}</td>`;
+              }
+              html += "</tr>";
+              i++;
+            }
+            html += `</tbody></table></div>`;
+            out.push(html);
+            continue;
+          }
+        }
+
+        // 列表
+        const marker = mdListMarker(line);
+        if (marker) {
+          const res = mdParseList(lines, i, marker.indent);
+          out.push(res.html);
+          i = res.next;
+          continue;
+        }
+
+        // 段落
+        const para = [line.trim()];
+        i++;
+        while (i < lines.length && !isBlank(lines[i]) && !mdIsBlockStart(lines, i)) {
+          para.push(lines[i].trim());
+          i++;
+        }
+        out.push(`<p>${para.map(mdInline).join("<br>")}</p>`);
+      }
+      return out.join("\n");
+    }
+
+    function renderMarkdown(src) {
+      const lines = String(src == null ? "" : src).replace(/\r\n?/g, "\n").split("\n").map((l) => l.replace(/\t/g, "    "));
+      return mdBlocks(lines);
+    }
+    // [md-renderer:end]
 
     function fmtBytes(n) {
       if (!n) return "0 B";
@@ -1216,11 +1492,16 @@
         }
         $("#ask-model-badge").textContent = `${data.model || "LLM"} · ${(data.durMs / 1000).toFixed(1)}s`;
         const ansBody = $("#ask-answer-body");
-        if (data.reasoning) {
-          ansBody.innerHTML = `<details class="dream-think" style="margin-bottom:8px;"><summary style="cursor:pointer;font-weight:600;">查看思考过程</summary><div style="margin-top:6px;white-space:pre-wrap;">${esc(data.reasoning)}</div></details><div style="white-space:pre-wrap;">${esc(data.answer || "")}</div>`;
-        } else {
-          ansBody.textContent = data.answer || "";
+        let answerHtml = "";
+        try {
+          answerHtml = renderMarkdown(data.answer || "");
+        } catch (_) {
+          answerHtml = `<span style="white-space:pre-wrap;">${esc(data.answer || "")}</span>`;
         }
+        const thinkHtml = data.reasoning
+          ? `<details class="dream-think" style="margin-bottom:8px;"><summary style="cursor:pointer;font-weight:600;">查看思考过程</summary><div style="margin-top:6px;white-space:pre-wrap;">${esc(data.reasoning)}</div></details>`
+          : "";
+        ansBody.innerHTML = thinkHtml + answerHtml;
         $("#ask-citations").innerHTML = (data.citations || [])
           .map((c) => `<button class="btn sm" onclick="openTopic('${esc(c.id)}')">参考 ${esc(c.id)} · ${esc(c.name.slice(0, 20))}</button>`)
           .join("");
