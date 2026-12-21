@@ -337,6 +337,7 @@ import * as p25Topics from "./p25-topics.js";
 //   用户口径：「两个插件整合进记忆插件吧」
 //   它注册 /dsh-memory-panel/snapshot.json（六分区的数据源），仅依赖 node 内置模块。
 import * as panelSnapshot from "./panel-snapshot.js";
+import * as hostLlmBridge from "./host-llm-bridge.js";
 // [5.1] 唯一真源渲染与装饰剥离原语 + 第一批只读 6 工具收口（DSH / AGY / MCP Server / Cloud Hub 共用）
 import {
   CONFLICT_MARK_RE,
@@ -16026,6 +16027,50 @@ export default {
             clog("[dsh-memory] 六分区面板快照端点已挂载：/dsh-memory-panel/snapshot.json");
           } catch (ePanel) {
             cwarn("[dsh-memory] 六分区面板快照挂载失败（其余功能不受影响）：", ePanel && ePanel.message ? ePanel.message : String(ePanel));
+          }
+          // [host-llm-bridge 2026-12-21] 给独立运行的本地控制台/exe 复用宿主已配置聊天模型。
+          //   路由自带随机 Bearer token 校验（auth:"anonymous" 只对宿主 required 鉴权匿名，桥内部仍强制校验）；
+          //   token/port 写到 memory/.host-llm-bridge.json，exe 同用户进程读取；provider API Key 始终留在宿主。
+          try {
+            const hb = hostLlmBridge.createHostLlmBridge({
+              memoryRoot: MEMORY_ROOT,
+              port: PANEL_PORT,
+              getLlm: () => { try { return typeof ctx.get === "function" ? ctx.get("llm") : null; } catch { return null; } },
+              getMemoryRoute: () => {
+                try {
+                  const sm = (PLUGIN_CFG && PLUGIN_CFG.subagentModel) || {};
+                  return { provider: sm.provider || "", model: sm.model || "", reasoningEffort: sm.reasoningEffort || "" };
+                } catch { return null; }
+              },
+              log: (m) => cwarn("[dsh-memory] " + m),
+            });
+            if (hb.publish()) {
+              ctx.effect(() => wsrv.register({ kind: "exact", path: hostLlmBridge.HOST_BRIDGE_CHAT_PATH, auth: "anonymous", handler: hb.handler }), "dsh-memory: host-llm chat bridge");
+              ctx.effect(() => wsrv.register({ kind: "exact", path: hostLlmBridge.HOST_BRIDGE_MODELS_PATH, auth: "anonymous", handler: hb.handler }), "dsh-memory: host-llm models bridge");
+              // 面板设置页用：宿主浏览器已准入，直接返回宿主已配置模型目录（不暴露 bridge token）。
+              ctx.effect(() => wsrv.register({
+                kind: "exact", path: "/dsh-memory/host-models.json",
+                handler: async (_req, res) => {
+                  try {
+                    const data = await hb.models();
+                    res.statusCode = 200;
+                    res.setHeader("content-type", "application/json; charset=utf-8");
+                    res.setHeader("cache-control", "no-store");
+                    res.end(JSON.stringify(data));
+                  } catch (e) {
+                    res.statusCode = 503;
+                    res.setHeader("content-type", "application/json; charset=utf-8");
+                    res.end(JSON.stringify({ ok: false, error: String((e && e.message) || e || "host models unavailable") }));
+                  }
+                },
+              }), "dsh-memory: host model catalog for settings");
+              ctx.effect(() => () => { try { hb.cleanup(); } catch { } }, "dsh-memory: host-llm bridge info cleanup");
+              clog("[dsh-memory] 宿主模型桥已挂载：/dsh-memory-host-llm/chat（本地控制台可复用宿主模型）");
+            } else {
+              cwarn("[dsh-memory] 宿主模型桥描述文件写入失败，本地控制台将无法发现宿主模型");
+            }
+          } catch (eHB) {
+            cwarn("[dsh-memory] 宿主模型桥挂载失败（其余功能不受影响）：", eHB && eHB.message ? eHB.message : String(eHB));
           }
         } catch (e) {
           COMPAT.flux.webServer = "error";

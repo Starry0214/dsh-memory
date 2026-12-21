@@ -3,6 +3,9 @@
  * tool calling, usage normalization, and automatic fallback when a provider rejects
  * vendor-specific thinking parameters.
  */
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 
 export function normalizeChatUrl(rawUrl) {
   const u = String(rawUrl || "https://api.deepseek.com/v1/chat/completions").trim().replace(/\/+$/, "");
@@ -216,4 +219,185 @@ export async function callChatCompletion(
     model: data.model || String(model || "deepseek-chat"),
     rawMessage: msg,
   };
+}
+
+// ═══════════ [host-model 2026-12-21] 宿主模型桥客户端（DSH 已配置模型，无需 exe 填 API/Key） ═══════════
+
+function hostBridgeError(code, message, extra = {}) {
+  return Object.assign(new Error(String(message || code)), { code, ...extra });
+}
+
+/** exe 侧读取宿主发布的 bridge 描述（~/.dsh/memory/.host-llm-bridge.json）。 */
+export function readHostBridgeInfo(memoryRoot) {
+  const root = String(memoryRoot || process.env.DSH_MEMORY_ROOT || path.join(os.homedir(), ".dsh", "memory"));
+  const file = process.env.DSH_MEMORY_HOST_BRIDGE_INFO || path.join(root, ".host-llm-bridge.json");
+  try {
+    const info = JSON.parse(fs.readFileSync(file, "utf8"));
+    const port = Number(info && info.port);
+    const token = String(info && info.token || "");
+    if (!Number.isInteger(port) || port <= 0 || port > 65535 || !/^[a-f0-9]{64}$/i.test(token)) return null;
+    return { ...info, port, token, file };
+  } catch {
+    return null;
+  }
+}
+
+async function callHostBridge({ memoryRoot, pathname, method = "GET", body = null, timeoutMs = 5000, signal = null }, fetchImpl = fetch) {
+  const info = readHostBridgeInfo(memoryRoot);
+  if (!info) {
+    throw hostBridgeError("HOST_UNAVAILABLE", "未检测到运行中的 DSH 宿主模型桥。请先启动 DSH（宿主会发布 .host-llm-bridge.json），或切换到「独立 API」。");
+  }
+  const ac = new AbortController();
+  let timedOut = false;
+  const onAbort = () => ac.abort();
+  if (signal) {
+    if (signal.aborted) throw Object.assign(new Error("请求已被中止"), { name: "AbortError", code: "CANCELLED" });
+    signal.addEventListener("abort", onAbort, { once: true });
+  }
+  const timer = setTimeout(() => { timedOut = true; ac.abort(); }, Math.max(1000, Number(timeoutMs) || 5000));
+  try {
+    let resp;
+    try {
+      resp = await fetchImpl(`http://127.0.0.1:${info.port}${pathname}`, {
+        method,
+        headers: {
+          accept: "application/json",
+          authorization: `Bearer ${info.token}`,
+          ...(body !== null ? { "content-type": "application/json" } : {}),
+        },
+        ...(body !== null ? { body: JSON.stringify(body) } : {}),
+        signal: ac.signal,
+      });
+    } catch (err) {
+      if (signal?.aborted) throw Object.assign(new Error("请求已被中止"), { name: "AbortError", code: "CANCELLED" });
+      if (timedOut) throw hostBridgeError("HOST_TIMEOUT", `宿主模型桥请求超时（>${timeoutMs}ms）`, { cause: err });
+      throw hostBridgeError("HOST_UNAVAILABLE", "连接 DSH 宿主模型桥失败（宿主可能已退出或重启中）。请确认 DSH 正在运行，或切换到「独立 API」。", { cause: err });
+    }
+    const rawText = await resp.text();
+    let data = null;
+    try { data = JSON.parse(rawText); } catch {}
+    if (!resp.ok || !data || data.ok !== true) {
+      const code = String(data && data.code || (resp.status === 401 ? "HOST_BRIDGE_UNAUTHORIZED" : `HOST_HTTP_${resp.status}`));
+      let message = String(data && data.message || rawText.slice(0, 300) || `HTTP ${resp.status}`);
+      if (resp.status === 401 || code === "HOST_BRIDGE_UNAUTHORIZED") {
+        message = "DSH 宿主模型桥凭据已失效（宿主可能刚重启）。请稍后重试；若持续失败，请确认 DSH 正在运行。";
+      }
+      throw hostBridgeError(code, message, { status: resp.status });
+    }
+    return data;
+  } finally {
+    clearTimeout(timer);
+    if (signal) signal.removeEventListener("abort", onAbort);
+  }
+}
+
+/** 查询宿主在线状态、已配置模型列表、记忆子代理路由元数据。 */
+export async function getHostBridgeStatus(memoryRoot, { timeoutMs = 8000, fetchImpl = fetch, signal = null } = {}) {
+  const data = await callHostBridge({ memoryRoot, pathname: "/dsh-memory-host-llm/models", timeoutMs, fetchImpl, signal });
+  return {
+    ok: true,
+    pid: data.pid || null,
+    port: data.port || null,
+    models: Array.isArray(data.models) ? data.models : [],
+    memoryRoute: data.memoryRoute || null,
+    memoryRouteError: data.memoryRouteError || null,
+  };
+}
+
+/**
+ * 经 DSH 宿主桥调用聊天模型。route: { mode:"memory"|"explicit", provider?, model?, reasoningEffort? }。
+ * 返回形状与 callChatCompletion 完全一致（content/reasoning/toolCalls/finishReason/usage/model/rawMessage），并多一个 host 来源标记。
+ */
+export async function callHostChatCompletion(
+  {
+    memoryRoot,
+    route = { mode: "memory" },
+    messages,
+    tools = null,
+    maxTokens = 2048,
+    temperature = undefined,
+    timeoutMs = 120000,
+    signal = null,
+  },
+  fetchImpl = fetch
+) {
+  const payload = {
+    route: {
+      mode: route && route.mode === "explicit" ? "explicit" : "memory",
+      provider: String(route && route.provider || "").trim(),
+      model: String(route && route.model || "").trim(),
+      reasoningEffort: String(route && route.reasoningEffort || "").trim(),
+    },
+    messages: Array.isArray(messages) ? messages : [],
+    maxTokens,
+  };
+  if (Array.isArray(tools) && tools.length) payload.tools = tools;
+  if (Number.isFinite(Number(temperature))) payload.temperature = Number(temperature);
+  const data = await callHostBridge({ memoryRoot, pathname: "/dsh-memory-host-llm/chat", method: "POST", body: payload, timeoutMs, signal }, fetchImpl);
+  const resp = data.response;
+  if (!resp || typeof resp !== "object") throw hostBridgeError("HOST_BAD_RESPONSE", "DSH 宿主模型桥返回格式异常");
+  const rawUsage = resp.usage && typeof resp.usage === "object" ? resp.usage : {};
+  const promptTokens = Number(rawUsage.promptTokens ?? rawUsage.prompt_tokens) || 0;
+  const completionTokens = Number(rawUsage.completionTokens ?? rawUsage.completion_tokens) || 0;
+  return {
+    content: String(resp.content || ""),
+    reasoning: String(resp.reasoning || ""),
+    toolCalls: Array.isArray(resp.toolCalls) ? resp.toolCalls : [],
+    finishReason: String(resp.finishReason || ""),
+    usage: {
+      promptTokens,
+      completionTokens,
+      totalTokens: Number(rawUsage.totalTokens ?? rawUsage.total_tokens) || promptTokens + completionTokens,
+      cachedTokens: Number(rawUsage.cachedTokens ?? rawUsage.prompt_cache_hit_tokens) || 0,
+    },
+    model: String(resp.model || route.model || ""),
+    rawMessage: resp.rawMessage && typeof resp.rawMessage === "object" ? resp.rawMessage : {},
+    host: resp.host && typeof resp.host === "object" ? resp.host : { source: "dsh-host" },
+  };
+}
+
+/**
+ * 统一聊天入口：按 assistantLlm.source 路由到宿主或独立 API。旧配置（无 source）保持独立 API。
+ * opts = { memoryRoot, messages, tools, toolChoice, maxTokens, temperature, thinkingEnabled, reasoningEffort, timeoutMs, signal }
+ */
+export async function callAssistantChat(llmCfg, opts = {}, fetchImpl = fetch) {
+  const cfg = llmCfg && typeof llmCfg === "object" ? llmCfg : {};
+  if (String(cfg.source || "custom") === "host") {
+    const host = cfg.host && typeof cfg.host === "object" ? cfg.host : {};
+    return callHostChatCompletion(
+      {
+        memoryRoot: opts.memoryRoot || cfg.memoryRoot,
+        route: {
+          mode: host.mode === "explicit" ? "explicit" : "memory",
+          provider: host.provider || "",
+          model: host.model || "",
+          reasoningEffort: host.reasoningEffort || "",
+        },
+        messages: opts.messages,
+        tools: opts.tools || null,
+        maxTokens: opts.maxTokens,
+        temperature: opts.temperature,
+        timeoutMs: opts.timeoutMs,
+        signal: opts.signal || null,
+      },
+      fetchImpl
+    );
+  }
+  return callChatCompletion(
+    {
+      url: cfg.url,
+      model: cfg.model,
+      apiKey: cfg.apiKey,
+      messages: opts.messages,
+      tools: opts.tools || null,
+      toolChoice: opts.toolChoice || null,
+      maxTokens: opts.maxTokens,
+      temperature: opts.temperature === undefined ? 0.2 : opts.temperature,
+      thinkingEnabled: Boolean(opts.thinkingEnabled),
+      reasoningEffort: opts.reasoningEffort || "medium",
+      timeoutMs: opts.timeoutMs || 60000,
+      signal: opts.signal || null,
+    },
+    fetchImpl
+  );
 }

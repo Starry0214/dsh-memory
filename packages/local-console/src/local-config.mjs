@@ -32,6 +32,14 @@ export function defaultLocalConfig() {
       },
       assistantLlm: {
         enabled: false,
+        // [host-model 2026-12-21] "host" = 复用 DSH 宿主已配置模型（免 API/Key）；"custom" = 既有独立 OpenAI 兼容接口。
+        source: "host",
+        host: {
+          mode: "memory", // memory = 跟随 dsh-memory 插件 subagentModel；explicit = 指定宿主 provider/model
+          provider: "",
+          model: "",
+          reasoningEffort: "",
+        },
         url: "https://api.deepseek.com/v1/chat/completions",
         model: "deepseek-chat",
         apiKey: "",
@@ -100,6 +108,19 @@ function deepMergeConfig(base, patch) {
     out.enhancers.assistantLlm.maxTopics = Math.max(1, Math.min(10, Number(out.enhancers.assistantLlm.maxTopics) || 5));
     const pLlm = (p.enhancers && p.enhancers.assistantLlm) || {};
     const bLlm = (b.enhancers && b.enhancers.assistantLlm) || {};
+    // [host-model 2026-12-21] 模型来源。旧客户端补丁（不带 source 但带自定义连接字段）按 custom 处理，保持旧行为。
+    const legacyTouched = pLlm.source === undefined && ["url", "model", "apiKey", "thinkingEnabled", "reasoningEffort"].some((k) => Object.prototype.hasOwnProperty.call(pLlm, k));
+    const rawSource = pLlm.source !== undefined ? pLlm.source : bLlm.source;
+    out.enhancers.assistantLlm.source = legacyTouched ? "custom" : rawSource === "host" ? "host" : rawSource === "custom" ? "custom" : "host";
+    const bHost = bLlm.host && typeof bLlm.host === "object" ? bLlm.host : {};
+    const pHost = pLlm.host && typeof pLlm.host === "object" ? pLlm.host : {};
+    const mergedHost = { ...out.enhancers.assistantLlm.host, ...bHost, ...pHost };
+    out.enhancers.assistantLlm.host = {
+      mode: mergedHost.mode === "explicit" ? "explicit" : "memory",
+      provider: String(mergedHost.provider || "").trim().slice(0, 256),
+      model: String(mergedHost.model || "").trim().slice(0, 256),
+      reasoningEffort: String(mergedHost.reasoningEffort || "").trim().slice(0, 64),
+    };
     out.enhancers.assistantLlm.thinkingEnabled =
       pLlm.thinkingEnabled !== undefined ? Boolean(pLlm.thinkingEnabled) : Boolean(bLlm.thinkingEnabled);
     const rawEffort = String(out.enhancers.assistantLlm.reasoningEffort || "medium").toLowerCase();
@@ -130,6 +151,10 @@ export function loadLocalConfig(configPath) {
   try {
     if (configPath && fs.existsSync(configPath)) {
       const raw = JSON.parse(fs.readFileSync(configPath, "utf8"));
+      // [host-model 2026-12-21] 旧版 .local-console.json 的 assistantLlm 没有 source：它本来就是独立 API 配置，迁移为 custom。
+      if (raw && raw.enhancers && raw.enhancers.assistantLlm && typeof raw.enhancers.assistantLlm === "object" && raw.enhancers.assistantLlm.source === undefined) {
+        raw.enhancers.assistantLlm.source = "custom";
+      }
       return deepMergeConfig(defaultLocalConfig(), raw);
     }
   } catch {
@@ -185,6 +210,13 @@ export function maskConfigForUi(cfg) {
       },
       assistantLlm: {
         enabled: Boolean(c.enhancers.assistantLlm?.enabled),
+        source: c.enhancers.assistantLlm?.source === "host" ? "host" : "custom",
+        host: {
+          mode: c.enhancers.assistantLlm?.host?.mode === "explicit" ? "explicit" : "memory",
+          provider: String(c.enhancers.assistantLlm?.host?.provider || ""),
+          model: String(c.enhancers.assistantLlm?.host?.model || ""),
+          reasoningEffort: String(c.enhancers.assistantLlm?.host?.reasoningEffort || ""),
+        },
         url: c.enhancers.assistantLlm?.url || "https://api.deepseek.com/v1/chat/completions",
         model: c.enhancers.assistantLlm?.model || "deepseek-chat",
         apiKey: maskSecret(c.enhancers.assistantLlm?.apiKey),
@@ -290,6 +322,13 @@ export function importEnhancersFromDsh(dshHome) {
       },
       assistantLlm: {
         enabled: Boolean(qe.enabled),
+        source: "custom",
+        host: {
+          mode: "memory",
+          provider: "",
+          model: "",
+          reasoningEffort: "",
+        },
         url: qeUrl,
         model: qe.model || "deepseek-chat",
         apiKey: readCred(qe.credentialRef || qe.apiKeyEnv || "DEEPSEEK_API_KEY"),

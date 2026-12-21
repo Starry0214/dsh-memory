@@ -829,6 +829,45 @@
               <label style="font-size:12px;"><input type="checkbox" id="enh-llm-on" /> 启用</label>
             </div>
           </div>
+          <div style="display:flex;gap:18px;align-items:center;flex-wrap:wrap;margin:4px 0 12px;">
+            <span class="muted">模型来源：</span>
+            <label style="font-size:13px;display:flex;align-items:center;gap:6px;cursor:pointer;">
+              <input type="radio" name="enh-llm-source" value="host" />
+              <span><b>跟随 DSH 宿主</b>（复用宿主已配置模型，无需填写 API Key）</span>
+            </label>
+            <label style="font-size:13px;display:flex;align-items:center;gap:6px;cursor:pointer;">
+              <input type="radio" name="enh-llm-source" value="custom" />
+              <span>独立 API</span>
+            </label>
+          </div>
+          <div id="enh-llm-host-panel">
+            <div class="grid-3" style="margin-bottom:10px;">
+              <div class="field" style="margin-bottom:0;">
+                <label>宿主模型路由</label>
+                <select id="enh-llm-host-mode" class="select" style="width:100%;">
+                  <option value="memory">跟随记忆子代理路由（推荐）</option>
+                  <option value="explicit">指定宿主已配置模型</option>
+                </select>
+              </div>
+              <div class="field" id="enh-llm-host-model-wrap" style="margin-bottom:0;display:none;">
+                <label>宿主已配置模型</label>
+                <select id="enh-llm-host-model" class="select" style="width:100%;"></select>
+              </div>
+              <div class="field" id="enh-llm-host-effort-wrap" style="margin-bottom:0;display:none;">
+                <label>推理强度（可空 = 模型默认）</label>
+                <input id="enh-llm-host-effort" class="input" list="enh-llm-host-effort-list" placeholder="如 low / high / max，留空用模型默认" />
+                <datalist id="enh-llm-host-effort-list">
+                  <option value="low"></option><option value="medium"></option><option value="high"></option><option value="max"></option>
+                </datalist>
+              </div>
+              <div class="field" id="enh-llm-host-memory-wrap" style="margin-bottom:0;">
+                <label>当前记忆子代理路由</label>
+                <div id="enh-llm-host-memory" class="muted" style="padding-top:8px;">检测 DSH 宿主中…</div>
+              </div>
+            </div>
+            <div class="muted" id="enh-llm-host-status" style="font-size:12px;">正在检测 DSH 宿主模型桥…（API Key 始终留在宿主，不复制到本地配置）</div>
+          </div>
+          <div id="enh-llm-custom-panel">
           <div class="grid-3" style="margin-bottom:10px;">
             <div class="field" style="margin-bottom:0;">
               <label title="Chat Completions 接口地址（支持 DeepSeek / Ollama / 任意兼容中转）">接口地址（兼容 OpenAI）</label>
@@ -867,6 +906,7 @@
               <input id="enh-llm-maxout" type="number" min="512" max="131072" step="512" class="input" style="width:110px;" placeholder="自动" title="留空或填 0 表示自动（普通 8192 / 思考模式 16384）" />
               <span class="muted">留空自动（8192 / 思考 16384）</span>
             </div>
+          </div>
           </div>
         </div>
 
@@ -916,6 +956,7 @@
               <span>③ 零命中改写（Rewrite）</span>
               <label style="font-size:12px;"><input type="checkbox" id="enh-rw-on" /> 启用</label>
             </div>
+            <div class="muted" id="enh-rw-host-note" style="display:none;font-size:12px;margin-bottom:8px;">通用问答已选择「跟随 DSH 宿主」：已启用的零命中改写自动复用同一宿主模型，下方独立地址与 Key 不参与本次调用。</div>
             <div class="field">
               <label>Chat Completions 接口地址</label>
               <input id="enh-rw-url" class="input" placeholder="https://api.deepseek.com/v1/chat/completions" />
@@ -1048,6 +1089,7 @@
       selectedTopicId: null,
       bpData: null,
       activeBp: "globalMd",
+      hostStatus: null,
     };
 
     const $ = (s) => document.querySelector(s);
@@ -1587,6 +1629,128 @@
     $("#topics-prev").addEventListener("click", () => { state.offset = Math.max(0, state.offset - state.limit); loadTopics(); });
     $("#topics-next").addEventListener("click", () => { state.offset += state.limit; loadTopics(); });
 
+    function selectedLlmSource() {
+      const checked = document.querySelector('input[name="enh-llm-source"]:checked');
+      return checked && checked.value === "host" ? "host" : "custom";
+    }
+
+    function hostModelValue(provider, model) {
+      return JSON.stringify([String(provider || ""), String(model || "")]);
+    }
+
+    function parseHostModelValue(value) {
+      try {
+        const arr = JSON.parse(String(value || "[]"));
+        return { provider: String(arr[0] || ""), model: String(arr[1] || "") };
+      } catch {
+        return { provider: "", model: "" };
+      }
+    }
+
+    function selectedHostRoute() {
+      const mode = $("#enh-llm-host-mode").value === "explicit" ? "explicit" : "memory";
+      const picked = parseHostModelValue($("#enh-llm-host-model").value);
+      return {
+        mode,
+        provider: mode === "explicit" ? picked.provider : "",
+        model: mode === "explicit" ? picked.model : "",
+        reasoningEffort: mode === "explicit" ? $("#enh-llm-host-effort").value.trim() : "",
+      };
+    }
+
+    function setHostModelOptions(models, host) {
+      const sel = $("#enh-llm-host-model");
+      sel.innerHTML = "";
+      const seen = new Set();
+      const add = (provider, model, label) => {
+        const value = hostModelValue(provider, model);
+        if (!provider || !model || seen.has(value)) return;
+        seen.add(value);
+        const opt = document.createElement("option");
+        opt.value = value;
+        opt.textContent = label || `${provider} / ${model}`;
+        sel.appendChild(opt);
+      };
+      for (const m of Array.isArray(models) ? models : []) {
+        add(m.provider, m.model, `${m.providerName || m.provider} / ${m.name || m.model}`);
+      }
+      const h = host && typeof host === "object" ? host : {};
+      if (h.provider && h.model) add(h.provider, h.model, `${h.provider} / ${h.model}（当前配置）`);
+      if (h.provider && h.model && seen.has(hostModelValue(h.provider, h.model))) {
+        sel.value = hostModelValue(h.provider, h.model);
+      } else if (sel.options.length) {
+        sel.selectedIndex = 0;
+      }
+    }
+
+    function updateLlmSourceUi() {
+      if (!$("#enh-llm-host-panel")) return;
+      const source = selectedLlmSource();
+      $("#enh-llm-host-panel").style.display = source === "host" ? "" : "none";
+      $("#enh-llm-custom-panel").style.display = source === "host" ? "none" : "";
+      const mode = $("#enh-llm-host-mode").value === "explicit" ? "explicit" : "memory";
+      $("#enh-llm-host-model-wrap").style.display = mode === "explicit" ? "" : "none";
+      $("#enh-llm-host-effort-wrap").style.display = mode === "explicit" ? "" : "none";
+      $("#enh-llm-host-memory-wrap").style.display = mode === "explicit" ? "none" : "";
+      if ($("#enh-rw-host-note")) $("#enh-rw-host-note").style.display = source === "host" ? "" : "none";
+      const llm = state.config?.enhancers?.assistantLlm || {};
+      const summary = $("#drm-llm-summary");
+      if (!summary) return;
+      if (!llm.enabled) {
+        summary.textContent = "提示：请先在「VI · 模型与增强」启用并保存通用 LLM 接口";
+        return;
+      }
+      if (source === "host") {
+        const hs = state.hostStatus;
+        if (!hs || !hs.ok) {
+          summary.textContent = "模型来源：DSH 宿主 · 当前离线（启动 DSH 后自动可用；API Key 留在宿主）";
+          return;
+        }
+        const route = mode === "explicit" ? selectedHostRoute() : hs.memoryRoute;
+        if (!route || !route.provider || !route.model) {
+          summary.textContent = "模型来源：DSH 宿主 · 尚未选择可用模型路由";
+          return;
+        }
+        const effort = route.reasoningEffort ? ` · 推理 ${route.reasoningEffort}` : "";
+        const ctxWin = Number(route.contextWindow) || 0;
+        summary.textContent = `模型来源：DSH 宿主 · ${route.provider} / ${route.model}${effort}${ctxWin ? ` · 上下文 ${Math.round(ctxWin / 1000)}k` : ""}（无需 API Key）`;
+        return;
+      }
+      const ctxVal = Number(llm.contextWindow) || 128000;
+      summary.textContent = `模型：${llm.model || "—"} · 上下文 ${Math.round(ctxVal / 1000)}k（70% 压缩）· 思考：${llm.thinkingEnabled ? `开启 (${llm.reasoningEffort || "medium"})` : "关闭"}`;
+    }
+
+    async function loadHostModels(llm) {
+      const statusEl = $("#enh-llm-host-status");
+      const memEl = $("#enh-llm-host-memory");
+      const host = llm && llm.host && typeof llm.host === "object" ? llm.host : selectedHostRoute();
+      if (statusEl) statusEl.textContent = "正在检测 DSH 宿主模型桥…";
+      try {
+        const data = await apiFetch("/api/local/host-models", { cache: "no-store" }).then((r) => r.json());
+        state.hostStatus = data;
+        setHostModelOptions(data.models || [], host);
+        if (data.ok) {
+          const mr = data.memoryRoute;
+          if (memEl) {
+            memEl.textContent = mr && mr.provider && mr.model
+              ? `${mr.provider} / ${mr.model}${mr.reasoningEffort ? ` · 推理 ${mr.reasoningEffort}` : ""}${Number(mr.contextWindow) > 0 ? ` · 上下文 ${Math.round(Number(mr.contextWindow) / 1000)}k` : ""}`
+              : (data.memoryRouteError || "尚未配置记忆子代理路由，请改用「指定宿主已配置模型」");
+          }
+          if (statusEl) statusEl.textContent = `DSH 宿主在线（pid ${data.pid || "?"} · 端口 ${data.port || "?"}）· 已发现 ${(data.models || []).length} 个已配置模型 · API Key 留在宿主`;
+        } else {
+          if (memEl) memEl.textContent = "DSH 宿主未运行";
+          if (statusEl) statusEl.textContent = data.message || "DSH 宿主模型桥不可用";
+        }
+      } catch (err) {
+        state.hostStatus = { ok: false, message: String(err && err.message ? err.message : err) };
+        setHostModelOptions([], host);
+        if (memEl) memEl.textContent = "DSH 宿主未运行";
+        if (statusEl) statusEl.textContent = String(err && err.message ? err.message : err);
+      }
+      updateLlmSourceUi();
+      return state.hostStatus;
+    }
+
     async function loadConfig() {
       const data = await fetch("/api/local/config").then((r) => r.json());
       const c = data.config;
@@ -1617,6 +1781,13 @@
 
       const llm = c.enhancers.assistantLlm || {};
       $("#enh-llm-on").checked = Boolean(llm.enabled);
+      const source = llm.source === "host" ? "host" : "custom";
+      const srcRadio = document.querySelector(`input[name="enh-llm-source"][value="${source}"]`);
+      if (srcRadio) srcRadio.checked = true;
+      const host = llm.host && typeof llm.host === "object" ? llm.host : {};
+      $("#enh-llm-host-mode").value = host.mode === "explicit" ? "explicit" : "memory";
+      $("#enh-llm-host-effort").value = host.reasoningEffort || "";
+      setHostModelOptions([], host);
       $("#enh-llm-url").value = llm.url || "";
       $("#enh-llm-model").value = llm.model || "";
       $("#enh-llm-key").value = "";
@@ -1631,12 +1802,8 @@
       if ($("#drm-max-steps") && document.activeElement !== $("#drm-max-steps")) {
         $("#drm-max-steps").value = Number(c.dream?.maxSteps) || 24;
       }
-      if ($("#drm-llm-summary")) {
-        const ctxVal = Number(llm.contextWindow) || 128000;
-        $("#drm-llm-summary").textContent = llm.enabled
-          ? `模型：${llm.model || "—"} · 上下文 ${Math.round(ctxVal / 1000)}k（70% 压缩）· 思考：${llm.thinkingEnabled ? `开启 (${llm.reasoningEffort || "medium"})` : "关闭"}`
-          : "提示：请先在「VI · 模型与增强」启用并保存通用 LLM 接口";
-      }
+      updateLlmSourceUi();
+      await loadHostModels(llm);
     }
 
     $("#form-sync-cfg").addEventListener("submit", async (e) => {
@@ -1686,6 +1853,8 @@
             },
             assistantLlm: {
               enabled: $("#enh-llm-on").checked,
+              source: selectedLlmSource(),
+              host: selectedHostRoute(),
               url: $("#enh-llm-url").value.trim(),
               model: $("#enh-llm-model").value.trim(),
               apiKey: $("#enh-llm-key").value.trim(),
@@ -1713,15 +1882,21 @@
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            url: $("#enh-llm-url").value.trim(),
-            model: $("#enh-llm-model").value.trim(),
-            apiKey: $("#enh-llm-key").value.trim(),
-            thinkingEnabled: $("#enh-llm-thinking").checked,
-            reasoningEffort: $("#enh-llm-effort").value || "medium",
+            ...(selectedLlmSource() === "host"
+              ? { source: "host", host: selectedHostRoute() }
+              : {
+                  source: "custom",
+                  url: $("#enh-llm-url").value.trim(),
+                  model: $("#enh-llm-model").value.trim(),
+                  apiKey: $("#enh-llm-key").value.trim(),
+                  thinkingEnabled: $("#enh-llm-thinking").checked,
+                  reasoningEffort: $("#enh-llm-effort").value || "medium",
+                }),
           }),
         }).then((r) => r.json());
         if (res.ok) {
-          showToast(`LLM 连通成功（${res.durMs} ms${res.hasReasoning ? " · 含思考流" : ""}）：${res.reply}`);
+          const via = res.source === "host" ? "DSH 宿主" : "独立 API";
+          showToast(`LLM 连通成功（${via}${res.model ? " · " + res.model : ""}，${res.durMs} ms${res.hasReasoning ? " · 含思考流" : ""}）：${res.reply}`);
         } else {
           showToast(`连通失败：${res.message || "未知错误"}`);
         }
@@ -1732,6 +1907,24 @@
         btn.textContent = "测试连通性";
       }
     });
+
+    $$('input[name="enh-llm-source"]').forEach((el) => el.addEventListener("change", async () => {
+      updateLlmSourceUi();
+      if (selectedLlmSource() === "host") {
+        const live = selectedHostRoute();
+        const savedHost = state.config?.enhancers?.assistantLlm?.host || {};
+        await loadHostModels({ ...(state.config?.enhancers?.assistantLlm || {}), host: live.mode === "explicit" && live.provider && live.model ? live : savedHost });
+      }
+    }));
+    $("#enh-llm-host-mode").addEventListener("change", async () => {
+      updateLlmSourceUi();
+      const live = selectedHostRoute();
+      if (live.mode === "explicit" && (!live.provider || !live.model)) {
+        await loadHostModels({ ...(state.config?.enhancers?.assistantLlm || {}), host: { ...(state.config?.enhancers?.assistantLlm?.host || {}), ...live } });
+      }
+    });
+    $("#enh-llm-host-model").addEventListener("change", updateLlmSourceUi);
+    $("#enh-llm-host-effort").addEventListener("input", updateLlmSourceUi);
 
     $("#btn-import-dsh").addEventListener("click", async () => {
       const resp = await apiFetch("/api/local/config/import-dsh", { method: "POST" }).then((r) => r.json());
@@ -2223,7 +2416,7 @@
           try { ev = JSON.parse(msg.data); } catch { return; }
           if (ev.type === "session_start") {
             appendDreamLog(
-              `<div class="dream-ev-head"><b>启动微 Agent</b><span>模型 ${esc(ev.model)} · 思考 ${ev.thinkingEnabled ? esc(ev.reasoningEffort) : "关闭"} · 预算 ${Number(ev.maxTokens).toLocaleString()}</span></div>` +
+              `<div class="dream-ev-head"><b>启动微 Agent</b><span>模型 ${ev.modelSource === "host" ? "DSH 宿主 · " : ""}${esc(ev.modelLabel || ev.model)} · 思考 ${ev.thinkingEnabled ? esc(ev.reasoningEffort || "开启") : "关闭"} · 预算 ${Number(ev.maxTokens).toLocaleString()}</span></div>` +
               `<div class="muted">已载入笔记 ${ev.counts?.notes || 0}、指令 ${ev.counts?.instructions || 0}、超限 ${ev.counts?.overlimit || 0}、draft ${ev.counts?.drafts || 0}</div>`
             );
           } else if (ev.type === "llm_request") {

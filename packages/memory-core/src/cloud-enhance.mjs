@@ -29,7 +29,7 @@ function decide(envVal, cfgBlock) {
  *      凭据取 `~/.dsh/.credentials.yaml` 的 refs 段 —— 即「exe 配好，MCP 接入即可用」。
  * 全部 fail-open：超时/报错一律回落 BM25。每次调用现读配置，面板改动无需重启。
  */
-export function createEnvSearchEnhancers(env = process.env, { memtopicDir = "" } = {}) {
+export function createEnvSearchEnhancers(env = process.env, { memtopicDir = "", hostRewriteProvider = null } = {}) {
   const dshHome = env.DSH_HOME || path.join(os.homedir(), ".dsh");
   const memoryRoot = env.DSH_MEMORY_ROOT || path.join(dshHome, "memory");
 
@@ -192,6 +192,12 @@ export function createEnvSearchEnhancers(env = process.env, { memtopicDir = "" }
     try {
       const cfg = rewriteCfg();
       if (!cfg) return [];
+      // [host-model 2026-12-21] 本地控制台通用问答选择「跟随 DSH 宿主」时，零命中改写复用同一宿主模型；
+      //   调用方只在宿主模式下注入该函数。宿主离线/失败返回 []（fail-open 回落 BM25），绝不静默改用独立 API Key。
+      if (typeof hostRewriteProvider === "function") {
+        const out = await hostRewriteProvider(q, cfg);
+        return Array.isArray(out) ? out : [];
+      }
       const mod = await loadMod("cloud-llm-assist.mjs");
       if (!mod) return [];
       if (!cfg.__envOnly && typeof mod.expandZeroHitQueryViaHost === "function") {

@@ -183,5 +183,50 @@ const flush = async () => { for (let i = 0; i < 6; i++) await Promise.resolve();
   ok(calls.length === 1 && JSON.stringify(calls[0][1]) === JSON.stringify({ provider: "", model: "", reasoningEffort: "" }), "U17 三项全空点保存 = 提交空路由（清空语义）", JSON.stringify(calls));
 }
 
+// ═══════════════════ U7：宿主已配置模型目录 → 下拉选择即保存，无需手填 Provider/Model ═══════════════════
+{
+  globalThis.fetch = async (url) => {
+    if (String(url).indexOf("/dsh-memory/host-models.json") >= 0) {
+      return { ok: true, status: 200, json: async () => ({ ok: true, models: [
+        { provider: "opencode-go", providerName: "OpenCode Go", model: "deepseek-v4.1-flash", name: "DeepSeek V4.1 Flash" },
+        { provider: "deepseek-official", providerName: "DeepSeek", model: "deepseek-chat", name: "DeepSeek Chat" },
+      ] }) };
+    }
+    return { ok: false, status: 404, json: async () => ({}) };
+  };
+  hooks.length = 0;
+  const calls = [];
+  const setField = (f, v) => { calls.push([f, v]); return Promise.resolve({ ok: true }); };
+  let tree = render({ provider: "", model: "", reasoningEffort: "" }, setField);
+  await flush();
+  tree = render({ provider: "", model: "", reasoningEffort: "" }, setField);
+  const select = findAll(tree, (n) => n.type === "select" && n.props["aria-label"] === "选择宿主已配置模型")[0];
+  ok(!!select, "U18 渲染「选择宿主已配置模型」下拉框");
+  const optionText = textOf(select);
+  ok(optionText.indexOf("OpenCode Go / DeepSeek V4.1 Flash") >= 0 && optionText.indexOf("DeepSeek / DeepSeek Chat") >= 0, "U19 下拉列出宿主已配置模型（provider/model 可读名）", optionText.slice(0, 140));
+  ok(textOf(tree).indexOf("无需填写 API Key") >= 0 && textOf(tree).indexOf("宿主已配置 2 个模型") >= 0, "U20 界面说明复用宿主模型且读取到目录");
+  select.props.onChange({ target: { value: JSON.stringify(["opencode-go", "deepseek-v4.1-flash"]) } });
+  tree = render({ provider: "", model: "", reasoningEffort: "" }, setField);
+  byAria(tree, "推理强度（可空）").props.onChange({ target: { value: "high" } });
+  tree = render({ provider: "", model: "", reasoningEffort: "" }, setField);
+  buttonByText(tree, "保存模型路由").props.onClick();
+  await flush();
+  ok(calls.length === 1 && JSON.stringify(calls[0][1]) === JSON.stringify({ provider: "opencode-go", model: "deepseek-v4.1-flash", reasoningEffort: "high" }), "U21 选择宿主模型后保存提交 provider/model/effort 整对象", JSON.stringify(calls));
+}
+
+// ═══════════════════ U8：真正已保存的值要回显（不能显示默认草稿） ═══════════════════
+{
+  hooks.length = 0;
+  globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => ({ ok: true, models: [{ provider: "opencode-go", providerName: "OpenCode Go", model: "deepseek-v4.1-flash", name: "DeepSeek V4.1 Flash" }] }) });
+  const saved = { provider: "opencode-go", model: "deepseek-v4.1-flash", reasoningEffort: "high" };
+  let tree = render(saved, () => Promise.resolve({ ok: true }));
+  await flush();
+  tree = render(saved, () => Promise.resolve({ ok: true }));
+  const select = findAll(tree, (n) => n.type === "select" && n.props["aria-label"] === "选择宿主已配置模型")[0];
+  ok(textOf(tree).indexOf("当前生效：opencode-go / deepseek-v4.1-flash · 推理强度 high") >= 0, "U22 已保存路由正确回显（不再误显示跟随默认）");
+  ok(select && select.props.value === JSON.stringify(["opencode-go", "deepseek-v4.1-flash"]), "U23 已保存模型在下拉框中处于选中态");
+  ok(!byAria(tree, "子代理 Provider") && !byAria(tree, "子代理 Model"), "U24 已保存且目录可列出的模型走下拉模式，无需手填 Provider/Model");
+}
+
 console.log(`\n子代理模型设置 UI 验收：PASS ${pass} / FAIL ${fail}`);
 process.exit(fail ? 1 : 0);

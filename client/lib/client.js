@@ -676,14 +676,35 @@ window.__ModuleLoader__.load({
 			const [provider, setProvider] = react.useState(savedProvider);
 			const [model, setModel] = react.useState(savedModel);
 			const [effort, setEffort] = react.useState(savedEffort);
+			// [host-model 2026-12-21] 默认从宿主「已配置模型」里选；未配置或宿主目录不可用时仍可手填 provider/model。
+			const [manual, setManual] = react.useState(!(savedProvider && savedModel));
+			const [catalog, setCatalog] = react.useState([]);
+			const [catalogMsg, setCatalogMsg] = react.useState("正在读取宿主已配置模型…");
+			const [loadingCatalog, setLoadingCatalog] = react.useState(false);
 			const [busy, setBusy] = react.useState(false);
 			const [notice, setNotice] = react.useState("");
 			const [error, setError] = react.useState("");
+			const modelValueOf = (p, m) => JSON.stringify([String(p || ""), String(m || "")]);
+			const loadCatalog = () => {
+				setLoadingCatalog(true);
+				Promise.resolve(fetch("/dsh-memory/host-models.json", { cache: "no-store" }))
+					.then((r) => (r && r.ok ? r.json() : null))
+					.then((j) => {
+						setLoadingCatalog(false);
+						if (!j || j.ok !== true) { setCatalog([]); setCatalogMsg("读取宿主模型失败：" + ((j && (j.error || j.message)) || "宿主未返回模型目录") + "；可点「手动填写」"); return; }
+						const list = Array.isArray(j.models) ? j.models.filter((m) => m && m.provider && m.model) : [];
+						setCatalog(list);
+						setCatalogMsg(list.length ? ("宿主已配置 " + list.length + " 个模型，可直接选择，无需填写 API Key。") : "宿主模型目录为空；可在 DSH 中配置模型提供方，或点「手动填写」。");
+					})
+					.catch((e) => { setLoadingCatalog(false); setCatalog([]); setCatalogMsg("读取宿主模型失败：" + ((e && e.message) || String(e)) + "；可点「手动填写」"); });
+			};
+			react.useEffect(() => { loadCatalog(); }, []);
 			// 真值变化（保存成功/外部刷新）后同步草稿；输入期间 saved 不变，不会打断输入。
 			react.useEffect(() => {
 				setProvider(savedProvider);
 				setModel(savedModel);
 				setEffort(savedEffort);
+				if (savedProvider && savedModel) setManual(false);
 			}, [savedProvider, savedModel, savedEffort]);
 			const inputStyle = {
 				height: "32px", minWidth: "120px", flex: "1 1 140px", boxSizing: "border-box",
@@ -718,10 +739,46 @@ window.__ModuleLoader__.load({
 			};
 			const onClear = () => { if (!busy) saveRoute({ provider: "", model: "", reasoningEffort: "" }); };
 			const active = !!(savedProvider && savedModel);
+			const draftValue = manual ? "__manual__" : (provider && model ? modelValueOf(provider, model) : "");
+			const renderOptions = () => {
+				const opts = [react.createElement("option", { key: "default", value: "" }, "跟随当前对话默认（不单独指定路由）")];
+				const seen = new Set();
+				for (const m of catalog) {
+					const value = modelValueOf(m.provider, m.model);
+					if (seen.has(value)) continue;
+					seen.add(value);
+					opts.push(react.createElement("option", { key: value, value: value }, String(m.providerName || m.provider) + " / " + String(m.name || m.model) + (String(m.name || m.model) !== String(m.model) ? "（" + m.model + "）" : "")));
+				}
+				if (provider && model && !seen.has(modelValueOf(provider, model))) {
+					opts.push(react.createElement("option", { key: "current-not-listed", value: modelValueOf(provider, model) }, "当前配置：" + provider + " / " + model + "（宿主模型目录未列出）"));
+				}
+				opts.push(react.createElement("option", { key: "manual", value: "__manual__" }, "手动填写 Provider / Model…"));
+				return opts;
+			};
+			const onPick = (value) => {
+				setError(""); setNotice("");
+				if (value === "__manual__") { setManual(true); return; }
+				setManual(false);
+				if (!value) { setProvider(""); setModel(""); setEffort(""); return; }
+				try {
+					const arr = JSON.parse(value);
+					const p = String(arr && arr[0] || ""), m = String(arr && arr[1] || "");
+					if (p !== provider || m !== model) setEffort("");
+					setProvider(p); setModel(m);
+				} catch (e) { setManual(true); }
+			};
 			return react.createElement("div", { style: { borderTop: "1px solid var(--dsw-alias-border-l2)", padding: "12px 0", display: "flex", flexDirection: "column", gap: "8px", width: "100%" } },
-				react.createElement("div", { style: { color: "var(--dsw-alias-label-primary)", fontSize: "13px", lineHeight: "20px", fontWeight: 500 } }, "记忆子代理模型（独立配置）"),
-				react.createElement("div", { style: descStyle }, "检查点写入、合并维护、压缩、自动整合（dream）等记忆插件子代理使用的模型；只影响这些子代理，不改主对话或其他子代理。Provider 与 Model 都留空 = 跟随当前对话默认；填好后下一次子代理启动生效。"),
+				react.createElement("div", { style: { color: "var(--dsw-alias-label-primary)", fontSize: "13px", lineHeight: "20px", fontWeight: 500 } }, "记忆子代理模型（可选宿主已配置模型）"),
+				react.createElement("div", { style: descStyle }, "检查点写入、合并维护、压缩、自动整合（dream）等记忆插件子代理使用的模型；只影响这些子代理，不改主对话或其他子代理。留空 = 跟随当前对话默认；也可直接选择宿主已配置的模型（复用宿主凭据，无需再填 API Key）；保存后下一次子代理启动生效。"),
 				react.createElement("div", { style: { display: "flex", flexWrap: "wrap", gap: "8px", alignItems: "center" } },
+					react.createElement("select", {
+						"aria-label": "选择宿主已配置模型", style: Object.assign({}, inputStyle, { flex: "2 1 300px" }), value: draftValue, disabled: busy,
+						onChange: (e) => onPick(e.target.value)
+					}, renderOptions()),
+					react.createElement("button", { type: "button", disabled: busy || loadingCatalog, style: btnStyle(false), onClick: loadCatalog }, loadingCatalog ? "刷新中…" : "刷新模型列表")
+				),
+				react.createElement("div", { style: descStyle }, catalogMsg),
+				manual ? react.createElement("div", { style: { display: "flex", flexWrap: "wrap", gap: "8px", alignItems: "center" } },
 					react.createElement("input", {
 						"aria-label": "子代理 Provider", placeholder: "Provider，如 deepseek / commandcode", style: inputStyle,
 						value: provider, disabled: busy,
@@ -731,9 +788,11 @@ window.__ModuleLoader__.load({
 						"aria-label": "子代理 Model", placeholder: "Model，如 deepseek-chat / deepseek/DeepSeek-V4.1-Flash", style: inputStyle,
 						value: model, disabled: busy,
 						onChange: (e) => { setModel(e.target.value); setError(""); setNotice(""); }
-					}),
+					})
+				) : null,
+				react.createElement("div", { style: { display: "flex", flexWrap: "wrap", gap: "8px", alignItems: "center" } },
 					react.createElement("input", {
-						"aria-label": "推理强度（可空）", placeholder: "推理强度（可空，留空用模型默认）", style: inputStyle,
+						"aria-label": "推理强度（可空）", placeholder: "推理强度（可空，留空用模型默认，如 low / high / max）", style: inputStyle,
 						value: effort, disabled: busy,
 						onChange: (e) => { setEffort(e.target.value); setError(""); setNotice(""); }
 					})
@@ -2856,17 +2915,28 @@ window.__ModuleLoader__.load({
 	          maintenanceLlm: { enabled: false },
 	          subagentModel: { provider: '', model: '', reasoningEffort: '' },
 	        })
+        const [loadState, setLoadState] = React.useState('loading')
+        const [loadError, setLoadError] = React.useState('')
+        const [loadTick, setLoadTick] = React.useState(0)
         React.useEffect(() => {
           let alive = true
+          setLoadState('loading')
+          setLoadError('')
           fetch('/dsh-memory/config', { cache: 'no-store' })
-            .then((r) => (r && r.ok ? r.json() : null))
-            .then((j) => {
-              if (!alive || !j || j.ok !== true || !j.cfg) return
-              setCfg((prev) => Object.assign({}, prev, j.cfg, { status: 'ready' }))
+            .then((r) => {
+              if (!r || !r.ok) throw new Error('HTTP ' + (r && r.status ? r.status : 'error'))
+              return r.json()
             })
-            .catch(() => { if (alive) setCfg((prev) => Object.assign({}, prev, { status: 'ready' })) })
+            .then((j) => {
+              if (!alive) return
+              if (!j || j.ok !== true || !j.cfg) throw new Error((j && j.error) || '宿主未返回配置')
+              // [host-model] 读到的才是真值；加载完成前不渲染默认草稿，避免把默认值（5 天/空路由）误当成生效值。
+              setCfg((prev) => Object.assign({}, prev, j.cfg, { status: 'ready' }))
+              setLoadState('ready')
+            })
+            .catch((e) => { if (alive) { setLoadError((e && e.message) || String(e)); setLoadState('error') } })
           return () => { alive = false }
-        }, [])
+        }, [loadTick])
         const useLocalStore = (selector) => (typeof selector === 'function' ? selector(cfg) : cfg)
         const setConfigField = (field, value) => {
           const patch = {}
@@ -2890,6 +2960,11 @@ window.__ModuleLoader__.load({
             })
             .catch((e) => ({ ok: false, error: (e && e.message) ? e.message : String(e) }))
         }
+        if (loadState === 'loading') return h('div', { style: { padding: '24px 4px', color: 'var(--dsw-alias-label-tertiary)', fontSize: '13px' } }, '正在读取记忆设置（生效值来自 ~/.dsh/memory/.config.json）…')
+        if (loadState === 'error') return h('div', { style: { padding: '24px 4px', display: 'flex', flexDirection: 'column', gap: '10px', color: 'var(--dsw-alias-label-primary)', fontSize: '13px' } },
+          h('div', null, '读取记忆设置失败：' + loadError + '（未显示默认草稿，避免误以为是生效值）'),
+          h('button', { type: 'button', onClick: () => setLoadTick((x) => x + 1), style: { alignSelf: 'flex-start', height: '30px', padding: '0 12px', borderRadius: '8px', border: '1px solid var(--dsw-alias-border-l2)', background: 'var(--dsw-alias-bg-module-platform)', color: 'var(--dsw-alias-label-primary)', cursor: 'pointer', fontSize: '12px' } }, '重新读取')
+        )
         return h(MemorySettingsRow, { useStore: useLocalStore, setConfigField, __hideHeader: true, __hideCost: true, __cloudDefaultOpen: true })
       }
 

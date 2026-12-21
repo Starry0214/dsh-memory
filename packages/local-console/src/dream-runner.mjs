@@ -21,7 +21,7 @@ import {
   listPendingInstructions,
   ackPendingInstruction,
 } from "../../../src/dream-pending-instructions.js";
-import { callChatCompletion } from "./llm-client.mjs";
+import { callAssistantChat } from "./llm-client.mjs";
 
 const DREAM_LOCK_TTL_MS = 40 * 60 * 1000;
 const DEFAULT_MAX_TOKENS = 2_000_000;
@@ -969,10 +969,14 @@ export class DreamSessionManager {
 
         const contextWindow = Math.max(8192, Math.min(2_000_000, Number(llmCfg.contextWindow) || 128_000));
         const thresholdTokens = Math.floor(contextWindow * 0.7);
+        const isHostLlm = String(llmCfg.source || "custom") === "host";
+        const hostDisplay = llmCfg.hostDisplay && typeof llmCfg.hostDisplay === "object" ? llmCfg.hostDisplay : null;
         const initialPrompt = buildInitialDreamPrompt(selection, extraPrompt);
         this.emit(session, "session_start", {
           sessionId,
-          model: llmCfg.model,
+          model: isHostLlm && hostDisplay ? String(hostDisplay.model || llmCfg.model || "") : llmCfg.model,
+          modelSource: isHostLlm ? "host" : "custom",
+          modelLabel: isHostLlm && hostDisplay ? `${hostDisplay.provider} / ${hostDisplay.model}` : llmCfg.model,
           thinkingEnabled: Boolean(llmCfg.thinkingEnabled),
           reasoningEffort: llmCfg.reasoningEffort || "medium",
           contextWindow,
@@ -1033,15 +1037,14 @@ export class DreamSessionManager {
             usage: { ...session.usage },
           });
 
-          const resp = await callChatCompletion(
+          const resp = await callAssistantChat(
+            llmCfg,
             {
-              url: llmCfg.url,
-              model: llmCfg.model,
-              apiKey: llmCfg.apiKey,
+              memoryRoot: paths && paths.memoryRoot,
               messages,
               tools: READONLY_DREAM_TOOLS,
               toolChoice: nearBudget ? { type: "function", function: { name: "submit_dream_plan" } } : "auto",
-              maxTokens: llmCfg.thinkingEnabled ? 16384 : 8192,
+              maxTokens: (isHostLlm || llmCfg.thinkingEnabled) ? 16384 : 8192,
               thinkingEnabled: Boolean(llmCfg.thinkingEnabled),
               reasoningEffort: llmCfg.reasoningEffort || "medium",
               timeoutMs: 90_000,
@@ -1063,6 +1066,11 @@ export class DreamSessionManager {
           if (resp.toolCalls.length) assistantMsg.tool_calls = resp.toolCalls;
           if (resp.reasoning && resp.rawMessage?.reasoning_content) {
             assistantMsg.reasoning_content = resp.rawMessage.reasoning_content;
+          }
+          if (resp.host && resp.host.source === "dsh-host") {
+            assistantMsg.host_provider = resp.host.provider || "";
+            assistantMsg.host_model = resp.host.model || "";
+            if (resp.rawMessage?.host_replay_state !== undefined) assistantMsg.host_replay_state = resp.rawMessage.host_replay_state;
           }
           messages.push(assistantMsg);
 

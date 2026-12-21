@@ -22,7 +22,8 @@ import {
   importEnhancersFromDsh,
 } from "./local-config.mjs";
 import { collectLocalStats } from "./stats-collector.mjs";
-import { callChatCompletion } from "./llm-client.mjs";
+import { callChatCompletion, callAssistantChat, getHostBridgeStatus } from "./llm-client.mjs";
+import { parseKeywordList } from "../../../memtopic/src/cloud-llm-assist.mjs";
 import {
   scanDreamCandidates,
   DreamSessionManager,
@@ -67,23 +68,30 @@ function sanitizeExtractedKeywords(raw, originalQuery) {
   return cleaned;
 }
 
-async function extractBm25Keywords(q, llmCfg, fetchImpl) {
+function assistantLlmReady(cfg) {
+  if (!cfg || !cfg.enabled) return false;
+  if (String(cfg.source || "custom") === "host") return true;
+  return Boolean(cfg.url && cfg.model);
+}
+
+function hostRouteLabel(cfg) {
+  const host = cfg && cfg.host || {};
+  if (host.mode === "explicit" && host.provider && host.model) return `${host.provider} / ${host.model}`;
+  return "跟随记忆子代理路由";
+}
+
+async function extractBm25Keywords(q, llmCfg, memoryRoot, fetchImpl) {
   try {
-    const res = await callChatCompletion(
-      {
-        url: llmCfg.url,
-        model: llmCfg.model,
-        apiKey: llmCfg.apiKey,
-        maxTokens: 200,
-        timeoutMs: 15000,
-        thinkingEnabled: false,
-        messages: [
-          { role: "system", content: KEYWORD_EXTRACT_SYSTEM_PROMPT },
-          { role: "user", content: q },
-        ],
-      },
-      fetchImpl
-    );
+    const res = await callAssistantChat(llmCfg, {
+      memoryRoot,
+      maxTokens: 200,
+      timeoutMs: 15000,
+      thinkingEnabled: false,
+      messages: [
+        { role: "system", content: KEYWORD_EXTRACT_SYSTEM_PROMPT },
+        { role: "user", content: q },
+      ],
+    }, fetchImpl);
     return sanitizeExtractedKeywords(res?.content, q);
   } catch {
     return q;
@@ -174,8 +182,38 @@ export function createLocalConsoleServer(opts = {}) {
   }
 
   function rebuildCore() {
+    const assistantCfg = config.enhancers?.assistantLlm || {};
+    const hostRewriteProvider = String(assistantCfg.source || "custom") === "host"
+      ? async (q, cfg) => {
+          try {
+            const maxKeywords = Math.max(2, Math.min(10, Number(cfg && cfg.maxKeywords) || 5));
+            const res = await callAssistantChat(
+              assistantCfg,
+              {
+                memoryRoot: paths.memoryRoot,
+                maxTokens: 96,
+                temperature: 0,
+                timeoutMs: 12000,
+                messages: [
+                  {
+                    role: "system",
+                    content: `你是记忆检索关键词提取器。将用户口语问题改写为 ${maxKeywords} 个最可能出现在技术/项目笔记中的简短中文或英文关键词。只输出 JSON 数组，如 ["关键词1","关键词2"]，不要任何解释。`,
+                  },
+                  { role: "user", content: String(q || "").slice(0, 300) },
+                ],
+              },
+              opts.fetchImpl || fetch
+            );
+            return parseKeywordList(res && res.content || "", maxKeywords);
+          } catch (err) {
+            try { log(`零命中改写宿主模型不可用，已回落 BM25：${err && err.message ? err.message : err}`); } catch {}
+            return [];
+          }
+        }
+      : null;
     enhancers = createEnvSearchEnhancers(configToEnhancerEnv(config), {
       memtopicDir: resolveEnhancerMemtopicDir(paths.memtopicDir, opts.enhancerMemtopicDir),
+      hostRewriteProvider,
     });
     core = createMemoryCore({
       dbPath: paths.dbPath,
@@ -416,6 +454,7 @@ export function createLocalConsoleServer(opts = {}) {
           enhancers: {
             ...enhancers.enabledFlags,
             assistantLlm: Boolean(config.enhancers?.assistantLlm?.enabled),
+            assistantLlmSource: config.enhancers?.assistantLlm?.source === "host" ? "host" : "custom",
           },
         });
       }
@@ -441,17 +480,18 @@ export function createLocalConsoleServer(opts = {}) {
         const q = String(body.query || "").trim();
         if (!q) return sendJson(res, 400, { ok: false, message: "请输入问题或检索关键词" });
         const llmCfg = config.enhancers?.assistantLlm || {};
-        if (!llmCfg.enabled || !llmCfg.url || !llmCfg.model) {
+        if (!assistantLlmReady(llmCfg)) {
           return sendJson(res, 400, {
             ok: false,
             code: "LLM_NOT_CONFIGURED",
-            message: "请先在「VI · 模型与检索增强」启用并配置「通用问答 LLM 接口」。",
+            message: "请先在「VI · 模型与检索增强」启用「通用问答 LLM」，并选择跟随 DSH 宿主或配置独立 API。",
           });
         }
+        const useHostLlm = String(llmCfg.source || "custom") === "host";
 
         const t0 = Date.now();
         const fetchImpl = opts.fetchImpl || fetch;
-        const bm25Query = await extractBm25Keywords(q, llmCfg, fetchImpl);
+        const bm25Query = await extractBm25Keywords(q, llmCfg, paths.memoryRoot, fetchImpl);
         const ctx = await ensureStore();
         core.swapStoreContext(ctx);
         const searchOut = await core.callTool("memory_search", {
@@ -496,7 +536,8 @@ export function createLocalConsoleServer(opts = {}) {
             citations: [],
             searchText,
             searchQuery: bm25Query,
-            model: llmCfg.model,
+            model: useHostLlm ? hostRouteLabel(llmCfg) : llmCfg.model,
+            modelSource: useHostLlm ? "host" : "custom",
             durMs: Date.now() - t0,
           });
         }
@@ -516,15 +557,14 @@ export function createLocalConsoleServer(opts = {}) {
             ? Math.max(512, Math.min(131_072, Math.round(reqMaxOut)))
             : configuredMaxOut > 0
               ? configuredMaxOut
-              : llmCfg.thinkingEnabled
+              : (useHostLlm || llmCfg.thinkingEnabled)
                 ? 16384
                 : 8192;
 
-        const llmResult = await callChatCompletion(
+        const llmResult = await callAssistantChat(
+          llmCfg,
           {
-            url: llmCfg.url,
-            model: llmCfg.model,
-            apiKey: llmCfg.apiKey,
+            memoryRoot: paths.memoryRoot,
             maxTokens: askMaxTokens,
             timeoutMs: 120000,
             thinkingEnabled: Boolean(llmCfg.thinkingEnabled),
@@ -549,7 +589,8 @@ export function createLocalConsoleServer(opts = {}) {
           citations,
           searchText,
           searchQuery: bm25Query,
-          model: llmResult.model || llmCfg.model,
+          model: llmResult.model || (useHostLlm ? hostRouteLabel(llmCfg) : llmCfg.model),
+          modelSource: useHostLlm ? "host" : "custom",
           usage: llmResult.usage,
           durMs: Date.now() - t0,
         });
@@ -558,6 +599,44 @@ export function createLocalConsoleServer(opts = {}) {
       if (method === "POST" && pathname === "/api/local/llm/test") {
         const body = await readJson(req);
         const saved = config.enhancers?.assistantLlm || {};
+        const source = String(body.source || saved.source || "custom") === "host" ? "host" : "custom";
+        if (source === "host") {
+          const savedHost = saved.host && typeof saved.host === "object" ? saved.host : {};
+          const bodyHost = body.host && typeof body.host === "object" ? body.host : {};
+          const host = {
+            mode: (bodyHost.mode || savedHost.mode) === "explicit" ? "explicit" : "memory",
+            provider: String(bodyHost.provider ?? savedHost.provider ?? "").trim(),
+            model: String(bodyHost.model ?? savedHost.model ?? "").trim(),
+            reasoningEffort: String(bodyHost.reasoningEffort ?? savedHost.reasoningEffort ?? "").trim(),
+          };
+          const t0 = Date.now();
+          try {
+            const llmRes = await callAssistantChat(
+              { ...saved, source: "host", host },
+              {
+                memoryRoot: paths.memoryRoot,
+                maxTokens: 512,
+                timeoutMs: 30000,
+                messages: [{ role: "user", content: "请只回复：OK" }],
+              },
+              opts.fetchImpl || fetch
+            );
+            const reply = llmRes.content || llmRes.reasoning || "OK";
+            return sendJson(res, 200, {
+              ok: true,
+              source: "host",
+              model: llmRes.model || host.model || "",
+              reply: reply.slice(0, 80),
+              thinkingEnabled: Boolean((llmRes.host && llmRes.host.reasoningEffort) || host.reasoningEffort),
+              reasoningEffort: (llmRes.host && llmRes.host.reasoningEffort) || host.reasoningEffort || "",
+              hasReasoning: Boolean(llmRes.reasoning),
+              durMs: Date.now() - t0,
+            });
+          } catch (err) {
+            const status = Number(err && err.status) >= 400 ? Math.min(599, Number(err.status)) : 502;
+            return sendJson(res, status, { ok: false, code: err && err.code || "HOST_LLM_ERROR", message: String(err && err.message ? err.message : err) });
+          }
+        }
         const url = String(body.url || saved.url || "").trim();
         const model = String(body.model || saved.model || "").trim();
         const apiKey = String(body.apiKey || saved.apiKey || "").trim();
@@ -596,6 +675,21 @@ export function createLocalConsoleServer(opts = {}) {
         return sendJson(res, 200, { ok: true, lockStatus: readDreamLockStatus(paths) });
       }
 
+      if (method === "GET" && pathname === "/api/local/host-models") {
+        try {
+          const status = await getHostBridgeStatus(paths.memoryRoot, { fetchImpl: opts.fetchImpl || fetch });
+          return sendJson(res, 200, status);
+        } catch (err) {
+          return sendJson(res, 200, {
+            ok: false,
+            code: String(err && err.code || "HOST_UNAVAILABLE"),
+            message: String(err && err.message ? err.message : err),
+            models: [],
+            memoryRoute: null,
+          });
+        }
+      }
+
       if (method === "GET" && pathname === "/api/local/dream/scan") {
         const ctx = await ensureStore();
         core.swapStoreContext(ctx);
@@ -607,13 +701,55 @@ export function createLocalConsoleServer(opts = {}) {
 
       if (method === "POST" && pathname === "/api/local/dream/plan") {
         const body = await readJson(req);
-        const llmCfg = config.enhancers?.assistantLlm || {};
-        if (!llmCfg.enabled || !llmCfg.url || !llmCfg.model) {
+        let llmCfg = config.enhancers?.assistantLlm || {};
+        if (!assistantLlmReady(llmCfg)) {
           return sendJson(res, 400, {
             ok: false,
             code: "LLM_NOT_CONFIGURED",
-            message: "请先在「VI · 模型与增强」启用并配置「通用问答 LLM 接口」。",
+            message: "请先在「VI · 模型与检索增强」启用「通用问答 LLM」，并选择跟随 DSH 宿主或配置独立 API。",
           });
+        }
+        if (String(llmCfg.source || "custom") === "host") {
+          // [host-model] 开跑前先确认宿主模型桥在线且路由已配置，避免创建必败会话；同时把实际模型/上下文用于预算与 UI。
+          try {
+            const hostStatus = await getHostBridgeStatus(paths.memoryRoot, { fetchImpl: opts.fetchImpl || fetch });
+            const selected = llmCfg.host && typeof llmCfg.host === "object" ? llmCfg.host : {};
+            let effective = null;
+            if (selected.mode === "explicit") {
+              if (!selected.provider || !selected.model) {
+                return sendJson(res, 400, { ok: false, code: "HOST_ROUTE_NOT_CONFIGURED", message: "已选择「指定宿主模型」，请先选择 provider 和 model。" });
+              }
+              effective = { provider: selected.provider, model: selected.model, reasoningEffort: selected.reasoningEffort || "" };
+            } else {
+              effective = hostStatus.memoryRoute;
+              if (!effective || !effective.provider || !effective.model) {
+                return sendJson(res, 400, {
+                  ok: false,
+                  code: "HOST_ROUTE_NOT_CONFIGURED",
+                  message: hostStatus.memoryRouteError || "DSH 记忆插件的子代理模型路由尚未配置，请在本地控制台选择宿主的具体模型。",
+                });
+              }
+            }
+            const mi = (hostStatus.models || []).find((m) => m && m.provider === effective.provider && m.model === effective.model) || {};
+            const hostContext = Number(effective.contextWindow) > 0 ? Number(effective.contextWindow) : 0;
+            const displayEffort = String(effective.reasoningEffort || effective.defaultEffort || "");
+            llmCfg = {
+              ...llmCfg,
+              model: effective.model,
+              reasoningEffort: displayEffort,
+              thinkingEnabled: Boolean(displayEffort),
+              contextWindow: hostContext > 0 ? hostContext : (Number(llmCfg.contextWindow) || 128000),
+              hostDisplay: {
+                provider: effective.provider,
+                model: effective.model,
+                name: effective.name || mi.name || effective.model,
+                reasoningEffort: displayEffort,
+                mode: selected.mode === "explicit" ? "explicit" : "memory",
+              },
+            };
+          } catch (err) {
+            return sendJson(res, 503, { ok: false, code: String(err && err.code || "HOST_UNAVAILABLE"), message: String(err && err.message ? err.message : err) });
+          }
         }
         const ctx = await ensureStore();
         core.swapStoreContext(ctx);
@@ -911,10 +1047,10 @@ export function createLocalConsoleServer(opts = {}) {
 
       return sendJson(res, 404, { ok: false, message: `Unknown route: ${method} ${pathname}` });
     } catch (err) {
-      const code = Number(err && err.statusCode) || 500;
+      const code = Number(err && (err.statusCode || err.status)) || (err && err.code === "HOST_UNAVAILABLE" ? 503 : 500);
       log(`HTTP error: ${err && err.message ? err.message : err}`);
       if (!res.headersSent) {
-        sendJson(res, code, { ok: false, message: String((err && err.message) || err) });
+        sendJson(res, code, { ok: false, ...(err && err.code ? { code: String(err.code) } : {}), message: String((err && err.message) || err) });
       }
     }
   });
